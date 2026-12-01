@@ -375,7 +375,8 @@ void ProcessPackets(void)
                   offset));
 
 #if defined(NTFS_READONLY)
-            res = ERROR_DISK_WRITE_PROTECTED;
+            res = -1;
+            err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
             (void)offset; // unused
 #else
@@ -412,7 +413,8 @@ void ProcessPackets(void)
                   "(unknown)"));
 
 #if defined(NTFS_READONLY)
-            res = ERROR_DISK_WRITE_PROTECTED;
+            res = -1;
+            err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
             (void)offsetfrom; // unused
             (void)offset; // unused
@@ -656,7 +658,7 @@ void ProcessPackets(void)
             D(bug("[NTFS] %s: ** RENAME_DISK: name '", __func__); RawPutChars(AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name)); bug("'\n"));
 
 #if defined(NTFS_READONLY)
-            res = ERROR_DISK_WRITE_PROTECTED;
+            err = ERROR_DISK_WRITE_PROTECTED;
             (void)name; // unused
 #else
             if (glob->data->doslist == NULL) {
@@ -704,7 +706,7 @@ void ProcessPackets(void)
               RawPutChars(AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name)); bug("'\n"));
 
 #if defined(NTFS_READONLY)
-            res = ERROR_DISK_WRITE_PROTECTED;
+            err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
             (void)name; // unused
 #else
@@ -734,7 +736,7 @@ void ProcessPackets(void)
               RawPutChars(AROS_BSTR_ADDR(dname), AROS_BSTR_strlen(dname)); bug("'\n"));
 
 #if defined(NTFS_READONLY)
-            res = ERROR_DISK_WRITE_PROTECTED;
+            err = ERROR_DISK_WRITE_PROTECTED;
             (void)sfl; // unused
             (void)dfl; // unused
             (void)sname; // unused
@@ -764,7 +766,7 @@ void ProcessPackets(void)
               RawPutChars(AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name)); bug("'\n"));
 
 #if defined(NTFS_READONLY)
-            res = ERROR_DISK_WRITE_PROTECTED;
+            err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
             (void)name; // unused
 #else
@@ -792,7 +794,7 @@ void ProcessPackets(void)
               RawPutChars(AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name)); bug("' prot 0x%08x\n", prot));
 
 #if defined(NTFS_READONLY)
-            res = ERROR_DISK_WRITE_PROTECTED;
+            err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
             (void)name; // unused
             (void)prot; // unused
@@ -836,7 +838,7 @@ void ProcessPackets(void)
 #endif
 
 #if defined(NTFS_READONLY)
-            res = ERROR_DISK_WRITE_PROTECTED;
+            err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
             (void)name; // unused
             (void)ds; // unused
