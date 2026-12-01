@@ -21,6 +21,7 @@ void SendVolumePacket(struct DosList *, ULONG);
 
 LONG InitDiskHandler(struct FileSysStartupMsg *);
 void CleanupDiskHandler(void);
+LONG FlushVolume(void);
 void UpdateDisk(void);
 void Probe_64bit_support(void);
 ULONG AccessDisk(struct FSData *, BOOL, UQUAD, ULONG, UBYTE *);
