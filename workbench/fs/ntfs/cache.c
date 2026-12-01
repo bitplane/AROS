@@ -302,8 +302,12 @@ LONG Cache_Overwrite(APTR cache, UQUAD sector, ULONG offset, UBYTE *src, ULONG b
         struct BlockRange *b = Cache_GetBlock(c, sector, &data);
         ULONG remaining, size, sectors, error;
 
-        if (!b)
-            return ERROR_UNKNOWN;
+        if (!b) {
+            LONG read_error = IoErr();
+            if (read_error == TDERR_DiskChanged)
+                return ERROR_DEVICE_NOT_MOUNTED;
+            return read_error >= ERROR_UNKNOWN ? read_error : ERROR_UNKNOWN;
+        }
         remaining = (RangeSectors(c, b->num) - (ULONG)(sector - b->num)) * c->block_size - offset;
         size = bytes < remaining ? bytes : remaining;
         sectors = (offset + size + c->block_size - 1) >> SECTORSIZE_SHIFT;
