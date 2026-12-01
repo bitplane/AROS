@@ -335,6 +335,34 @@ LONG LockRoot(LONG access, struct ExtFileLock **lock)
     return 0;
 }
 
+static void FreeLockEntry(struct ExtFileLock *fl)
+{
+    struct DirEntry *entry = fl->entry;
+    struct FSData *volume = fl->data;
+
+    if (entry == NULL)
+        return;
+
+    FreeVec(entry->entryname);
+    if (entry->entry != NULL) {
+        struct NTFSMFTEntry *mft = entry->entry;
+
+        if (mft->cblock != NULL)
+            Cache_FreeBlock(volume->cache, mft->cblock);
+        FreeMFTAttrib(&mft->attr);
+        if (mft->buf != NULL)
+            FreeMem(mft->buf, volume->mft_size << SECTORSIZE_SHIFT);
+        FreeMem(mft, sizeof(*mft));
+    }
+    if (entry->key != NULL) {
+        if (entry->key->indx != NULL && entry->key->indx != fl->dir->ioh.mft.buf)
+            FreeMem(entry->key->indx, volume->idx_size << SECTORSIZE_SHIFT);
+        FreeMem(entry->key, sizeof(*entry->key));
+    }
+    _FreeVecPooled(volume->info->mem_pool, entry);
+    fl->entry = NULL;
+}
+
 LONG CopyLock(struct ExtFileLock *fl, struct ExtFileLock **lock)
 {
     struct DirEntry de;
@@ -371,19 +399,7 @@ LONG CopyLock(struct ExtFileLock *fl, struct ExtFileLock **lock)
     if ((ret = LockFile(&de, SHARED_LOCK, lock)) == 0) {
         fl = *lock;
         if (fl->gl->attr & ATTR_DIRECTORY) {
-            if (fl->entry) {
-                if (fl->entry->key) {
-                    if ((fl->entry->key->indx) && (fl->entry->key->indx !=fl->dir->ioh.mft.buf)) {
-                        D(bug("[NTFS] %s: freeing old key indx buffer @ 0x%p\n", __func__, fl->entry->key->indx));
-                        FreeMem(fl->entry->key->indx, glob->data->idx_size << SECTORSIZE_SHIFT);
-                        fl->entry->key->indx = NULL;
-                    }
-                    D(bug("[NTFS] %s: freeing old key @ 0x%p\n", __func__, fl->entry->key));
-                    FreeMem(fl->entry->key, sizeof(struct Index_Key));
-                    fl->entry->key = NULL;
-                }
-                fl->entry = NULL;
-            }
+            FreeLockEntry(fl);
             fl->dir->parent_mft = fl->dir->ioh.mft.mftrec_no;
             fl->dir->ioh.mft.mftrec_no = fl->gl->first_cluster / glob->data->mft_size;
             ReleaseDirHandle(fl->dir);
@@ -431,36 +447,7 @@ void FreeLock(struct ExtFileLock *fl)
 
     DumpLocks(fl->data);
 
-    if (fl->entry != NULL) {
-        FreeVec(fl->entry->entryname);
-        fl->entry->entryname = NULL;
-
-        if (fl->entry->entry != NULL) {
-            if (fl->entry->entry->cblock != NULL) {
-                Cache_FreeBlock(fl->data->cache, fl->entry->entry->cblock);
-                fl->entry->entry->cblock = NULL;
-
-                if (fl->entry->entry->buf != NULL) {
-                    FreeMem(fl->entry->entry->buf, volume->mft_size << SECTORSIZE_SHIFT);
-                    fl->entry->entry->buf = NULL;
-                }
-            }
-            FreeMem(fl->entry->entry, sizeof (struct NTFSMFTEntry));
-            fl->entry->entry = NULL;
-        }
-        if (fl->entry->key != NULL) {
-            if ((fl->entry->key->indx != NULL) && (fl->entry->key->indx != fl->dir->ioh.mft.buf)) {
-                D(bug("[NTFS] %s: freeing old key indx buffer @ 0x%p\n", __func__, fl->entry->key->indx));
-                FreeMem(fl->entry->key->indx, volume->idx_size << SECTORSIZE_SHIFT);
-                fl->entry->key->indx = NULL;
-            }
-            D(bug("[NTFS] %s: freeing old key @ 0x%p\n", __func__, fl->entry->key));
-            FreeMem(fl->entry->key, sizeof(struct Index_Key));
-            fl->entry->key = NULL;
-        }
-        _FreeVecPooled(volume->info->mem_pool, fl->entry);
-        fl->entry = NULL;
-    }
+    FreeLockEntry(fl);
 
     if (fl->dir) {
         ReleaseDirHandle(fl->dir);
