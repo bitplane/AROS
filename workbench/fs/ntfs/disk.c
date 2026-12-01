@@ -440,8 +440,8 @@ void UpdateDisk(void)
 {
     D(bug("[NTFS]: %s()\n", __func__));
 
-    if (glob->data && FlushVolume() != 0)
-        return;
+    if (glob->data)
+        FlushVolume();
 
     /* Turn off motor (where applicable) if nothing has happened during the
      * last timer period */
