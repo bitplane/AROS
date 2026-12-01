@@ -154,8 +154,7 @@ VOID Cache_DestroyCache(APTR cache)
     if(c == NULL)
         return;
 
-    Cache_Flush(c);
-
+    /* Destruction may follow media removal. Never issue writes here. */
     if(c->blocks != NULL)
         for(i = 0; i < c->block_count; i++)
             FreeVec(c->blocks[i]);

@@ -335,16 +335,32 @@ void ProcessDiskChange(void)
     D(bug("[NTFS] %s: Done\n", __func__));
 }
 
+LONG FlushVolume(void)
+{
+    struct FSData *volume = glob->data;
+    struct IOStdReq *io = &glob->diskioreq->iotd_Req;
+
+    if (!volume)
+        return ERROR_NO_DISK;
+    if (!Cache_Flush(volume->cache))
+        return ERROR_UNKNOWN;
+    if (volume->needs_update) {
+        io->io_Command = CMD_UPDATE;
+        io->io_Length = 0;
+        io->io_Data = NULL;
+        if (DoIO((struct IORequest *)io) != 0)
+            return ERROR_UNKNOWN;
+        volume->needs_update = FALSE;
+    }
+    return 0;
+}
+
 void UpdateDisk(void)
 {
     D(bug("[NTFS]: %s()\n", __func__));
 
-    if (glob->data) {
-        Cache_Flush(glob->data->cache);
-    }
-
-    glob->diskioreq->iotd_Req.io_Command = CMD_UPDATE;
-    DoIO((struct IORequest *)glob->diskioreq);
+    if (glob->data && FlushVolume() != 0)
+        return;
 
     /* Turn off motor (where applicable) if nothing has happened during the
      * last timer period */
@@ -416,6 +432,13 @@ ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nbloc
     if (command == CMD_READ || command == CMD_WRITE) {
         if (offset > 0xffffffffULL || bytes - 1 > 0xffffffffULL - offset)
             return IOERR_BADADDRESS;
+    }
+
+    if (do_write) {
+        if (volume != glob->data || !glob->disk_inserted)
+            return TDERR_DiskChanged;
+        /* An incomplete transfer may also have changed the device cache. */
+        volume->needs_update = TRUE;
     }
 
     io->io_Offset = (ULONG)offset;

@@ -532,6 +532,12 @@ void ProcessPackets(void)
             break;
         }
 
+        case ACTION_FLUSH:
+            err = FlushVolume();
+            if (err == 0)
+                res = DOSTRUE;
+            break;
+
         case ACTION_INHIBIT: {
             LONG inhibit = pkt->dp_Arg1;
 
@@ -539,6 +545,8 @@ void ProcessPackets(void)
                   inhibit == DOSTRUE ? "" : "un"));
 
             if (inhibit == DOSTRUE) {
+                if (glob->disk_inhibited == 0 && glob->data && (err = FlushVolume()) != 0)
+                    break;
                 glob->disk_inhibited++;
                 if (glob->disk_inhibited == 1)
                     DoDiskRemove();
@@ -558,14 +566,6 @@ void ProcessPackets(void)
 
             D(bug("[NTFS] %s: ** DIE\n", __func__));
 
-            /* clear our message port from notification requests so DOS won't send
-             * notification-end packets to us after we're gone */
-            ForeachNode(&glob->sblist, fs_data) {
-                ForeachNode(&fs_data->info->notifies, nn) {
-                    nn->nr->nr_Handler = NULL;
-                }
-            }
-
             if ((glob->data != NULL
                     && !(IsListEmpty(&glob->data->info->locks)
                          && IsListEmpty(&glob->data->info->notifies)))) {
@@ -575,6 +575,17 @@ void ProcessPackets(void)
 
                 err = ERROR_OBJECT_IN_USE;
                 break;
+            }
+
+            if (glob->data && (err = FlushVolume()) != 0)
+                break;
+
+            /* clear our message port from notification requests so DOS won't send
+             * notification-end packets to us after we're gone */
+            ForeachNode(&glob->sblist, fs_data) {
+                ForeachNode(&fs_data->info->notifies, nn) {
+                    nn->nr->nr_Handler = NULL;
+                }
             }
 
             D(bug("[NTFS] %s:\tNothing pending. Shutting down the handler\n", __func__));
