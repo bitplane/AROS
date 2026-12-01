@@ -151,6 +151,7 @@ struct ExtFileLock {
     struct DirEntry    		*entry;			/* Handle for reads and writes */
     UQUAD               	pos;			/* Current seek position within the file */
 
+    BOOL                        can_overwrite;
     BOOL                	do_notify;		/* If set, send notification on file close (ACTION_END) */
 };
 

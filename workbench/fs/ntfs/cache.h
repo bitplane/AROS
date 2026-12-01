@@ -48,5 +48,7 @@ APTR Cache_GetBlock(APTR cache, UQUAD blockNum, UBYTE **data);
 VOID Cache_FreeBlock(APTR cache, APTR block);
 VOID Cache_MarkBlockDirty(APTR cache, APTR block);
 BOOL Cache_Flush(APTR cache);
+LONG Cache_Overwrite(APTR cache, UQUAD sector, ULONG offset, UBYTE *src, ULONG bytes,
+                     ULONG *written);
 
 #endif

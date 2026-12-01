@@ -327,6 +327,85 @@ retry:
     return 0;
 }
 
+/* The prototype handles a base record with one initialized, ordinary data run. */
+LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG bytes,
+                      ULONG *written)
+{
+    struct FSData *volume = mft->data;
+    struct MFTRecordEntry *record = (struct MFTRecordEntry *)mft->buf;
+    struct MFTAttr *entry, *data = NULL;
+    struct NTFSMFTAttr at;
+    struct NTFSRunLstEntry run = {0};
+    UBYTE *end;
+    ULONG file_attributes = 0;
+    BOOL have_info = FALSE;
+    UQUAD size, initialized, allocated, clusters, sector;
+
+    if (mft->mftrec_no < MFT_REC_EXTEND + 1 ||
+        !ValidateMFTRecord(record, volume->mft_size << SECTORSIZE_SHIFT) ||
+        AROS_LE2WORD(record->link_count) != 1 ||
+        (AROS_LE2WORD(record->flags) & FILERECORD_NAME_INDEX_PRESENT))
+        return ERROR_NOT_IMPLEMENTED;
+
+    INIT_MFTATTRIB(&at, mft);
+    end = mft->buf + AROS_LE2LONG(record->bytes_in_use);
+    entry = at.attr_nxt;
+    while ((UBYTE *)entry < end && end - (UBYTE *)entry >= sizeof(ULONG)) {
+        ULONG type = AROS_LE2LONG(entry->type);
+        if (type == 0xffffffffUL)
+            break;
+        if (!NTFSAttributeFits(&at, entry) ||
+            type == AT_ATTRIBUTE_LIST || type == AT_REPARSE_POINT)
+            return ERROR_NOT_IMPLEMENTED;
+        if (type == AT_STANDARD_INFORMATION) {
+            if (entry->residentflag != ATTR_RESIDENT_FORM ||
+                AROS_LE2LONG(entry->data.resident.value_length) < STDINFO_FILE_ATTRIBUTES + sizeof(ULONG))
+                return ERROR_NOT_IMPLEMENTED;
+            memcpy(&file_attributes, (UBYTE *)entry +
+                AROS_LE2WORD(entry->data.resident.value_offset) + STDINFO_FILE_ATTRIBUTES, sizeof(ULONG));
+            file_attributes = AROS_LE2LONG(file_attributes);
+            have_info = TRUE;
+        }
+        if (type == AT_DATA && entry->attrname_length == 0) {
+            if (data)
+                return ERROR_NOT_IMPLEMENTED;
+            data = entry;
+        }
+        entry = (struct MFTAttr *)((UBYTE *)entry + AROS_LE2LONG(entry->length));
+    }
+
+    if ((UBYTE *)entry >= end || end - (UBYTE *)entry < sizeof(ULONG) ||
+        !have_info || !data || data->residentflag != ATTR_NONRESIDENT_FORM ||
+        AROS_LE2WORD(data->attrflags) != 0 ||
+        AROS_LE2QUAD(data->data.non_resident.lowest_vcn) != 0 ||
+        (file_attributes & (ATTR_SYSTEM | ATTR_DOSDIRECTORY | ATTR_DEVICE |
+            ATTR_SPARSE | ATTR_REPARSE | ATTR_COMPRESSED | ATTR_OFFLINE | ATTR_ENCRYPTED)))
+        return ERROR_NOT_IMPLEMENTED;
+    if (file_attributes & ATTR_READ_ONLY)
+        return ERROR_WRITE_PROTECTED;
+
+    size = AROS_LE2QUAD(data->data.non_resident.data_size);
+    initialized = AROS_LE2QUAD(data->data.non_resident.valid_size);
+    allocated = AROS_LE2QUAD(data->data.non_resident.allocated_size);
+    if (initialized > size || size > allocated || pos > initialized || bytes > initialized - pos)
+        return ERROR_SEEK_ERROR;
+
+    run.mappingpair = (UBYTE *)data + AROS_LE2WORD(data->data.non_resident.mapping_pairs_offset);
+    run.mappingend = (UBYTE *)data + AROS_LE2LONG(data->length);
+    clusters = volume->total_sectors / volume->cluster_sectors;
+    if (ReadNTFSRunList(&run) != 0 || (run.flags & RLEFLAG_SPARSE) ||
+        run.mappingpair >= run.mappingend || *run.mappingpair != 0 ||
+        run.curr_lcn == 0 || run.curr_lcn >= clusters ||
+        run.next_vcn > clusters - run.curr_lcn ||
+        run.next_vcn - 1 != AROS_LE2QUAD(data->data.non_resident.highest_vcn) ||
+        allocated != run.next_vcn * volume->clustersize)
+        return ERROR_NOT_IMPLEMENTED;
+
+    sector = run.curr_lcn * volume->cluster_sectors + (pos >> SECTORSIZE_SHIFT);
+    return Cache_Overwrite(volume->cache, sector, pos & (volume->sectorsize - 1),
+                           src, bytes, written);
+}
+
 void FreeMFTAttrib(struct NTFSMFTAttr *at)
 {
     D(bug("[NTFS]: %s(NTFSMFTAttr @ 0x%p)\n", __func__, at));

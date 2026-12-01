@@ -49,6 +49,7 @@
 
 #include <dos/dos.h>
 #include <exec/errors.h>
+#include <devices/trackdisk.h>
 
 #include <proto/exec.h>
 #include <proto/dos.h>
@@ -282,6 +283,45 @@ VOID Cache_MarkBlockDirty(APTR cache, APTR block)
     }
 
     return;
+}
+
+/* Write through while keeping the read cache coherent. The file layer has
+ * already checked that the complete request lies in initialized data. */
+LONG Cache_Overwrite(APTR cache, UQUAD sector, ULONG offset, UBYTE *src, ULONG bytes,
+                     ULONG *written)
+{
+    struct Cache *c = cache;
+
+    while (bytes != 0) {
+        UBYTE *data;
+        struct BlockRange *b = Cache_GetBlock(c, sector, &data);
+        ULONG remaining, size, sectors, error;
+
+        if (!b)
+            return ERROR_UNKNOWN;
+        remaining = (RangeSectors(c, b->num) - (ULONG)(sector - b->num)) * c->block_size - offset;
+        size = bytes < remaining ? bytes : remaining;
+        sectors = (offset + size + c->block_size - 1) >> SECTORSIZE_SHIFT;
+
+        CopyMem(src, data + offset, size);
+        error = AccessDisk(c->volume, TRUE, sector, sectors, data);
+        if (error != 0) {
+            /* A partial device write may have changed the range. Re-read it
+             * on the next cache miss instead of serving optimistic data. */
+            Remove((struct Node *)&b->node1);
+            b->state = BS_EMPTY;
+        }
+        Cache_FreeBlock(c, b);
+        if (error != 0)
+            return error == TDERR_DiskChanged ? ERROR_DEVICE_NOT_MOUNTED : ERROR_UNKNOWN;
+
+        *written += size;
+        src += size;
+        bytes -= size;
+        sector += sectors;
+        offset = 0;
+    }
+    return 0;
 }
 
 BOOL Cache_Flush(APTR cache)
