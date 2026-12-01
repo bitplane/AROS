@@ -869,6 +869,9 @@ void ProcessPackets(void)
                 break;
             }
 
+            if ((err = TestLock(NULL)))
+                break;
+
             D(bug("[NTFS] %s: ** ADD_NOTIFY: nr 0x%08x name '%s'\n", __func__, nr, nr->nr_FullName));
 
             err = OpAddNotify(nr);
