@@ -663,10 +663,18 @@ static int CheckEntries(struct Image *image, uint32_t id, const uint8_t *header,
             length != ((16 + key_size + 7) & ~7u))
             return 0;
         name_length = key[64];
-        if (!name_length || key[65] == 2 || key[65] > 3 || key_size != FILE_NAME_FIXED + 2 * name_length ||
-            (previous && CompareNames(image, previous, previous_length,
-                                      key + FILE_NAME_FIXED, name_length) >= 0) ||
-            !CheckNameRecord(image, NTFSGet64(entry), id, key, key_size))
+        if (!name_length || key[65] == 2 || key[65] > 3 || key_size != FILE_NAME_FIXED + 2 * name_length)
+            return 0;
+        if (previous) {
+            int order = CompareNames(image, previous, previous_length, key + FILE_NAME_FIXED, name_length);
+
+            /* The AROS handler looks up names case-insensitively, even in the POSIX namespace. */
+            if (order == 0)
+                fprintf(stderr, "Names collide under case folding in directory record %" PRIu32 "\n", id);
+            if (order >= 0)
+                return 0;
+        }
+        if (!CheckNameRecord(image, NTFSGet64(entry), id, key, key_size))
             return 0;
         previous = key + FILE_NAME_FIXED;
         previous_length = name_length;
