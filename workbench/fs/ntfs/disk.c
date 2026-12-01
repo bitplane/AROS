@@ -414,8 +414,11 @@ LONG FlushVolume(void)
     if (!Cache_Flush(volume->cache))
         return ERROR_UNKNOWN;
     if (volume->needs_update) {
-        if (!CheckWriteMedia(volume))
+        if (!CheckWriteMedia(volume)) {
+            /* This pending update belongs to media we can no longer flush. */
+            volume->needs_update = FALSE;
             return ERROR_DEVICE_NOT_MOUNTED;
+        }
         io->io_Command = CMD_UPDATE;
         io->io_Length = 0;
         io->io_Data = NULL;
