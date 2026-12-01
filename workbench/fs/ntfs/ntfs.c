@@ -24,6 +24,7 @@
 
 #include <clib/macros.h>
 
+#include <stddef.h>
 #include <string.h>
 #include <ctype.h>
 
