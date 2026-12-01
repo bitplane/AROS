@@ -165,7 +165,7 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
         return ERROR_REQUIRED_ARG_MISSING;
     }
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
     if (action == ACTION_FINDOUTPUT)
         return ERROR_DISK_WRITE_PROTECTED;
 #endif
@@ -269,7 +269,7 @@ LONG OpDeleteFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen)
 
     D(bug("[NTFS]: %s('", __func__); RawPutChars(name, namelen); bug("')\n"));
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
     err = ERROR_DISK_WRITE_PROTECTED;
 #else
 
@@ -284,7 +284,7 @@ LONG OpRenameFile(struct ExtFileLock *sdirlock, UBYTE *sname, ULONG snamelen, st
 
     D(bug("[NTFS]: %s()\n", __func__));
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
     err = ERROR_DISK_WRITE_PROTECTED;
 #else
 
@@ -299,7 +299,7 @@ LONG OpCreateDir(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, struct
 
     D(bug("[NTFS]: %s('", __func__); RawPutChars(name, namelen); bug("')\n"));
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
     err = ERROR_DISK_WRITE_PROTECTED;
 #else
 
@@ -372,7 +372,7 @@ LONG OpSetFileSize(struct ExtFileLock *lock, UQUAD offset, LONG offsetfrom, UQUA
     LONG err = 0;
 
     D(bug("[NTFS]: %s()\n", __func__));
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
     err = ERROR_DISK_WRITE_PROTECTED;
 #else
 
@@ -385,7 +385,7 @@ LONG OpSetProtect(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, ULONG
     LONG err = 0;
 
     D(bug("[NTFS]: %s()\n", __func__));
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
     err = ERROR_DISK_WRITE_PROTECTED;
 #else
 
@@ -398,7 +398,7 @@ LONG OpSetDate(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, struct D
     LONG err = 0;
 
     D(bug("[NTFS]: %s()\n", __func__));
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
     err = ERROR_DISK_WRITE_PROTECTED;
 #else
 

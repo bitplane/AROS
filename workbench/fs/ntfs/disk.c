@@ -61,9 +61,8 @@ void FillDiskInfo (struct InfoData *id)
 
         id->id_DiskType = ID_NTFS_DISK;
 
-#if defined(NTFS_READONLY)
-        id->id_DiskState = ID_WRITE_PROTECTED;
-#endif
+        if (!glob->data->overwrite)
+            id->id_DiskState = ID_WRITE_PROTECTED;
 
         id->id_VolumeNode = MKBADDR(glob->data->doslist);
         id->id_InUse = (IsListEmpty(&glob->data->info->locks)
