@@ -29,6 +29,7 @@
 
 #include "ntfs_fs.h"
 #include "ntfs_protos.h"
+#include "journal.h"
 #include "cache.h"
 #include "support.h"
 
@@ -348,19 +349,23 @@ static BOOL ReadChangeNumber(ULONG *number)
     return TRUE;
 }
 
-BOOL ProbeOverwrite(struct FSData *volume)
+BOOL MountControlIs(const char *option)
 {
     struct DosEnvec *env = BADDR(glob->fssm->fssm_Environ);
-    struct IOStdReq *io = &glob->diskioreq->iotd_Req;
-    struct DriveGeometry geometry = {0};
+    ULONG length = strlen(option);
     BSTR control;
 
     if (env->de_TableSize < DE_CONTROL || !env->de_Control)
         return FALSE;
     control = (BSTR)env->de_Control;
-    if (AROS_BSTR_strlen(control) != sizeof("overwrite") - 1 ||
-        memcmp(AROS_BSTR_ADDR(control), "overwrite", sizeof("overwrite") - 1) != 0)
-        return FALSE;
+    return AROS_BSTR_strlen(control) == length &&
+        memcmp(AROS_BSTR_ADDR(control), option, length) == 0;
+}
+
+BOOL ProbeWriteMedia(struct FSData *volume)
+{
+    struct IOStdReq *io = &glob->diskioreq->iotd_Req;
+    struct DriveGeometry geometry = {0};
 
     /* The prototype uses normal writes, without an atomic media-change check.
      * Restrict it to fixed disks with working media and protection queries. */
@@ -384,12 +389,17 @@ BOOL ProbeOverwrite(struct FSData *volume)
     return ReadChangeNumber(&volume->media_change);
 }
 
-BOOL CheckWriteMedia(struct FSData *volume)
+static BOOL SameWriteMedia(struct FSData *volume)
 {
     ULONG current;
 
-    if (volume->overwrite &&
-        (!ReadChangeNumber(&current) || current != volume->media_change))
+    return glob->disk_inserted && ReadChangeNumber(&current) &&
+        current == volume->media_change;
+}
+
+BOOL CheckWriteMedia(struct FSData *volume)
+{
+    if (volume->overwrite && !SameWriteMedia(volume))
         volume->overwrite = FALSE;
     return volume->overwrite;
 }
@@ -472,8 +482,8 @@ void Probe_64bit_support(void)
     }
 }
 
-/* Translate a complete volume-relative request to a device byte offset. */
-ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nblocks, UBYTE *data)
+/* Callers validate the complete range and media state before transfer. */
+static ULONG TransferDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nblocks, UBYTE *data)
 {
     struct IOStdReq *io = &glob->diskioreq->iotd_Req;
     UWORD command = do_write ? glob->writecmd : glob->readcmd;
@@ -481,25 +491,12 @@ ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nbloc
     ULONG bytes;
     LONG error;
 
-    if (nblocks == 0)
-        return 0;
-    if (sector >= volume->total_sectors || nblocks > volume->total_sectors - sector ||
-        nblocks > (0xffffffffUL >> SECTORSIZE_SHIFT))
-        return IOERR_BADADDRESS;
-
     /* ReadBootSector() validates the complete partition's byte address range. */
     offset = (volume->first_device_sector + sector) << SECTORSIZE_SHIFT;
     bytes = nblocks << SECTORSIZE_SHIFT;
     if (command == CMD_READ || command == CMD_WRITE) {
         if (offset > 0xffffffffULL || bytes - 1 > 0xffffffffULL - offset)
             return IOERR_BADADDRESS;
-    }
-
-    if (do_write) {
-        if (volume != glob->data || !glob->disk_inserted || !CheckWriteMedia(volume))
-            return TDERR_DiskChanged;
-        /* An incomplete transfer may also have changed the device cache. */
-        volume->needs_update = TRUE;
     }
 
     io->io_Offset = (ULONG)offset;
@@ -511,4 +508,48 @@ ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nbloc
     if (error != 0)
         return error;
     return io->io_Actual == bytes ? 0 : IOERR_BADLENGTH;
+}
+
+ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nblocks, UBYTE *data)
+{
+    if (nblocks == 0)
+        return 0;
+    if (sector >= volume->total_sectors || nblocks > volume->total_sectors - sector ||
+        nblocks > (0xffffffffUL >> SECTORSIZE_SHIFT))
+        return IOERR_BADADDRESS;
+
+    if (do_write) {
+        if (volume != glob->data || !CheckWriteMedia(volume))
+            return TDERR_DiskChanged;
+        /* An incomplete transfer may also have changed the device cache. */
+        volume->needs_update = TRUE;
+    }
+    return TransferDisk(volume, do_write, sector, nblocks, data);
+}
+
+ULONG AccessJournalBlock(struct FSData *volume, BOOL write, UQUAD sector, UBYTE *data)
+{
+    UQUAD start = volume->journal_sector;
+
+    BOOL home = volume->journal_home && sector == volume->journal_home;
+    BOOL journal = sector >= start && sector - start < NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS &&
+        !(sector & (NTFS_JOURNAL_SECTORS - 1)) && (!write || sector != start);
+
+    if (!start || !(home || journal))
+        return IOERR_BADADDRESS;
+    if (!SameWriteMedia(volume))
+        return TDERR_DiskChanged;
+    return TransferDisk(volume, write, sector, NTFS_JOURNAL_SECTORS, data);
+}
+
+BOOL FlushJournalDevice(struct FSData *volume)
+{
+    struct IOStdReq *io = &glob->diskioreq->iotd_Req;
+
+    if (!SameWriteMedia(volume))
+        return FALSE;
+    io->io_Command = CMD_UPDATE;
+    io->io_Length = 0;
+    io->io_Data = NULL;
+    return DoIO((struct IORequest *)io) == 0;
 }

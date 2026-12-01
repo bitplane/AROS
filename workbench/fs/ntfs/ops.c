@@ -395,14 +395,23 @@ LONG OpSetProtect(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, ULONG
 
 LONG OpSetDate(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, struct DateStamp *ds)
 {
-    LONG err = 0;
+    struct ExtFileLock *lock = dirlock;
+    struct FSData *volume = glob->data;
+    LONG err;
 
-    D(bug("[NTFS]: %s()\n", __func__));
-#if defined(NTFS_NO_METADATA_WRITES)
-    err = ERROR_DISK_WRITE_PROTECTED;
-#else
-
-#endif
+    if (namelen) {
+        err = LockFileByName(dirlock, name, namelen, SHARED_LOCK, &lock);
+        if (err)
+            return err;
+    }
+    if (!lock || !lock->entry || !lock->entry->entry || (lock->gl->attr & ATTR_DIRECTORY))
+        err = ERROR_OBJECT_WRONG_TYPE;
+    else
+        err = SetMFTDate(lock, ds);
+    if (!err)
+        SendNotifyByLock(volume, lock->gl);
+    if (namelen)
+        FreeLock(lock);
     return err;
 }
 
