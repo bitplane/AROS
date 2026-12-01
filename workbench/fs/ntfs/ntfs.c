@@ -1402,10 +1402,6 @@ LONG ReadBootSector(struct FSData *fs_data )
     }
 
     if (fs_data->timestamps) {
-        if (!ProbeWriteMedia(fs_data)) {
-            err = ERROR_DISK_WRITE_PROTECTED;
-            goto cleanup;
-        }
         err = StartTimestampJournal(fs_data, partition_sectors, volserial, &journal_pin, &journal_image);
         if (err)
             goto cleanup;

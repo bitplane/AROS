@@ -530,6 +530,17 @@ ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nbloc
     return TransferDisk(volume, do_write, sector, nblocks, data);
 }
 
+/* Used before enabling writes, after mount geometry has bounded the tail. */
+ULONG ReadJournalTail(struct FSData *volume, ULONG unit, UBYTE *data)
+{
+    if (!volume->journal_sector || unit >= NTFS_JOURNAL_UNITS)
+        return IOERR_BADADDRESS;
+    if (!glob->disk_inserted)
+        return TDERR_DiskChanged;
+    return TransferDisk(volume, FALSE, volume->journal_sector + unit * NTFS_JOURNAL_SECTORS,
+                        NTFS_JOURNAL_SECTORS, data);
+}
+
 ULONG AccessJournalBlock(struct FSData *volume, BOOL write, UQUAD sector, UBYTE *data)
 {
     UQUAD start = volume->journal_sector;

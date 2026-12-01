@@ -23,6 +23,7 @@ LONG InitDiskHandler(struct FileSysStartupMsg *);
 void CleanupDiskHandler(void);
 BOOL MountControlIs(const char *);
 BOOL ProbeWriteMedia(struct FSData *);
+ULONG ReadJournalTail(struct FSData *, ULONG unit, UBYTE *);
 ULONG AccessJournalBlock(struct FSData *, BOOL, UQUAD, UBYTE *);
 BOOL FlushJournalDevice(struct FSData *);
 BOOL CheckWriteMedia(struct FSData *);
