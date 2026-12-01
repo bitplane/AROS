@@ -427,7 +427,7 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, ULONG *offset)
     return ERROR_NOT_IMPLEMENTED;
 }
 
-LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date)
+LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *changed)
 {
     struct NTFSMFTEntry *mft = lock->entry->entry;
     struct FSData *volume = mft->data;
@@ -469,6 +469,7 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date)
                     err = CommitTimestampJournal(volume, before, after);
                 if (!err) {
                     struct GlobalLock *global_lock;
+                    *changed = TRUE;
                     Cache_RefreshSectors(volume->cache, home, NTFS_JOURNAL_SECTORS, after);
                     ForeachNode(&volume->info->locks, global_lock) {
                         struct MinNode *node;

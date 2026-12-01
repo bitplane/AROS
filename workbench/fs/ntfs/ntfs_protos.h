@@ -69,7 +69,7 @@ IPTR ReadMFTAttribData(struct NTFSMFTAttr *, struct MFTAttr *, UBYTE *, UQUAD, U
 IPTR ReadMFTAttrib(struct NTFSMFTAttr *, UBYTE *, UQUAD, ULONG, int);
 LONG OverwriteMFTData(struct NTFSMFTEntry *, UQUAD, UBYTE *, ULONG, ULONG *);
 BOOL TimestampMFTPage(struct FSData *, UQUAD);
-LONG SetMFTDate(struct ExtFileLock *, const struct DateStamp *);
+LONG SetMFTDate(struct ExtFileLock *, const struct DateStamp *, BOOL *changed);
 struct MFTAttr *MapMFTAttrib (struct NTFSMFTAttr *, struct NTFSMFTEntry *, UBYTE);
 struct MFTAttr *FindMFTAttrib(struct NTFSMFTAttr *, UBYTE);
 void FreeMFTAttrib(struct NTFSMFTAttr *);
@@ -104,6 +104,7 @@ void FreeLock(struct ExtFileLock *);
 /* notify.c */
 void SendNotify(struct NotifyRequest *);
 void SendNotifyByLock(struct FSData *, struct GlobalLock *);
+void SendNotifyForDate(struct ExtFileLock *);
 void SendNotifyByDirEntry(struct FSData *, struct DirEntry *);
 void ProcessNotify(void); 
 

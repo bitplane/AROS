@@ -396,7 +396,7 @@ LONG OpSetProtect(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, ULONG
 LONG OpSetDate(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, struct DateStamp *ds)
 {
     struct ExtFileLock *lock = dirlock;
-    struct FSData *volume = glob->data;
+    BOOL changed = FALSE;
     LONG err;
 
     if (namelen) {
@@ -407,9 +407,9 @@ LONG OpSetDate(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, struct D
     if (!lock || !lock->entry || !lock->entry->entry || (lock->gl->attr & ATTR_DIRECTORY))
         err = ERROR_OBJECT_WRONG_TYPE;
     else
-        err = SetMFTDate(lock, ds);
-    if (!err)
-        SendNotifyByLock(volume, lock->gl);
+        err = SetMFTDate(lock, ds, &changed);
+    if (!err && changed)
+        SendNotifyForDate(lock);
     if (namelen)
         FreeLock(lock);
     return err;
@@ -423,18 +423,22 @@ LONG OpAddNotify(struct NotifyRequest *nr)
     struct GlobalLock *gl = NULL, *tmp;
     struct NotifyNode *nn;
     BOOL exists = FALSE;
+    UQUAD record = ~(UQUAD)0;
+    ULONG length;
 
-    D(bug("[NTFS]: %s('%s')\n", __func__, nr->nr_FullName));
-
-    if (nr == NULL || nr->nr_FullName == NULL) {
+    if (nr == NULL || nr->nr_FullName == NULL || !nr->nr_FullName[0]) {
         D(bug("[NTFS] %s: NULL pointer parameter\n", __func__));
         return ERROR_REQUIRED_ARG_MISSING;
     }
 
+    length = strlen(nr->nr_FullName);
+
     // if the request is for the volume root, then we just link to the root lock
-    if (nr->nr_FullName[strlen(nr->nr_FullName)-1] == ':') {
+    if (nr->nr_FullName[length - 1] == ':') {
         D(bug("[NTFS] %s: adding notify for root dir\n", __func__));
         gl = &glob->data->info->root_lock;
+        record = FILE_ROOT;
+        exists = TRUE;
     } else {
         dh.ioh.mft.mftrec_no = FILE_ROOT;
         dh.ioh.mft.buf = NULL;
@@ -444,13 +448,12 @@ LONG OpAddNotify(struct NotifyRequest *nr)
         memset(&de, 0, sizeof(struct DirEntry));
 
         // look for the entry
-        err = GetDirEntryByPath(&dh, nr->nr_FullName, strlen(nr->nr_FullName), &de);
-        if (err != 0 && err != ERROR_OBJECT_NOT_FOUND)
-            return err;
-
+        err = GetDirEntryByPath(&dh, nr->nr_FullName, length, &de);
         // if it was found, then it might be open. try to find the global lock
         if (err == 0) {
             exists = TRUE;
+            if (de.entry)
+                record = de.entry->mftrec_no;
 
             D(bug("[NTFS] %s: file exists (%ld/%ld), looking for global lock\n", __func__, de.cluster, de.no));
 
@@ -468,6 +471,22 @@ LONG OpAddNotify(struct NotifyRequest *nr)
 
             D(bug("[NTFS] %s: file doesn't exist\n", __func__));
         }
+
+        if (de.key) {
+            if (de.key->indx && de.key->indx != dh.ioh.mft.buf)
+                FreeMem(de.key->indx, glob->data->idx_size << SECTORSIZE_SHIFT);
+            FreeMem(de.key, sizeof(*de.key));
+        }
+        if (de.entry) {
+            FreeMFTAttrib(&de.entry->attr);
+            if (de.entry->buf)
+                FreeMem(de.entry->buf, glob->data->mft_size << SECTORSIZE_SHIFT);
+            FreeMem(de.entry, sizeof(*de.entry));
+        }
+        FreeVec(de.entryname);
+        ReleaseDirHandle(&dh);
+        if (err && err != ERROR_OBJECT_NOT_FOUND)
+            return err;
     }
 
     if (gl == NULL) {
@@ -481,6 +500,7 @@ LONG OpAddNotify(struct NotifyRequest *nr)
 
     // plug the bits in
     nn->gl = gl;
+    nn->record = record;
     nn->nr = nr;
 
     // add to the list
