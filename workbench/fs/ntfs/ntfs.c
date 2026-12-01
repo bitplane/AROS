@@ -47,6 +47,9 @@
 
 extern struct Globals *glob;
 
+/* NTFS reserves the first 16 MFT records for metadata. */
+#define MFT_FIRST_USER_RECORD 16
+
 /* Validation helper */
 static BOOL ValidateMFTRecord(struct MFTRecordEntry *record, ULONG expected_size)
 {
@@ -341,7 +344,7 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
     BOOL have_info = FALSE;
     UQUAD size, initialized, allocated, clusters, sector;
 
-    if (mft->mftrec_no < MFT_REC_EXTEND + 1 ||
+    if (mft->mftrec_no < MFT_FIRST_USER_RECORD ||
         !ValidateMFTRecord(record, volume->mft_size << SECTORSIZE_SHIFT) ||
         AROS_LE2WORD(record->link_count) != 1 ||
         (AROS_LE2WORD(record->flags) & FILERECORD_NAME_INDEX_PRESENT))
@@ -1348,7 +1351,7 @@ LONG ReadBootSector(struct FSData *fs_data )
 
             if (fs_data->overwrite && dir_entry.entry->mftrec_no == MFT_REC_VOLUME) {
                 UBYTE information[12];
-                struct NTFSMFTAttr info;
+                struct NTFSMFTAttr info = {0};
                 if (MapMFTAttrib(&info, dir_entry.entry, AT_VOLUME_INFORMATION) &&
                     ReadMFTAttrib(&info, information, 0, sizeof(information), 0) == 0) {
                     /* NTFS 3.1 major/minor and volume flags follow eight reserved bytes. */

@@ -600,7 +600,7 @@ LONG UpdateDirEntry(struct DirEntry *de)
 
     D(bug("[NTFS] %s: writing dir entry %ld in dir starting at cluster %ld\n", __func__, de->no, de->cluster));
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
     err = ERROR_DISK_WRITE_PROTECTED;
 #else
     InitDirHandle(glob->data, &dh, FALSE);

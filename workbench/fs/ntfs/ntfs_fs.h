@@ -31,7 +31,8 @@
 #include "ntfs_constants.h"
 #include "cache.h"
 
-#define NTFS_READONLY
+/* Allocating, resizing and editing metadata are still disabled. */
+#define NTFS_NO_METADATA_WRITES
 
 extern struct Globals *glob;
 

@@ -364,7 +364,7 @@ void ProcessPackets(void)
         case ACTION_SET_FILE_SIZE: {
             struct ExtFileLock *fl = BADDR(pkt->dp_Arg1);
             LONG offset = pkt->dp_Arg2;
-#if !defined(NTFS_READONLY)
+#if !defined(NTFS_NO_METADATA_WRITES)
             LONG offsetfrom = pkt->dp_Arg3;
             LONG newsize;
 #endif
@@ -374,7 +374,7 @@ void ProcessPackets(void)
                   fl->pos,
                   offset));
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
             res = -1;
             err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
@@ -399,7 +399,7 @@ void ProcessPackets(void)
             struct ExtFileLock *fl = BADDR(pkt->dp_Arg1);
             UQUAD offset = pkt->dp_Arg2;
             LONG offsetfrom = pkt->dp_Arg3;
-#if !defined(NTFS_READONLY)
+#if !defined(NTFS_NO_METADATA_WRITES)
             UQUAD newsize;
 #endif
             D(bug("[NTFS] %s: ** CHANGE_FILE_SIZE64: lock 0x%08x (dir %ld/%ld pos %ld) offset %lld offsetfrom %s\n", __func__,
@@ -412,7 +412,7 @@ void ProcessPackets(void)
                   offsetfrom == OFFSET_CURRENT   ? "CURRENT"   :
                   "(unknown)"));
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
             res = -1;
             err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
@@ -657,7 +657,7 @@ void ProcessPackets(void)
 
             D(bug("[NTFS] %s: ** RENAME_DISK: name '", __func__); RawPutChars(AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name)); bug("'\n"));
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
             err = ERROR_DISK_WRITE_PROTECTED;
             (void)name; // unused
 #else
@@ -705,7 +705,7 @@ void ProcessPackets(void)
                   (fl != NULL && fl->dir != NULL) ? fl->dir->ioh.mft.mftrec_no : FILE_ROOT, (fl != NULL && fl->entry != NULL) ? fl->entry->no : -1);
               RawPutChars(AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name)); bug("'\n"));
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
             err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
             (void)name; // unused
@@ -735,7 +735,7 @@ void ProcessPackets(void)
                       dfl != NULL ? dfl->dir->ioh.mft.mftrec_no : 0, dfl != NULL ? dfl->dir->cur_no : -1);
               RawPutChars(AROS_BSTR_ADDR(dname), AROS_BSTR_strlen(dname)); bug("'\n"));
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
             err = ERROR_DISK_WRITE_PROTECTED;
             (void)sfl; // unused
             (void)dfl; // unused
@@ -753,7 +753,7 @@ void ProcessPackets(void)
         case ACTION_CREATE_DIR: {
             struct ExtFileLock *fl = BADDR(pkt->dp_Arg1);
             UBYTE *name = BADDR(pkt->dp_Arg2);
-#if !defined(NTFS_READONLY)
+#if !defined(NTFS_NO_METADATA_WRITES)
             struct ExtFileLock *nl;
             if (name == NULL) {
                 err = ERROR_REQUIRED_ARG_MISSING;
@@ -765,7 +765,7 @@ void ProcessPackets(void)
                   (fl != NULL && fl->dir != NULL) ? fl->dir->ioh.mft.mftrec_no : FILE_ROOT, (fl != NULL && fl->entry != NULL) ? fl->entry->no : -1);
               RawPutChars(AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name)); bug("'\n"));
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
             err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
             (void)name; // unused
@@ -793,7 +793,7 @@ void ProcessPackets(void)
                   (fl != NULL && fl->dir != NULL) ? fl->dir->ioh.mft.mftrec_no : FILE_ROOT, (fl != NULL && fl->entry != NULL) ? fl->entry->no : -1);
               RawPutChars(AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name)); bug("' prot 0x%08x\n", prot));
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
             err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
             (void)name; // unused
@@ -837,7 +837,7 @@ void ProcessPackets(void)
             }
 #endif
 
-#if defined(NTFS_READONLY)
+#if defined(NTFS_NO_METADATA_WRITES)
             err = ERROR_DISK_WRITE_PROTECTED;
             (void)fl; // unused
             (void)name; // unused
