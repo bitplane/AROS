@@ -31,6 +31,7 @@
 #include "ntfs_constants.h"
 #include "ntfs_protos.h"
 #include "journal.h"
+#include "ntfs_record.h"
 
 #if defined(__has_builtin)
 #  if __has_builtin(__builtin_popcountl)
@@ -128,85 +129,19 @@ static ULONG NTFSListEntryLength(struct MFTAttr *entry, struct MFTAttr *end)
     return length;
 }
 
-/* The on-disk update sequence stride is independent of device geometry. */
-#define NTFS_UPDATE_STRIDE 512
-
-static const UBYTE *UpdateSequence(const void *record, ULONG bytes, const char *magic)
-{
-    const struct MFTRecordMSH *header = record;
-    const ULONG first_trailer = NTFS_UPDATE_STRIDE - sizeof(UWORD);
-    ULONG offset, count;
-
-    if (!header || !magic || bytes < NTFS_UPDATE_STRIDE || bytes % NTFS_UPDATE_STRIDE ||
-        memcmp(header->magic, magic, sizeof(header->magic)) != 0)
-        return NULL;
-
-    offset = AROS_LE2WORD(header->usa_offset);
-    count = AROS_LE2WORD(header->usa_count);
-    if (count != bytes / NTFS_UPDATE_STRIDE + 1 ||
-        offset < sizeof(*header) || (offset & 1) || offset > first_trailer ||
-        count > (first_trailer - offset) / sizeof(UWORD))
-        return NULL;
-
-    return (const UBYTE *)record + offset;
-}
-
 ULONG NTFSRestoreRecord(void *record, ULONG bytes, const char *magic)
 {
-    const UBYTE *sequence = UpdateSequence(record, bytes, magic);
-    UBYTE *data = record;
-    ULONG sector;
+    enum NTFSRecordResult result = NTFSDecodeRecord(record, bytes, magic);
 
-    if (!sequence)
-        return ERROR_OBJECT_WRONG_TYPE;
-
-    /* Validate every trailer before restoring any of them. */
-    for (sector = NTFS_UPDATE_STRIDE; sector <= bytes; sector += NTFS_UPDATE_STRIDE)
-        if (memcmp(data + sector - sizeof(UWORD), sequence, sizeof(UWORD)) != 0)
-            return ERROR_NOT_IMPLEMENTED;
-
-    for (sector = NTFS_UPDATE_STRIDE; sector <= bytes; sector += NTFS_UPDATE_STRIDE) {
-        sequence += sizeof(UWORD);
-        memcpy(data + sector - sizeof(UWORD), sequence, sizeof(UWORD));
-    }
-    return 0;
+    if (result == NTFS_RECORD_OK)
+        return 0;
+    return result == NTFS_RECORD_TORN ? ERROR_NOT_IMPLEMENTED : ERROR_OBJECT_WRONG_TYPE;
 }
 
-/*
- * Encode a private decoded record into a disjoint buffer of the same size.
- * Advance its update sequence so the next encoding uses a different tag.
- */
 ULONG NTFSProtectRecord(void *record, void *disk_record, ULONG bytes, const char *magic)
 {
-    const UBYTE *sequence = UpdateSequence(record, bytes, magic);
-    UBYTE *source = record;
-    UBYTE *output = disk_record;
-    UBYTE *saved;
-    IPTR src_address = (IPTR)source, dst_address = (IPTR)output;
-    IPTR distance = src_address < dst_address ? dst_address - src_address : src_address - dst_address;
-    UWORD number;
-    ULONG sector;
-
-    if (!sequence || !output || distance < bytes)
-        return ERROR_OBJECT_WRONG_TYPE;
-
-    memcpy(output, source, bytes);
-    saved = output + (sequence - source);
-    memcpy(&number, sequence, sizeof(number));
-    number = AROS_LE2WORD(number) + 1;
-    if (number == 0 || number == 0xffff)
-        number = 1;
-    number = AROS_WORD2LE(number);
-    memcpy(saved, &number, sizeof(number));
-    memcpy(source + (sequence - source), &number, sizeof(number));
-
-    for (sector = NTFS_UPDATE_STRIDE; sector <= bytes; sector += NTFS_UPDATE_STRIDE) {
-        UBYTE *trailer = output + sector - sizeof(UWORD);
-        saved += sizeof(UWORD);
-        memcpy(saved, trailer, sizeof(UWORD));
-        memcpy(trailer, &number, sizeof(number));
-    }
-    return 0;
+    return NTFSEncodeRecord(record, disk_record, bytes, magic) == NTFS_RECORD_OK ?
+        0 : ERROR_OBJECT_WRONG_TYPE;
 }
 
 struct MFTAttr *GetMappingPairPos(UBYTE *mappos, int nn, UQUAD *val, int sig)
