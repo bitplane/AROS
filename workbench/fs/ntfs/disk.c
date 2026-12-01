@@ -141,9 +141,11 @@ static void AdoptFileLock(struct ExtFileLock *lock, struct FSData *volume)
     lock->recheck_overwrite = lock->can_overwrite;
     AdoptMFTEntry(&lock->dir->ioh.mft, volume);
     lock->dir->ioh.data = volume;
-    lock->entry->data = volume;
-    if (lock->entry->entry)
-        AdoptMFTEntry(lock->entry->entry, volume);
+    if (lock->entry) {
+        lock->entry->data = volume;
+        if (lock->entry->entry)
+            AdoptMFTEntry(lock->entry->entry, volume);
+    }
 }
 
 void DoDiskInsert(void)
