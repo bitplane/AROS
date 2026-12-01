@@ -291,7 +291,11 @@ void ProcessPackets(void)
             ULONG written;
 
             res = -1;
-            if (!fl || (!buffer && want != 0) || want < 0 || want > 0x7fffffffL) {
+            if (!fl || (!buffer && want != 0)) {
+                err = ERROR_REQUIRED_ARG_MISSING;
+                break;
+            }
+            if (want < 0 || want > 0x7fffffffL) {
                 err = ERROR_BAD_NUMBER;
                 break;
             }
