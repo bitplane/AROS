@@ -286,41 +286,20 @@ void ProcessPackets(void)
 
         case ACTION_WRITE: {
             struct ExtFileLock *fl = BADDR(pkt->dp_Arg1);
-            ULONG want = pkt->dp_Arg3;
-#if !defined(NTFS_READONLY)
-            APTR buffer = (APTR)pkt->dp_Arg2;
-            UQUAD written;
+            UBYTE *buffer = (UBYTE *)pkt->dp_Arg2;
+            SIPTR want = pkt->dp_Arg3;
+            ULONG written;
 
-            if (buffer == NULL) {
-                res = -1;
-                err = ERROR_REQUIRED_ARG_MISSING;
+            res = -1;
+            if (!fl || (!buffer && want != 0) || want < 0 || want > 0x7fffffffL) {
+                err = ERROR_BAD_NUMBER;
                 break;
             }
-#endif
-            D(bug("[NTFS] %s: ** WRITE: lock 0x%08x (dir %ld/%ld pos %ld) want %ld\n", __func__,
-                  pkt->dp_Arg1,
-                  (fl != NULL && fl->dir != NULL) ? fl->dir->ioh.mft.mftrec_no : FILE_ROOT, (fl != NULL && fl->entry != NULL) ? fl->entry->no : -1,
-                  fl->pos,
-                  want));
-#if defined(NTFS_READONLY)
-            res = ERROR_DISK_WRITE_PROTECTED;
-            (void)fl; // unused
-            (void)want; // unused
-#else
-            if ((err = TestLock(fl))) {
-                res = -1;
+            if ((err = TestLock(fl)) != 0)
                 break;
-            }
-
-            if ((err = OpWrite(fl, buffer, want, &written)) != 0)
-                res = -1;
-            else {
-                if (written > 0x7FFFFFFF)
-                    res = 0x7FFFFFFF;
-                else
-                    res = written;
-            }
-#endif
+            err = OpWrite(fl, buffer, (ULONG)want, &written);
+            if (err == 0 || written != 0)
+                res = written;
             break;
         }
 

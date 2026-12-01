@@ -251,6 +251,7 @@ LONG LockFile(struct DirEntry *de, LONG access, struct ExtFileLock **lock)
 
     fl->pos = 0;
 
+    fl->can_overwrite = FALSE;
     fl->do_notify = FALSE;
 
     fl->gl = gl;
@@ -312,6 +313,7 @@ LONG LockRoot(LONG access, struct ExtFileLock **lock)
 
     fl->pos = 0;
 
+    fl->can_overwrite = FALSE;
     fl->do_notify = FALSE;
 
     if (IsListEmpty(&glob->data->info->root_lock.locks))

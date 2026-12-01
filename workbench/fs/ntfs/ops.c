@@ -208,6 +208,7 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
 
         // INPUT/UPDATE use the file as/is
         if (action != ACTION_FINDOUTPUT) {
+            lock->can_overwrite = action == ACTION_FINDUPDATE && lock->data->overwrite;
             D(bug("[NTFS] %s: returning the lock\n", __func__));
             *filelock = lock;
             return 0;
@@ -345,17 +346,24 @@ LONG OpRead(struct ExtFileLock *lock, UBYTE *data, UQUAD want, UQUAD *read)
     return err;
 }
 
-LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, UQUAD want, UQUAD *written)
+LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
 {
-    LONG err = 0;
+    LONG err;
 
-    D(bug("[NTFS]: %s()\n", __func__));
-#if defined(NTFS_READONLY)
-    err = ERROR_DISK_WRITE_PROTECTED;
-#else
-    D(bug("[NTFS] %s: %u bytes, pos %u\n", __func__, (IPTR)want, (IPTR)lock->pos));
-#endif
+    *written = 0;
+    if (lock->data != glob->data)
+        return ERROR_DEVICE_NOT_MOUNTED;
+    if (!lock->data->overwrite || !lock->can_overwrite || lock->fl_Access != EXCLUSIVE_LOCK)
+        return ERROR_DISK_WRITE_PROTECTED;
+    if (want == 0)
+        return 0;
+    if (lock->gl->attr & ATTR_READ_ONLY)
+        return ERROR_WRITE_PROTECTED;
 
+    err = OverwriteMFTData(lock->entry->entry, lock->pos, data, want, written);
+    lock->pos += *written;
+    if (*written)
+        lock->do_notify = TRUE;
     return err;
 }
 
