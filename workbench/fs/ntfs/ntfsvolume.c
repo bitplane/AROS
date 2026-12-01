@@ -3,17 +3,141 @@
  * Distributed under the same terms as AROS itself.
  */
 
+#define _XOPEN_SOURCE 700
+
+#include <errno.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#ifdef __AROS__
+#include <proto/dos.h>
+#endif
 
 #include "volume_image.h"
+
+/* Stage the image in an exclusively created sibling directory. AROS
+ * open(O_EXCL) currently tests for existence before it opens a new file.
+ */
+static int ReserveDirectory(const char *path, char **directory, char **temporary)
+{
+    const char *separator = strrchr(path, '/');
+    struct timeval now;
+    size_t prefix, extent;
+    unsigned i;
+    uint32_t tag;
+
+#ifdef __AROS__
+    const char *colon = strrchr(path, ':');
+    if (colon && (!separator || colon > separator))
+        separator = colon;
+#endif
+    prefix = separator ? (size_t)(separator - path + 1) : 0;
+    if (gettimeofday(&now, NULL) != 0)
+        return 0;
+    tag = (uint32_t)now.tv_sec ^ ((uint32_t)now.tv_usec << 12) ^ (uint32_t)getpid();
+    extent = prefix + 24;
+    *directory = malloc(extent);
+    *temporary = malloc(extent + 8);
+    if (!*directory || !*temporary)
+        return 0;
+    memcpy(*directory, path, prefix);
+    for (i = 0; i < 16; ++i) {
+        snprintf(*directory + prefix, extent - prefix, ".ntfsvol-%08lx-%02x",
+                 (unsigned long)tag, i);
+        if (mkdir(*directory, 0700) == 0) {
+            snprintf(*temporary, extent + 8, "%s/image", *directory);
+            return 1;
+        }
+        if (errno != EEXIST)
+            break;
+    }
+    return 0;
+}
+
+/* DOS Rename refuses an occupied destination. POSIX rename replaces it. */
+static int PublishImage(const char *temporary, const char *path)
+{
+#ifdef __AROS__
+    if (!Rename((CONST_STRPTR)temporary, (CONST_STRPTR)path)) {
+        fprintf(stderr, "%s: could not publish image (DOS error %ld)\n", path, (long)IoErr());
+        return 0;
+    }
+    return 1;
+#else
+    if (link(temporary, path) != 0) {
+        perror(path);
+        return 0;
+    }
+    return 1;
+#endif
+}
+
+static int CreateImage(const char *path, const char *label, const char *size)
+{
+    char *end, *directory = NULL, *temporary = NULL;
+    unsigned long mib;
+    struct stat existing;
+    int ok = 0, reserved = 0;
+    FILE *out;
+
+    errno = 0;
+    mib = strtoul(size, &end, 10);
+    if (*end || errno || mib < 16 || mib > 512) {
+        fputs("Image size must be 16 to 512 MiB\n", stderr);
+        return 0;
+    }
+    if (!*label || strlen(label) > 29 || strspn(label,
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_ ") != strlen(label)) {
+        fputs("Use a 1 to 29 character label with ASCII letters, digits, spaces, '-' or '_'\n", stderr);
+        return 0;
+    }
+    if (stat(path, &existing) == 0) {
+        errno = EEXIST;
+        perror(path);
+        return 0;
+    }
+    reserved = ReserveDirectory(path, &directory, &temporary);
+    if (!reserved) {
+        perror(path);
+        goto done;
+    }
+    out = fopen(temporary, "w+b");
+    if (!out) {
+        perror(temporary);
+        goto done;
+    }
+    ok = FormatVolumeImage(out, (unsigned)mib, label) && CheckVolumeImage(out);
+    if (fclose(out) != 0)
+        ok = 0;
+    if (!ok)
+        fprintf(stderr, "The new NTFS image could not be created and checked: %s\n", path);
+    else
+        ok = PublishImage(temporary, path);
+
+done:
+    if (reserved) {
+        remove(temporary);
+        rmdir(directory);
+    }
+    free(temporary);
+    free(directory);
+    return ok;
+}
 
 int main(int argc, char **argv)
 {
     FILE *image;
     int ok;
 
+    if ((argc == 4 || argc == 5) && !strcmp(argv[1], "format"))
+        return CreateImage(argv[2], argv[3], argc == 5 ? argv[4] : "64") ? 0 : 20;
+
     if (argc != 3 || strcmp(argv[1], "check") != 0) {
-        fputs("Usage: NTFSVolume check IMAGE\n", stderr);
+        fputs("Usage: NTFSVolume check IMAGE\n"
+              "       NTFSVolume format NEW_IMAGE LABEL [SIZE_MIB]\n", stderr);
         return 20;
     }
     image = fopen(argv[2], "rb");
