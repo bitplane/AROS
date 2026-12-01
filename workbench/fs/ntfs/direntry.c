@@ -281,7 +281,7 @@ LONG GetDirEntry(struct DirHandle *dh, ULONG no, struct DirEntry *de)
                     if ((ReadMFTAttrib
                             (&dh->idx_attr, de->key->indx, i * (dh->ioh.data->idx_size << SECTORSIZE_SHIFT),
                              (dh->ioh.data->idx_size << SECTORSIZE_SHIFT), 0))
-                            || (PostProcessMFTRecord(dh->ioh.data, (struct MFTRecordEntry *)de->key->indx, dh->ioh.data->idx_size, "INDX"))) {
+                            || (NTFSRestoreRecord(de->key->indx, dh->ioh.data->idx_size << SECTORSIZE_SHIFT, "INDX"))) {
                         ret = ERROR_UNKNOWN;
                         goto done;
                     }

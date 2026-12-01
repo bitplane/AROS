@@ -131,84 +131,84 @@ static ULONG NTFSListEntryLength(struct MFTAttr *entry, struct MFTAttr *end)
     return length;
 }
 
-ULONG PostProcessMFTRecord(struct FSData *fs_data, struct MFTRecordEntry *record, int len, UBYTE *magic)
+/* The on-disk update sequence stride is independent of device geometry. */
+#define NTFS_UPDATE_STRIDE 512
+
+static const UBYTE *UpdateSequence(const void *record, ULONG bytes, const char *magic)
 {
-    UWORD seqarray_len, seqnum;
-    ULONG bytes, offset, count;
-    UBYTE *seqarray, *buf;
+    const struct MFTRecordMSH *header = record;
+    const ULONG first_trailer = NTFS_UPDATE_STRIDE - sizeof(UWORD);
+    ULONG offset, count;
 
-    buf = (UBYTE *)record;
+    if (!header || !magic || bytes < NTFS_UPDATE_STRIDE || bytes % NTFS_UPDATE_STRIDE ||
+        memcmp(header->magic, magic, sizeof(header->magic)) != 0)
+        return NULL;
 
-    D(bug("[NTFS]: %s(%.4s)\n", __func__, magic));
+    offset = AROS_LE2WORD(header->usa_offset);
+    count = AROS_LE2WORD(header->usa_count);
+    if (count != bytes / NTFS_UPDATE_STRIDE + 1 ||
+        offset < sizeof(*header) || (offset & 1) || offset > first_trailer ||
+        count > (first_trailer - offset) / sizeof(UWORD))
+        return NULL;
 
-    if (record == NULL || magic == NULL || fs_data == NULL) {
-        D(bug("[NTFS] %s: NULL pointer passed\n", __func__));
-        return ERROR_REQUIRED_ARG_MISSING;
-    }
+    return (const UBYTE *)record + offset;
+}
 
-    if (len <= 0 || fs_data->sectorsize < sizeof(struct MFTRecordMSH) ||
-        (ULONG)len > 0xffffffffUL / fs_data->sectorsize)
+ULONG NTFSRestoreRecord(void *record, ULONG bytes, const char *magic)
+{
+    const UBYTE *sequence = UpdateSequence(record, bytes, magic);
+    UBYTE *data = record;
+    ULONG sector;
+
+    if (!sequence)
         return ERROR_OBJECT_WRONG_TYPE;
-    bytes = (ULONG)len * fs_data->sectorsize;
-    offset = AROS_LE2WORD(record->header.usa_offset);
-    count = AROS_LE2WORD(record->header.usa_count);
-    if (offset < sizeof(struct MFTRecordMSH) || (offset & 1) || offset > bytes ||
-        count < 2 || count > (bytes - offset) / sizeof(UWORD))
-        return ERROR_OBJECT_WRONG_TYPE;
 
-    /* Perform post-read MST fixup by applying the sequence array to acquired blocks */
-
-    D(bug("[NTFS] %s: FSData @ 0x%p\n", __func__, fs_data));
-    D(bug("[NTFS] %s: MFTRecordEntry @ 0x%p\n", __func__, record));
-
-    if (memcmp(record->header.magic, magic, 4)) {
-        D(
-            bug("[NTFS] %s: record magic mismatch (got '%.4s')\n", __func__, record->header.magic);
-        )
-        return ERROR_OBJECT_WRONG_TYPE ;
-    }
-
-    seqarray_len = AROS_LE2WORD(record->header.usa_count) - 1;
-
-    if (seqarray_len != len) {
-        D(bug("[NTFS] %s: fixup error - sequence array size (%d) != record size (%d)\n",
-              __func__, seqarray_len, len));
-        return ERROR_NOT_IMPLEMENTED;
-    }
-
-    if (seqarray_len == 0) {
-        D(bug("[NTFS] %s: fixup error - sequence array size != record size\n", __func__));
-        return  ERROR_NOT_IMPLEMENTED;
-    }
-
-    seqarray = (char *)record + AROS_LE2WORD(record->header.usa_offset);
-    seqnum = AROS_LE2WORD(*((UWORD*)seqarray));
-
-    D(bug("[NTFS] %s: update sequence = %u (usa_offset %u)\n", __func__, seqnum, AROS_LE2WORD(record->header.usa_offset)));
-
-    while (seqarray_len > 0) {
-        buf += fs_data->sectorsize;
-        seqarray += 2;
-        if (AROS_LE2WORD(*((UWORD*)(buf - 2))) != seqnum) {
-            D(bug("[NTFS] %s: update sequence mismatch  @ 0x%p (%u != %u)\n", __func__, buf, AROS_LE2WORD(*((UWORD*)buf)), seqnum));
+    /* Validate every trailer before restoring any of them. */
+    for (sector = NTFS_UPDATE_STRIDE; sector <= bytes; sector += NTFS_UPDATE_STRIDE)
+        if (memcmp(data + sector - sizeof(UWORD), sequence, sizeof(UWORD)) != 0)
             return ERROR_NOT_IMPLEMENTED;
-        }
 
-        *((UWORD*)(buf - 2)) = *((UWORD*)seqarray);
-        seqarray_len--;
+    for (sector = NTFS_UPDATE_STRIDE; sector <= bytes; sector += NTFS_UPDATE_STRIDE) {
+        sequence += sizeof(UWORD);
+        memcpy(data + sector - sizeof(UWORD), sequence, sizeof(UWORD));
     }
-
-    D(bug("[NTFS] %s: record fixup complete\n", __func__));
-
     return 0;
 }
 
-ULONG PreProcessMFTRecord(struct FSData *fs_data, struct MFTRecordEntry *record, int len)
+/*
+ * Encode a private decoded record into a disjoint buffer of the same size.
+ * Advance its update sequence so the next encoding uses a different tag.
+ */
+ULONG NTFSProtectRecord(void *record, void *disk_record, ULONG bytes, const char *magic)
 {
-    D(bug("[NTFS]: %s(MFTRecordEntry @ 0x%p)\n", __func__, record));
+    const UBYTE *sequence = UpdateSequence(record, bytes, magic);
+    UBYTE *source = record;
+    UBYTE *output = disk_record;
+    UBYTE *saved;
+    IPTR src_address = (IPTR)source, dst_address = (IPTR)output;
+    IPTR distance = src_address < dst_address ? dst_address - src_address : src_address - dst_address;
+    UWORD number;
+    ULONG sector;
 
-    /* Perform pre-write MST fixup.  set the sequence numbers of blocks */
+    if (!sequence || !output || distance < bytes)
+        return ERROR_OBJECT_WRONG_TYPE;
 
+    memcpy(output, source, bytes);
+    saved = output + (sequence - source);
+    memcpy(&number, sequence, sizeof(number));
+    number = AROS_LE2WORD(number) + 1;
+    if (number == 0 || number == 0xffff)
+        number = 1;
+    number = AROS_WORD2LE(number);
+    memcpy(saved, &number, sizeof(number));
+    memcpy(source + (sequence - source), &number, sizeof(number));
+
+    for (sector = NTFS_UPDATE_STRIDE; sector <= bytes; sector += NTFS_UPDATE_STRIDE) {
+        UBYTE *trailer = output + sector - sizeof(UWORD);
+        saved += sizeof(UWORD);
+        memcpy(saved, trailer, sizeof(UWORD));
+        memcpy(trailer, &number, sizeof(number));
+    }
     return 0;
 }
 
@@ -693,7 +693,7 @@ static IPTR ReadMFTRecord(struct NTFSMFTEntry *mft, UBYTE *buf, ULONG mft_id)
     bug("\n");
     )
 #endif
-    err = PostProcessMFTRecord (mft->data, (struct MFTRecordEntry *)buf, mft->data->mft_size, "FILE");
+    err = NTFSRestoreRecord(buf, mft->data->mft_size << SECTORSIZE_SHIFT, "FILE");
 
     if (err == 0) {
         if (!ValidateMFTRecord((struct MFTRecordEntry *)buf, mft->data->mft_size << SECTORSIZE_SHIFT)) {
@@ -809,8 +809,7 @@ struct MFTAttr *FindMFTAttrib(struct NTFSMFTAttr *at, UBYTE attr)
                 return NULL;
             }
             FreeMFTAttrib(&base_at);
-            if (PostProcessMFTRecord(at->mft->data,
-                (struct MFTRecordEntry *)at->emft_buf, at->mft->data->mft_size, "FILE"))
+            if (NTFSRestoreRecord(at->emft_buf, record_size, "FILE"))
                 return NULL;
         } else if (ReadMFTRecord(at->mft, (UBYTE *)at->emft_buf, (ULONG)reference))
             return NULL;
@@ -1285,7 +1284,7 @@ LONG ReadBootSector(struct FSData *fs_data )
 #endif
 
     fs_data->mft.data = fs_data;
-    if ((err = PostProcessMFTRecord (fs_data, (struct MFTRecordEntry *)fs_data->mft.buf, fs_data->mft_size, "FILE")) != 0) {
+    if ((err = NTFSRestoreRecord(fs_data->mft.buf, fs_data->mft_size << SECTORSIZE_SHIFT, "FILE")) != 0) {
         goto cleanup;
     }
 
