@@ -1565,15 +1565,7 @@ cleanup:
     if (boot)
         FreeMem(boot, bsize);
 
-    if (fs_data->mft.buf) {
-        FreeMem(fs_data->mft.buf, fs_data->mft_size * fs_data->sectorsize);
-        fs_data->mft.buf = NULL;
-    }
-
-    if (fs_data->cache) {
-        Cache_DestroyCache(fs_data->cache);
-        fs_data->cache = NULL;
-    }
+    FreeBootSector(fs_data);
 
     return err;
 }
