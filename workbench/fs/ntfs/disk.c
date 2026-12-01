@@ -410,7 +410,7 @@ LONG FlushVolume(void)
     struct IOStdReq *io = &glob->diskioreq->iotd_Req;
 
     if (!volume)
-        return ERROR_NO_DISK;
+        return 0;
     if (!Cache_Flush(volume->cache))
         return ERROR_UNKNOWN;
     if (volume->needs_update) {
