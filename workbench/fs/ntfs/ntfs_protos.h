@@ -58,8 +58,8 @@ LONG SetDirEntryName(struct DirEntry *, STRPTR, ULONG);
 /* ntfs.c */
 LONG ReadBootSector (struct FSData *);
 void FreeBootSector(struct FSData *);
-ULONG PostProcessMFTRecord(struct FSData *, struct MFTRecordEntry *, int, UBYTE *);
-ULONG PreProcessMFTRecord(struct FSData *, struct MFTRecordEntry *, int);
+ULONG NTFSRestoreRecord(void *record, ULONG bytes, const char *magic);
+ULONG NTFSProtectRecord(void *record, void *disk_record, ULONG bytes, const char *magic);
 IPTR InitMFTEntry(struct NTFSMFTEntry *, ULONG);
 IPTR ReadMFTAttribData(struct NTFSMFTAttr *, struct MFTAttr *, UBYTE *, UQUAD, ULONG, int);
 IPTR ReadMFTAttrib(struct NTFSMFTAttr *, UBYTE *, UQUAD, ULONG, int);
