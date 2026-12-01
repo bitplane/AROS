@@ -130,13 +130,11 @@ LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD
     LONG err = ERROR_NOT_A_DOS_DISK, pending;
     UQUAD home;
 
-    /* The first experiment covers 1 KiB records and 4 KiB clusters. */
-    if (volume->mft_size != 2 || volume->cluster_sectors != NTFS_JOURNAL_SECTORS ||
-        ((volume->first_device_sector | partition_sectors) & (NTFS_JOURNAL_SECTORS - 1)))
-        return err;
     if (partition_sectors <= NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS ||
-        partition_sectors - NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS <= volume->total_sectors)
-        return err;
+        partition_sectors - NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS <= volume->total_sectors) {
+        volume->timestamps = FALSE;
+        return 0;
+    }
 
     volume->journal_sector = partition_sectors - NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS;
     volume->journal_serial = serial;
@@ -147,6 +145,35 @@ LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD
     after = before + NTFS_JOURNAL_BYTES;
     current = after + NTFS_JOURNAL_BYTES;
     record = (struct JournalRecord *)block;
+
+    if (ReadJournalTail(volume, JOURNAL_OWNER_UNIT, block)) {
+        err = ERROR_UNKNOWN;
+        goto done;
+    }
+    if (memcmp(record->magic, NTFS_JOURNAL_OWNER, sizeof(record->magic)) != 0) {
+        /* A plain volume can still be mounted read-only. If its tail
+         * contains a published log for this volume, keep it offline. */
+        err = ERROR_UNKNOWN;
+        if (ReadJournalTail(volume, JOURNAL_TOKEN_UNIT, block))
+            goto done;
+        if (JournalPending(block) != 0) {
+            if (ReadJournalTail(volume, JOURNAL_DESCRIPTOR_UNIT, block))
+                goto done;
+            if (ValidJournalRecord(record, JOURNAL_DESCRIPTOR, volume))
+                goto done;
+        }
+        volume->timestamps = FALSE;
+        err = 0;
+        goto done;
+    }
+    /* A recognized owner may need recovery, even if writes are blocked. */
+    if (volume->mft_size != 2 || volume->cluster_sectors != NTFS_JOURNAL_SECTORS ||
+        ((volume->first_device_sector | partition_sectors) & (NTFS_JOURNAL_SECTORS - 1)))
+        goto done;
+    if (!ProbeWriteMedia(volume)) {
+        err = ERROR_DISK_WRITE_PROTECTED;
+        goto done;
+    }
 
     if (AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_OWNER_UNIT), block) ||
         !ValidJournalRecord(record, NTFS_JOURNAL_OWNER, volume) || record->before_crc || record->image_crc)
