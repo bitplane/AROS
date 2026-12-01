@@ -65,6 +65,9 @@ LONG TestLock(struct ExtFileLock *fl)
     if (fl && fl->magic != ID_NTFS_DISK)
         return ERROR_OBJECT_WRONG_TYPE;
 
+    if (glob->data->journal_failed)
+        return ERROR_OBJECT_IN_USE;
+
     return 0;
 }
 

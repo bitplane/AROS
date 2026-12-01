@@ -455,8 +455,13 @@ void ProcessPackets(void)
                   pkt->dp_Arg1,
                   (fl != NULL && fl->dir != NULL) ? fl->dir->ioh.mft.mftrec_no : FILE_ROOT, (fl != NULL && fl->entry != NULL) ? fl->entry->no : -1));
 
-            if ((err = TestLock(fl)))
-                break;
+            err = TestLock(fl);
+            if (err) {
+                /* A stopped journal must still let callers release files. */
+                if (err != ERROR_OBJECT_IN_USE || !fl || !glob->data || !glob->data->journal_failed)
+                    break;
+                err = 0;
+            }
 
             FreeLock(fl);
 
@@ -514,7 +519,7 @@ void ProcessPackets(void)
         }
 
         case ACTION_FLUSH:
-            err = FlushVolume();
+            err = glob->data && glob->data->journal_failed ? ERROR_UNKNOWN : FlushVolume();
             if (err == 0)
                 res = DOSTRUE;
             break;
@@ -526,7 +531,15 @@ void ProcessPackets(void)
                   inhibit == DOSTRUE ? "" : "un"));
 
             if (inhibit == DOSTRUE) {
-                if (glob->disk_inhibited == 0 && glob->data && (err = FlushVolume()) != 0)
+                struct FSData *volume = glob->data;
+
+                if (volume && volume->journal_failed &&
+                    !(IsListEmpty(&volume->info->locks) && IsListEmpty(&volume->info->notifies))) {
+                    err = ERROR_OBJECT_IN_USE;
+                    break;
+                }
+                if (glob->disk_inhibited == 0 && volume && !volume->journal_failed &&
+                    (err = FlushVolume()) != 0)
                     break;
                 glob->disk_inhibited++;
                 if (glob->disk_inhibited == 1)
@@ -558,7 +571,7 @@ void ProcessPackets(void)
                 break;
             }
 
-            if (glob->data && (err = FlushVolume()) != 0)
+            if (glob->data && !glob->data->journal_failed && (err = FlushVolume()) != 0)
                 break;
 
             /* clear our message port from notification requests so DOS won't send
@@ -837,17 +850,14 @@ void ProcessPackets(void)
             }
 #endif
 
-#if defined(NTFS_NO_METADATA_WRITES)
-            err = ERROR_DISK_WRITE_PROTECTED;
-            (void)fl; // unused
-            (void)name; // unused
-            (void)ds; // unused
-#else
+            if (!glob->data || !glob->data->timestamps) {
+                err = ERROR_DISK_WRITE_PROTECTED;
+                break;
+            }
             if ((err = TestLock(fl)))
                 break;
-
-            err = OpSetDate(fl, AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name), ds);
-#endif
+            if (!(err = OpSetDate(fl, AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name), ds)))
+                res = DOSTRUE;
             break;
         }
 

@@ -1,0 +1,252 @@
+/*
+ * Copyright (C) 2026, The AROS Development Team. All rights reserved.
+ * Distributed under the same terms as AROS itself.
+ *
+ * Experimental redo log for a dedicated, explicitly provisioned volume.
+ * The mount partition ends with five 4 KiB units beyond the NTFS backup
+ * boot sector: ownership header, old and new images, descriptor and token.
+ * The ownership header binds the journal to one preselected user MFT page.
+ */
+
+#include <aros/macros.h>
+#include <dos/dos.h>
+#include <proto/exec.h>
+#include <string.h>
+
+#include "ntfs_fs.h"
+#include "ntfs_protos.h"
+#include "journal.h"
+
+#define JOURNAL_OWNER "AROSNTF3"
+#define JOURNAL_DESCRIPTOR "AROSTXN3"
+#define JOURNAL_TOKEN 0xa5
+
+struct JournalRecord {
+    UBYTE magic[8];
+    UQUAD serial;
+    UQUAD partition_start;
+    UQUAD volume_sectors;
+    UQUAD home;
+    ULONG before_crc;
+    ULONG image_crc;
+    ULONG header_crc;
+} __packed;
+
+static ULONG JournalCRC(const void *data, ULONG length)
+{
+    const UBYTE *bytes = data;
+    ULONG crc = 0xffffffffUL;
+    ULONG bit;
+
+    while (length--) {
+        crc ^= *bytes++;
+        for (bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320UL : 0);
+    }
+    return ~crc;
+}
+
+static BOOL ValidJournalRecord(const struct JournalRecord *rec, const char *magic,
+                               const struct FSData *volume)
+{
+    return memcmp(rec->magic, magic, sizeof(rec->magic)) == 0 &&
+        AROS_LE2QUAD(rec->serial) == volume->journal_serial &&
+        AROS_LE2QUAD(rec->partition_start) == volume->first_device_sector &&
+        AROS_LE2QUAD(rec->volume_sectors) == volume->total_sectors &&
+        AROS_LE2LONG(rec->header_crc) ==
+            JournalCRC(rec, sizeof(*rec) - sizeof(rec->header_crc));
+}
+
+enum JournalUnit {
+    JOURNAL_OWNER_UNIT,
+    JOURNAL_BEFORE_UNIT,
+    JOURNAL_AFTER_UNIT,
+    JOURNAL_DESCRIPTOR_UNIT,
+    JOURNAL_TOKEN_UNIT
+};
+
+static UQUAD JournalSector(const struct FSData *volume, enum JournalUnit unit)
+{
+    return volume->journal_sector + unit * NTFS_JOURNAL_SECTORS;
+}
+
+static BOOL WriteAndFlush(struct FSData *volume, UQUAD sector, UBYTE *image)
+{
+    return AccessJournalBlock(volume, TRUE, sector, image) == 0 &&
+        FlushJournalDevice(volume);
+}
+
+/*
+ * A token is published only after both the descriptor and image are durable.
+ * Clearing it starts only after the home unit is durable. A mix of old and
+ * new token bytes on either transition therefore calls for the same replay.
+ */
+static LONG JournalPending(const UBYTE *block)
+{
+    LONG pending = 0;
+    ULONG i;
+
+    for (i = 0; i < NTFS_JOURNAL_BYTES; i++) {
+        if (block[i] == JOURNAL_TOKEN)
+            pending = 1;
+        else if (block[i] != 0)
+            return -1;
+    }
+    return pending;
+}
+
+/*
+ * Recover old/new mixtures from interrupted home writes. Unexpected bytes
+ * require offline investigation, even if they are in a neighbouring record.
+ * This fence is for accidental changes, not concurrent foreign writers.
+ */
+static BOOL MatchesImages(const UBYTE *current, const UBYTE *before, const UBYTE *after)
+{
+    ULONG i;
+
+    for (i = 0; i < NTFS_JOURNAL_BYTES; i++)
+        if (current[i] != before[i] && current[i] != after[i])
+            return FALSE;
+    return TRUE;
+}
+
+static BOOL ValidChangedRecord(struct FSData *volume, const UBYTE *before,
+                               const UBYTE *after, UBYTE *scratch)
+{
+    ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT;
+    ULONG offset;
+    BOOL changed = FALSE;
+
+    for (offset = 0; offset < NTFS_JOURNAL_BYTES; offset += bytes) {
+        if (memcmp(before + offset, after + offset, bytes) == 0)
+            continue;
+        if (changed)
+            return FALSE;
+        memcpy(scratch, after + offset, bytes);
+        if (NTFSRestoreRecord(scratch, bytes, "FILE") != 0)
+            return FALSE;
+        changed = TRUE;
+    }
+    return changed;
+}
+
+/* Read the journal without issuing writes. Pin a clean cache page with the
+ * proposed image so mount can validate the directory and volume state even
+ * if the actual home page is torn. The caller releases the pin on all exits.
+ */
+LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD serial,
+                           APTR *pin, UBYTE **cached)
+{
+    UBYTE *block, *before, *after, *current;
+    struct JournalRecord *record;
+    LONG err = ERROR_NOT_A_DOS_DISK, pending;
+    UQUAD home;
+
+    /* The first experiment covers 1 KiB records and 4 KiB clusters. */
+    if (volume->mft_size != 2 || volume->cluster_sectors != NTFS_JOURNAL_SECTORS ||
+        ((volume->first_device_sector | partition_sectors) & (NTFS_JOURNAL_SECTORS - 1)))
+        return err;
+    if (partition_sectors <= NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS ||
+        partition_sectors - NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS <= volume->total_sectors)
+        return err;
+
+    volume->journal_sector = partition_sectors - NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS;
+    volume->journal_serial = serial;
+    block = AllocVec(4 * NTFS_JOURNAL_BYTES, MEMF_ANY);
+    if (!block)
+        return ERROR_NO_FREE_STORE;
+    before = block + NTFS_JOURNAL_BYTES;
+    after = before + NTFS_JOURNAL_BYTES;
+    current = after + NTFS_JOURNAL_BYTES;
+    record = (struct JournalRecord *)block;
+
+    if (AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_OWNER_UNIT), block) ||
+        !ValidJournalRecord(record, JOURNAL_OWNER, volume) || record->before_crc || record->image_crc)
+        goto done;
+    home = AROS_LE2QUAD(record->home);
+    if (!TimestampMFTPage(volume, home))
+        goto done;
+    volume->journal_home = home;
+
+    err = ERROR_UNKNOWN;
+    if (AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_TOKEN_UNIT), block))
+        goto done;
+    pending = JournalPending(block);
+    if (pending < 0)
+        goto done;
+    if (pending) {
+        if (AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_DESCRIPTOR_UNIT), block) ||
+            !ValidJournalRecord(record, JOURNAL_DESCRIPTOR, volume) ||
+            AROS_LE2QUAD(record->home) != home ||
+            AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_BEFORE_UNIT), before) ||
+            AROS_LE2LONG(record->before_crc) != JournalCRC(before, NTFS_JOURNAL_BYTES) ||
+            AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_AFTER_UNIT), after) ||
+            AROS_LE2LONG(record->image_crc) != JournalCRC(after, NTFS_JOURNAL_BYTES) ||
+            !ValidChangedRecord(volume, before, after, current))
+            goto done;
+
+        *pin = Cache_GetBlock(volume->cache, home, cached);
+        if (!*pin)
+            goto done;
+        if (!MatchesImages(*cached, before, after))
+            goto done;
+        memcpy(*cached, after, NTFS_JOURNAL_BYTES);
+    }
+    err = 0;
+
+done:
+    FreeVec(block);
+    return err;
+}
+
+LONG ReplayTimestampJournal(struct FSData *volume, UBYTE *image)
+{
+    UBYTE *clear = AllocVec(NTFS_JOURNAL_BYTES, MEMF_ANY | MEMF_CLEAR);
+    BOOL ok;
+
+    if (!clear)
+        return ERROR_NO_FREE_STORE;
+    ok = WriteAndFlush(volume, volume->journal_home, image) &&
+        WriteAndFlush(volume, JournalSector(volume, JOURNAL_TOKEN_UNIT), clear);
+    FreeVec(clear);
+    return ok ? 0 : ERROR_UNKNOWN;
+}
+
+LONG CommitTimestampJournal(struct FSData *volume, UBYTE *before, UBYTE *after)
+{
+    UBYTE *block = AllocVec(NTFS_JOURNAL_BYTES, MEMF_ANY | MEMF_CLEAR);
+    struct JournalRecord *record = (struct JournalRecord *)block;
+    UQUAD token = JournalSector(volume, JOURNAL_TOKEN_UNIT);
+    LONG err = ERROR_UNKNOWN;
+
+    if (!block)
+        return ERROR_NO_FREE_STORE;
+
+    memcpy(record->magic, JOURNAL_DESCRIPTOR, sizeof(record->magic));
+    record->serial = AROS_QUAD2LE(volume->journal_serial);
+    record->partition_start = AROS_QUAD2LE(volume->first_device_sector);
+    record->volume_sectors = AROS_QUAD2LE(volume->total_sectors);
+    record->home = AROS_QUAD2LE(volume->journal_home);
+    record->before_crc = AROS_LONG2LE(JournalCRC(before, NTFS_JOURNAL_BYTES));
+    record->image_crc = AROS_LONG2LE(JournalCRC(after, NTFS_JOURNAL_BYTES));
+    record->header_crc = AROS_LONG2LE(JournalCRC(record, sizeof(*record) - sizeof(record->header_crc)));
+
+    if (AccessJournalBlock(volume, TRUE, JournalSector(volume, JOURNAL_BEFORE_UNIT), before) == 0 &&
+        AccessJournalBlock(volume, TRUE, JournalSector(volume, JOURNAL_AFTER_UNIT), after) == 0 &&
+        WriteAndFlush(volume, JournalSector(volume, JOURNAL_DESCRIPTOR_UNIT), block)) {
+        memset(block, JOURNAL_TOKEN, NTFS_JOURNAL_BYTES);
+        if (WriteAndFlush(volume, token, block) &&
+            WriteAndFlush(volume, volume->journal_home, after)) {
+            memset(block, 0, NTFS_JOURNAL_BYTES);
+            if (WriteAndFlush(volume, token, block))
+                err = 0;
+        }
+    }
+    /* An error after publication can leave a durable, replayable change. */
+    if (err) {
+        volume->journal_failed = TRUE;
+        volume->timestamps = FALSE;
+    }
+    FreeVec(block);
+    return err;
+}

@@ -21,7 +21,10 @@ void SendVolumePacket(struct DosList *, ULONG);
 
 LONG InitDiskHandler(struct FileSysStartupMsg *);
 void CleanupDiskHandler(void);
-BOOL ProbeOverwrite(struct FSData *);
+BOOL MountControlIs(const char *);
+BOOL ProbeWriteMedia(struct FSData *);
+ULONG AccessJournalBlock(struct FSData *, BOOL, UQUAD, UBYTE *);
+BOOL FlushJournalDevice(struct FSData *);
 BOOL CheckWriteMedia(struct FSData *);
 LONG FlushVolume(void);
 void UpdateDisk(void);
@@ -64,6 +67,8 @@ IPTR InitMFTEntry(struct NTFSMFTEntry *, ULONG);
 IPTR ReadMFTAttribData(struct NTFSMFTAttr *, struct MFTAttr *, UBYTE *, UQUAD, ULONG, int);
 IPTR ReadMFTAttrib(struct NTFSMFTAttr *, UBYTE *, UQUAD, ULONG, int);
 LONG OverwriteMFTData(struct NTFSMFTEntry *, UQUAD, UBYTE *, ULONG, ULONG *);
+BOOL TimestampMFTPage(struct FSData *, UQUAD);
+LONG SetMFTDate(struct ExtFileLock *, const struct DateStamp *);
 struct MFTAttr *MapMFTAttrib (struct NTFSMFTAttr *, struct NTFSMFTEntry *, UBYTE);
 struct MFTAttr *FindMFTAttrib(struct NTFSMFTAttr *, UBYTE);
 void FreeMFTAttrib(struct NTFSMFTAttr *);
@@ -109,5 +114,6 @@ void HandleTimer(void);
 
 /* support.c */
 int ilog2(ULONG);
-void NTFS2DateStamp(UQUAD *, struct DateStamp *);
+void NTFS2DateStamp(const void *, struct DateStamp *);
+BOOL DateStampToNTFS(const struct DateStamp *, UQUAD *);
 #endif

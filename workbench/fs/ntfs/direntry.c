@@ -687,7 +687,7 @@ LONG FillFIB (struct ExtFileLock *fl, struct FileInfoBlock *fib)
 
         D(bug("[NTFS] %s: nfstime     = %d\n", __func__, *((UQUAD *)(attrentry + 8))));
 
-        NTFS2DateStamp((UQUAD *)((IPTR)attrentry + 8), &fib->fib_Date);
+        NTFS2DateStamp((UBYTE *)attrentry + STDINFO_MODIFIED_TIME, &fib->fib_Date);
 
         D(bug("[NTFS] %s:\t Date: days %ld minutes %ld ticks %ld\n", __func__, fib->fib_Date.ds_Days, fib->fib_Date.ds_Minute, fib->fib_Date.ds_Tick));
     }

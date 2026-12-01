@@ -31,8 +31,11 @@
 #include "ntfs_constants.h"
 #include "cache.h"
 
-/* Allocating, resizing and editing metadata are still disabled. */
+/* General metadata writes are still disabled. */
 #define NTFS_NO_METADATA_WRITES
+
+/* NTFS reserves the first 16 MFT records for metadata. */
+#define MFT_FIRST_USER_RECORD 16
 
 extern struct Globals *glob;
 
@@ -77,6 +80,7 @@ struct NTFSMFTEntry
     UQUAD 			mftrec_no;
     struct NTFSMFTAttr 		attr;
     UBYTE 			buf_filled;
+    UWORD                       indexed_sequence;
 };
 
 struct NTFSRunLstEntry
@@ -208,6 +212,12 @@ struct FSData {
     BOOL                        needs_update;
     BOOL                        overwrite;
     ULONG                       media_change;
+
+    UQUAD                       journal_sector;
+    UQUAD                       journal_serial;
+    UQUAD                       journal_home;
+    BOOL                        timestamps;
+    BOOL                        journal_failed;
 
     ULONG			sectorsize;
     ULONG			sectorsize_bits;

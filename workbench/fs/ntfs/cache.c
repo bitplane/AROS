@@ -58,12 +58,17 @@
 #include "cache.h"
 #include "ntfs_fs.h"
 #include "ntfs_protos.h"
+#include "journal.h"
 
 #include "debug.h"
 
 #define RANGE_SHIFT 5
 #define RANGE_SIZE (1 << RANGE_SHIFT)
 #define RANGE_MASK (RANGE_SIZE - 1)
+
+#if RANGE_SIZE % NTFS_JOURNAL_SECTORS != 0
+#error "The timestamp journal unit must fit within a cache range"
+#endif
 
 #define NODE2(A) \
    ((struct BlockRange *)(((A) != NULL) ? \
@@ -322,6 +327,24 @@ LONG Cache_Overwrite(APTR cache, UQUAD sector, ULONG offset, UBYTE *src, ULONG b
         offset = 0;
     }
     return 0;
+}
+
+/* The caller has committed the entire aligned unit through the journal.
+ * This unit fits within one cache range, and journal mode has no dirty ranges.
+ */
+void Cache_RefreshSectors(APTR cache, UQUAD sector, ULONG count, const UBYTE *data)
+{
+    struct Cache *c = cache;
+    UQUAD base = sector & ~RANGE_MASK;
+    struct MinList *list = &c->hash_table[(base >> RANGE_SHIFT) & (c->hash_size - 1)];
+    struct BlockRange *b;
+
+    ForeachNode(list, b) {
+        if (b->num == base) {
+            CopyMem(data, b->data + (sector - base) * c->block_size, count * c->block_size);
+            break;
+        }
+    }
 }
 
 BOOL Cache_Flush(APTR cache)
