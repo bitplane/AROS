@@ -42,12 +42,11 @@ _Static_assert(offsetof(struct JournalRecord, before_crc) == NTFS_JOURNAL_BEFORE
 _Static_assert(offsetof(struct JournalRecord, image_crc) == NTFS_JOURNAL_AFTER_CRC_OFFSET, "journal image_crc offset");
 _Static_assert(offsetof(struct JournalRecord, header_crc) == NTFS_JOURNAL_HEADER_CRC_OFFSET, "journal header_crc offset");
 
-static BOOL ValidJournalRecord(const struct JournalRecord *rec, const char *magic,
+static BOOL ValidVolumeRecord(const struct JournalRecord *rec, const char *magic,
                                const struct FSData *volume)
 {
     return memcmp(rec->magic, magic, sizeof(rec->magic)) == 0 &&
         AROS_LE2QUAD(rec->serial) == volume->journal_serial &&
-        AROS_LE2QUAD(rec->partition_start) == volume->first_device_sector &&
         AROS_LE2QUAD(rec->volume_sectors) == volume->total_sectors &&
         AROS_LE2LONG(rec->header_crc) ==
             NTFSJournalCRC(rec, sizeof(*rec) - sizeof(rec->header_crc));
@@ -128,6 +127,7 @@ LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD
     UBYTE *block, *before, *after, *current;
     struct JournalRecord *record;
     LONG err = ERROR_NOT_A_DOS_DISK, pending;
+    BOOL owned;
     UQUAD home;
 
     if (partition_sectors <= NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS ||
@@ -150,16 +150,20 @@ LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD
         err = ERROR_UNKNOWN;
         goto done;
     }
-    if (memcmp(record->magic, NTFS_JOURNAL_OWNER, sizeof(record->magic)) != 0) {
-        /* A plain volume can still be mounted read-only. If its tail
-         * contains a published log for this volume, keep it offline. */
+    owned = memcmp(record->magic, NTFS_JOURNAL_OWNER, sizeof(record->magic)) == 0;
+    if (owned && (!ValidVolumeRecord(record, NTFS_JOURNAL_OWNER, volume) ||
+                  record->before_crc || record->image_crc))
+        goto done;
+    if (!owned || AROS_LE2QUAD(record->partition_start) != volume->first_device_sector) {
+        /* An unowned image or a clean relocated image can mount read-only.
+         * A moved owner cannot verify or replay a published transaction.
+         */
         err = ERROR_UNKNOWN;
         if (ReadJournalTail(volume, JOURNAL_TOKEN_UNIT, block))
             goto done;
         if (JournalPending(block) != 0) {
-            if (ReadJournalTail(volume, JOURNAL_DESCRIPTOR_UNIT, block))
-                goto done;
-            if (ValidJournalRecord(record, JOURNAL_DESCRIPTOR, volume))
+            if (owned || ReadJournalTail(volume, JOURNAL_DESCRIPTOR_UNIT, block) ||
+                ValidVolumeRecord(record, JOURNAL_DESCRIPTOR, volume))
                 goto done;
         }
         volume->timestamps = FALSE;
@@ -176,7 +180,9 @@ LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD
     }
 
     if (AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_OWNER_UNIT), block) ||
-        !ValidJournalRecord(record, NTFS_JOURNAL_OWNER, volume) || record->before_crc || record->image_crc)
+        !ValidVolumeRecord(record, NTFS_JOURNAL_OWNER, volume) ||
+        AROS_LE2QUAD(record->partition_start) != volume->first_device_sector ||
+        record->before_crc || record->image_crc)
         goto done;
     home = AROS_LE2QUAD(record->home);
     if (!TimestampMFTPage(volume, home))
@@ -191,7 +197,8 @@ LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD
         goto done;
     if (pending) {
         if (AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_DESCRIPTOR_UNIT), block) ||
-            !ValidJournalRecord(record, JOURNAL_DESCRIPTOR, volume) ||
+            !ValidVolumeRecord(record, JOURNAL_DESCRIPTOR, volume) ||
+            AROS_LE2QUAD(record->partition_start) != volume->first_device_sector ||
             AROS_LE2QUAD(record->home) != home ||
             AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_BEFORE_UNIT), before) ||
             AROS_LE2LONG(record->before_crc) != NTFSJournalCRC(before, NTFS_JOURNAL_BYTES) ||
