@@ -1036,6 +1036,7 @@ LONG ReadBootSector(struct FSData *fs_data )
     struct NTFSBootSector *boot;
     UQUAD volserial;
     BOOL invalid = FALSE;
+    BOOL clean_volume = FALSE, hibernation_file = FALSE;
     int i;
 
     D(bug("[NTFS]: %s()\n", __func__));
@@ -1061,6 +1062,7 @@ LONG ReadBootSector(struct FSData *fs_data )
     partition_sectors = sectors_per_cyl * ((UQUAD)de->de_HighCyl - de->de_LowCyl + 1);
     fs_data->total_sectors = partition_sectors;
     fs_data->sectorsize = bsize;
+    fs_data->overwrite = ProbeOverwrite(fs_data);
     boot = AllocMem(bsize, MEMF_ANY);
     if (!boot)
         return ERROR_NO_FREE_STORE;
@@ -1243,6 +1245,9 @@ LONG ReadBootSector(struct FSData *fs_data )
     while ((err = GetDirEntry(&dh, dh.cur_no + 1, &dir_entry)) == 0) {
         struct MFTAttr *attrentry;
 
+        if (fs_data->overwrite && stricmp(dir_entry.entryname, "hiberfil.sys") == 0)
+            hibernation_file = TRUE;
+
         if (strcmp(dir_entry.entryname, "$MFT") == 0) {
             D(bug("[NTFS] %s: ## found $MFT entry\n", __func__));
 
@@ -1261,6 +1266,18 @@ LONG ReadBootSector(struct FSData *fs_data )
             }
         } else if (strcmp(dir_entry.entryname, "$Volume") == 0) {
             D(bug("[NTFS] %s: ## found $Volume label entry\n", __func__));
+
+            if (fs_data->overwrite && dir_entry.entry->mftrec_no == MFT_REC_VOLUME) {
+                UBYTE information[12];
+                struct NTFSMFTAttr info;
+                if (MapMFTAttrib(&info, dir_entry.entry, AT_VOLUME_INFORMATION) &&
+                    ReadMFTAttrib(&info, information, 0, sizeof(information), 0) == 0) {
+                    /* NTFS 3.1 major/minor and volume flags follow eight reserved bytes. */
+                    clean_volume = information[8] == 3 && information[9] == 1 &&
+                        information[10] == 0 && information[11] == 0;
+                }
+                FreeMFTAttrib(&info);
+            }
 
             INIT_MFTATTRIB(&dir_entry.entry->attr, dir_entry.entry);
             attrentry = FindMFTAttrib(&dir_entry.entry->attr, AT_VOLUME_NAME);
@@ -1334,6 +1351,7 @@ LONG ReadBootSector(struct FSData *fs_data )
         fs_data->volume.name[copy_len] = '\0';
     }
 
+    fs_data->overwrite = clean_volume && !hibernation_file && CheckWriteMedia(fs_data);
     bug("[NTFS] %s: successfully detected NTFS Filesystem.\n", __func__);
 
     FreeMem(boot, bsize);
