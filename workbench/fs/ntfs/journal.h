@@ -6,8 +6,7 @@
 #ifndef NTFS_JOURNAL_H
 #define NTFS_JOURNAL_H
 
-#define NTFS_JOURNAL_UNITS 5
-#define NTFS_JOURNAL_SECTORS 8
+#include "ntfs_journal_disk.h"
 #define NTFS_JOURNAL_BYTES (NTFS_JOURNAL_SECTORS << SECTORSIZE_SHIFT)
 
 LONG StartTimestampJournal(struct FSData *, UQUAD partition_sectors, UQUAD serial,

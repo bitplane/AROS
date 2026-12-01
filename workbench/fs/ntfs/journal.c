@@ -11,13 +11,13 @@
 #include <aros/macros.h>
 #include <dos/dos.h>
 #include <proto/exec.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "ntfs_fs.h"
 #include "ntfs_protos.h"
 #include "journal.h"
 
-#define JOURNAL_OWNER "AROSNTF3"
 #define JOURNAL_DESCRIPTOR "AROSTXN3"
 #define JOURNAL_TOKEN 0xa5
 
@@ -32,19 +32,15 @@ struct JournalRecord {
     ULONG header_crc;
 } __packed;
 
-static ULONG JournalCRC(const void *data, ULONG length)
-{
-    const UBYTE *bytes = data;
-    ULONG crc = 0xffffffffUL;
-    ULONG bit;
-
-    while (length--) {
-        crc ^= *bytes++;
-        for (bit = 0; bit < 8; bit++)
-            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320UL : 0);
-    }
-    return ~crc;
-}
+_Static_assert(sizeof(struct JournalRecord) == NTFS_JOURNAL_HEADER_BYTES, "journal header size");
+_Static_assert(JOURNAL_TOKEN_UNIT + 1 == NTFS_JOURNAL_UNITS, "journal token must be last");
+_Static_assert(offsetof(struct JournalRecord, serial) == NTFS_JOURNAL_SERIAL_OFFSET, "journal serial offset");
+_Static_assert(offsetof(struct JournalRecord, partition_start) == NTFS_JOURNAL_PARTITION_OFFSET, "journal partition_start offset");
+_Static_assert(offsetof(struct JournalRecord, volume_sectors) == NTFS_JOURNAL_SECTORS_OFFSET, "journal volume_sectors offset");
+_Static_assert(offsetof(struct JournalRecord, home) == NTFS_JOURNAL_HOME_OFFSET, "journal home offset");
+_Static_assert(offsetof(struct JournalRecord, before_crc) == NTFS_JOURNAL_BEFORE_CRC_OFFSET, "journal before_crc offset");
+_Static_assert(offsetof(struct JournalRecord, image_crc) == NTFS_JOURNAL_AFTER_CRC_OFFSET, "journal image_crc offset");
+_Static_assert(offsetof(struct JournalRecord, header_crc) == NTFS_JOURNAL_HEADER_CRC_OFFSET, "journal header_crc offset");
 
 static BOOL ValidJournalRecord(const struct JournalRecord *rec, const char *magic,
                                const struct FSData *volume)
@@ -54,16 +50,8 @@ static BOOL ValidJournalRecord(const struct JournalRecord *rec, const char *magi
         AROS_LE2QUAD(rec->partition_start) == volume->first_device_sector &&
         AROS_LE2QUAD(rec->volume_sectors) == volume->total_sectors &&
         AROS_LE2LONG(rec->header_crc) ==
-            JournalCRC(rec, sizeof(*rec) - sizeof(rec->header_crc));
+            NTFSJournalCRC(rec, sizeof(*rec) - sizeof(rec->header_crc));
 }
-
-enum JournalUnit {
-    JOURNAL_OWNER_UNIT,
-    JOURNAL_BEFORE_UNIT,
-    JOURNAL_AFTER_UNIT,
-    JOURNAL_DESCRIPTOR_UNIT,
-    JOURNAL_TOKEN_UNIT
-};
 
 static UQUAD JournalSector(const struct FSData *volume, enum JournalUnit unit)
 {
@@ -161,7 +149,7 @@ LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD
     record = (struct JournalRecord *)block;
 
     if (AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_OWNER_UNIT), block) ||
-        !ValidJournalRecord(record, JOURNAL_OWNER, volume) || record->before_crc || record->image_crc)
+        !ValidJournalRecord(record, NTFS_JOURNAL_OWNER, volume) || record->before_crc || record->image_crc)
         goto done;
     home = AROS_LE2QUAD(record->home);
     if (!TimestampMFTPage(volume, home))
@@ -179,9 +167,9 @@ LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD
             !ValidJournalRecord(record, JOURNAL_DESCRIPTOR, volume) ||
             AROS_LE2QUAD(record->home) != home ||
             AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_BEFORE_UNIT), before) ||
-            AROS_LE2LONG(record->before_crc) != JournalCRC(before, NTFS_JOURNAL_BYTES) ||
+            AROS_LE2LONG(record->before_crc) != NTFSJournalCRC(before, NTFS_JOURNAL_BYTES) ||
             AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_AFTER_UNIT), after) ||
-            AROS_LE2LONG(record->image_crc) != JournalCRC(after, NTFS_JOURNAL_BYTES) ||
+            AROS_LE2LONG(record->image_crc) != NTFSJournalCRC(after, NTFS_JOURNAL_BYTES) ||
             !ValidChangedRecord(volume, before, after, current))
             goto done;
 
@@ -227,9 +215,9 @@ LONG CommitTimestampJournal(struct FSData *volume, UBYTE *before, UBYTE *after)
     record->partition_start = AROS_QUAD2LE(volume->first_device_sector);
     record->volume_sectors = AROS_QUAD2LE(volume->total_sectors);
     record->home = AROS_QUAD2LE(volume->journal_home);
-    record->before_crc = AROS_LONG2LE(JournalCRC(before, NTFS_JOURNAL_BYTES));
-    record->image_crc = AROS_LONG2LE(JournalCRC(after, NTFS_JOURNAL_BYTES));
-    record->header_crc = AROS_LONG2LE(JournalCRC(record, sizeof(*record) - sizeof(record->header_crc)));
+    record->before_crc = AROS_LONG2LE(NTFSJournalCRC(before, NTFS_JOURNAL_BYTES));
+    record->image_crc = AROS_LONG2LE(NTFSJournalCRC(after, NTFS_JOURNAL_BYTES));
+    record->header_crc = AROS_LONG2LE(NTFSJournalCRC(record, sizeof(*record) - sizeof(record->header_crc)));
 
     if (AccessJournalBlock(volume, TRUE, JournalSector(volume, JOURNAL_BEFORE_UNIT), before) == 0 &&
         AccessJournalBlock(volume, TRUE, JournalSector(volume, JOURNAL_AFTER_UNIT), after) == 0 &&
