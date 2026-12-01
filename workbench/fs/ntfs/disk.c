@@ -385,85 +385,46 @@ void Probe_64bit_support(void)
     glob->diskioreq->iotd_Req.io_Length = sizeof(struct NSDeviceQueryResult);
     glob->diskioreq->iotd_Req.io_Data = (APTR) &nsd_query;
 
-    if (DoIO((struct IORequest *) glob->diskioreq) == 0)
+    if (DoIO((struct IORequest *)glob->diskioreq) == 0 && nsd_query.SupportedCommands) {
         for (nsd_cmd = nsd_query.SupportedCommands; *nsd_cmd != 0; nsd_cmd++) {
-            if (*nsd_cmd == NSCMD_TD_READ64) {
-                D(bug("[NTFS] %s: NSD 64-bit trackdisk extensions supported\n", __func__));
+            if (*nsd_cmd == NSCMD_TD_READ64)
                 glob->readcmd = NSCMD_TD_READ64;
+            else if (*nsd_cmd == NSCMD_TD_WRITE64)
                 glob->writecmd = NSCMD_TD_WRITE64;
-                break;
-            }
         }
+    }
 }
 
-ULONG AccessDisk(BOOL do_write, ULONG num, ULONG nblocks, ULONG block_size, UBYTE *data)
+/* Translate a complete volume-relative request to a device byte offset. */
+ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nblocks, UBYTE *data)
 {
-    UQUAD off;
-    ULONG err;
-    ULONG start, end;
+    struct IOStdReq *io = &glob->diskioreq->iotd_Req;
+    UWORD command = do_write ? glob->writecmd : glob->readcmd;
+    UQUAD offset;
+    ULONG bytes;
+    LONG error;
 
-    D(bug("[NTFS]: %s()\n", __func__));
-
-#if DEBUG_CACHESTATS > 1
-    ErrorMessage("Accessing %lu sector(s) starting at %lu.\n"
-                 "First volume sector is %lu, sector size is %lu.\n", nblocks, num,
-                 glob->data->first_device_sector, block_size);
-#endif
-
-    /* Adjust parameters if range is partially outside boundaries, or
-     * warn user and bale out if completely outside boundaries */
-    if (glob->data) {
-        start = glob->data->first_device_sector;
-        if (num + nblocks <= glob->data->first_device_sector) {
-            if (num != glob->last_num) {
-                glob->last_num = num;
-                ErrorMessage("A handler attempted to %s %lu sector(s) starting\n"
-                             "from %lu, before the actual volume space.\n"
-                             "First volume sector is %lu, sector size is %lu.\n"
-                             "Either your disk is damaged or it is a bug in\n"
-                             "the handler. Please check your disk and/or\n"
-                             "report this problem to the developers team.",
-                             (IPTR)(do_write ? "write" : "read"), nblocks, num,
-                             glob->data->first_device_sector, block_size);
-            }
-            return IOERR_BADADDRESS;
-        } else if (num < start) {
-            nblocks -= start - num;
-            data += (start - num) * block_size;
-            num = start;
-        }
-
-        end = glob->data->first_device_sector + glob->data->total_sectors;
-        if (num >= end) {
-            if (num != glob->last_num) {
-                glob->last_num = num;
-                ErrorMessage("A handler attempted to %s %lu sector(s) starting\n"
-                             "from %lu, beyond the actual volume space.\n"
-                             "Last volume sector is %lu, sector size is %lu.\n"
-                             "Either your disk is damaged or it is a bug in\n"
-                             "the handler. Please check your disk and/or\n"
-                             "report this problem to the developers team.",
-                             (IPTR)(do_write ? "write" : "read"), nblocks, num,
-                             end - 1, block_size);
-            }
-            return IOERR_BADADDRESS;
-        } else if (num + nblocks > end)
-            nblocks = end - num;
-    }
-
-    off = ((UQUAD) num) * block_size;
-
-    glob->diskioreq->iotd_Req.io_Offset = off & 0xFFFFFFFF;
-    glob->diskioreq->iotd_Req.io_Actual = off >> 32;
-
-    if (glob->diskioreq->iotd_Req.io_Actual && (glob->readcmd == CMD_READ))
+    if (nblocks == 0)
+        return 0;
+    if (sector >= volume->total_sectors || nblocks > volume->total_sectors - sector ||
+        nblocks > (0xffffffffUL >> SECTORSIZE_SHIFT))
         return IOERR_BADADDRESS;
 
-    glob->diskioreq->iotd_Req.io_Length = nblocks * block_size;
-    glob->diskioreq->iotd_Req.io_Data = data;
-    glob->diskioreq->iotd_Req.io_Command = do_write ? glob->writecmd : glob->readcmd;
+    /* ReadBootSector() validates the complete partition's byte address range. */
+    offset = (volume->first_device_sector + sector) << SECTORSIZE_SHIFT;
+    bytes = nblocks << SECTORSIZE_SHIFT;
+    if (command == CMD_READ || command == CMD_WRITE) {
+        if (offset > 0xffffffffULL || bytes - 1 > 0xffffffffULL - offset)
+            return IOERR_BADADDRESS;
+    }
 
-    err = DoIO((struct IORequest *) glob->diskioreq);
-
-    return err;
+    io->io_Offset = (ULONG)offset;
+    io->io_Actual = offset >> 32;
+    io->io_Length = bytes;
+    io->io_Data = data;
+    io->io_Command = command;
+    error = DoIO((struct IORequest *)io);
+    if (error != 0)
+        return error;
+    return io->io_Actual == bytes ? 0 : IOERR_BADLENGTH;
 }
