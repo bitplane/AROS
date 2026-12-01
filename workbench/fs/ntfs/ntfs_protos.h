@@ -100,6 +100,7 @@ LONG LockFileByName(struct ExtFileLock *, UBYTE *, LONG, LONG, struct ExtFileLoc
 LONG LockFile(struct DirEntry *, LONG, struct ExtFileLock **) ;
 LONG LockRoot(LONG, struct ExtFileLock **);
 LONG CopyLock(struct ExtFileLock *, struct ExtFileLock **);
+void FreeLockEntry(struct ExtFileLock *fl);
 void FreeLock(struct ExtFileLock *);
 
 /* notify.c */
