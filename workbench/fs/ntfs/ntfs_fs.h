@@ -157,6 +157,7 @@ struct ExtFileLock {
     UQUAD               	pos;			/* Current seek position within the file */
 
     BOOL                        can_overwrite;
+    BOOL                        recheck_overwrite;
     BOOL                	do_notify;		/* If set, send notification on file close (ACTION_END) */
 };
 
@@ -213,6 +214,7 @@ struct FSData {
     BOOL                        needs_update;
     BOOL                        overwrite;
     ULONG                       media_change;
+    BOOL                        write_media_checked;
 
     UQUAD                       journal_sector;
     UQUAD                       journal_serial;

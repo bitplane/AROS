@@ -785,6 +785,25 @@ static IPTR ReadMFTRecord(struct NTFSMFTEntry *mft, UBYTE *buf, ULONG mft_id)
     return err;
 }
 
+/* Inhibition permits another program to change this file's data run. */
+LONG RecheckOverwriteMFT(struct NTFSMFTEntry *mft)
+{
+    ULONG bytes = mft->data->mft_size << SECTORSIZE_SHIFT;
+    UBYTE *current;
+    LONG err;
+
+    if (!mft->buf || mft->mftrec_no > 0xffffffffUL)
+        return ERROR_OBJECT_WRONG_TYPE;
+    current = AllocMem(bytes, MEMF_ANY);
+    if (!current)
+        return ERROR_NO_FREE_STORE;
+    err = ReadMFTRecord(mft, current, mft->mftrec_no);
+    if (!err && memcmp(mft->buf, current, bytes))
+        err = ERROR_OBJECT_IN_USE;
+    FreeMem(current, bytes);
+    return err < 0 ? ERROR_UNKNOWN : err;
+}
+
 /* Bootstrap $MFT extension reads without following its attribute list. */
 static struct MFTAttr *FindBaseMFTData(struct NTFSMFTAttr *at)
 {
@@ -1567,6 +1586,12 @@ void FreeBootSector(struct FSData *fs_data)
         return;
 
     D(bug("[NTFS] %s: removing NTFSBootsector from memory\n", __func__));
+
+    FreeMFTAttrib(&fs_data->mft.attr);
+    if (fs_data->mft.buf) {
+        FreeMem(fs_data->mft.buf, fs_data->mft_size << SECTORSIZE_SHIFT);
+        fs_data->mft.buf = NULL;
+    }
 
     if (fs_data->cache) {
         Cache_DestroyCache(fs_data->cache);

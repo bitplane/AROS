@@ -67,6 +67,7 @@ ULONG NTFSProtectRecord(void *record, void *disk_record, ULONG bytes, const char
 IPTR InitMFTEntry(struct NTFSMFTEntry *, ULONG);
 IPTR ReadMFTAttribData(struct NTFSMFTAttr *, struct MFTAttr *, UBYTE *, UQUAD, ULONG, int);
 IPTR ReadMFTAttrib(struct NTFSMFTAttr *, UBYTE *, UQUAD, ULONG, int);
+LONG RecheckOverwriteMFT(struct NTFSMFTEntry *);
 LONG OverwriteMFTData(struct NTFSMFTEntry *, UQUAD, UBYTE *, ULONG, ULONG *);
 BOOL TimestampMFTPage(struct FSData *, UQUAD);
 LONG SetMFTDate(struct ExtFileLock *, const struct DateStamp *, BOOL *changed);

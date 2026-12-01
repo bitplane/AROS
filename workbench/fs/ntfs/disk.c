@@ -24,6 +24,7 @@
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/uuid.h>
+#include <proto/alib.h>
 
 #include <string.h>     /* for memset() */
 
@@ -105,14 +106,53 @@ void SendVolumePacket(struct DosList *vol, ULONG action)
     PutMsg(glob->ourport, dospacket->dp_Link);
 }
 
+/* Adopt only a volume retained by this handler on the same device. */
+static struct FSData *FindOfflineVolume(const struct FSData *volume)
+{
+    struct FSData *old;
+
+    ForeachNode(&glob->sblist, old) {
+        if (!memcmp(&old->uuid, &volume->uuid, sizeof(volume->uuid)) &&
+            !stricmp(old->volume.name + 1, volume->volume.name + 1) &&
+            old->first_device_sector == volume->first_device_sector &&
+            old->total_sectors == volume->total_sectors &&
+            old->mft_size == volume->mft_size && old->idx_size == volume->idx_size &&
+            old->cluster_sectors == volume->cluster_sectors &&
+            old->write_media_checked == volume->write_media_checked &&
+            (!volume->write_media_checked || old->media_change == volume->media_change))
+            return old;
+    }
+    return NULL;
+}
+
+static void AdoptMFTEntry(struct NTFSMFTEntry *entry, struct FSData *volume)
+{
+    if (entry->cblock)
+        Cache_FreeBlock(entry->data->cache, entry->cblock);
+    entry->cblock = NULL;
+    entry->cbuf = NULL;
+    entry->data = volume;
+}
+
+static void AdoptFileLock(struct ExtFileLock *lock, struct FSData *volume)
+{
+    lock->fl_Task = glob->ourport;
+    lock->data = volume;
+    lock->recheck_overwrite = lock->can_overwrite;
+    AdoptMFTEntry(&lock->dir->ioh.mft, volume);
+    lock->dir->ioh.data = volume;
+    lock->entry->data = volume;
+    if (lock->entry->entry)
+        AdoptMFTEntry(lock->entry->entry, volume);
+}
+
 void DoDiskInsert(void)
 {
     struct FSData *fs_data;
     ULONG err;
-    struct DosList *dl;
+    struct FSData *old;
     struct VolumeInfo *vol_info = NULL;
     struct GlobalLock *global_lock;
-    struct ExtFileLock *ext_lock;
     struct MinNode *lock_node;
     APTR pool;
     struct NotifyNode *nn;
@@ -126,60 +166,21 @@ void DoDiskInsert(void)
         err = ReadBootSector(fs_data);
         if (err == 0) {
 
-            /* Scan volume list for a matching volume (would be better to
-             * match by serial number) */
-            dl = LockDosList(LDF_VOLUMES | LDF_WRITE);
-            dl = FindDosEntry(dl, fs_data->volume.name + 1,
-                              LDF_VOLUMES | LDF_WRITE);
-            UnLockDosList(LDF_VOLUMES | LDF_WRITE);
+            old = FindOfflineVolume(fs_data);
+            if (old) {
+                vol_info = old->info;
+                fs_data->doslist = old->doslist;
+                fs_data->doslist->dol_Task = glob->ourport;
 
-            if (dl != NULL) {
-                dl->dol_Task = glob->ourport;
-                fs_data->doslist = dl;
-
-                D(bug("[NTFS] %s: Found old volume.\n", __func__));
-
-                vol_info = BADDR(dl->dol_misc.dol_volume.dol_LockList);
-
-#if 0 /* no point until we match volumes by serial number */
-                /* update name */
-#ifdef AROS_FAST_BPTR
-                /* ReadBootSector() sets a null byte after the
-                 * string, so this should be fine */
-                CopyMem(fs_data->volume.name + 1, dl->dol_Name,
-                        fs_data->volume.name[0] + 1);
-#else
-                CopyMem(fs_data->volume.name, dl->dol_Name,
-                        fs_data->volume.name[0] + 2);
-#endif
-#endif
-
-                /* patch locks and notifications to match this handler
-                 * instance */
+                /* Held root locks are also linked in the volume's lock list. */
                 ForeachNode(&vol_info->locks, global_lock) {
-                    ForeachNode(&global_lock->locks, lock_node) {
-                        ext_lock = LOCKFROMNODE(lock_node);
-                        D(bug("[NTFS] %s: Patching adopted lock %p. old port = %p,"
-                              " new port = %p\n", __func__, ext_lock, ext_lock->fl_Task,
-                              glob->ourport));
-                        ext_lock->fl_Task = glob->ourport;
-                        ext_lock->data = fs_data;
-                        ext_lock->dir->ioh.data = fs_data;
-                    }
+                    ForeachNode(&global_lock->locks, lock_node)
+                        AdoptFileLock(LOCKFROMNODE(lock_node), fs_data);
                 }
-
-                ForeachNode(&vol_info->root_lock.locks, lock_node) {
-                    ext_lock = LOCKFROMNODE(lock_node);
-                    D(bug("[NTFS] %s: Patching adopted ROOT lock %p. old port = %p,"
-                          " new port = %p\n", __func__, ext_lock, ext_lock->fl_Task,
-                          glob->ourport));
-                    ext_lock->fl_Task = glob->ourport;
-                    ext_lock->data = fs_data;
-                    ext_lock->dir->ioh.data = fs_data;
-                }
-
                 ForeachNode(&vol_info->notifies, nn)
-                nn->nr->nr_Handler = glob->ourport;
+                    nn->nr->nr_Handler = glob->ourport;
+
+                fs_data->needs_update = old->needs_update;
             } else {
                 D(bug("[NTFS] %s: Creating new volume.\n", __func__));
 
@@ -238,7 +239,10 @@ void DoDiskInsert(void)
             glob->data = fs_data;
             glob->last_num = -1;
 
-            if (dl != NULL) {
+            if (old) {
+                Remove((struct Node *)old);
+                FreeBootSector(old);
+                _FreeVecPooled(glob->mempool, old);
                 SendEvent(IECLASS_DISKINSERTED);
             } else
                 SendVolumePacket(newvol, ACTION_VOLUME_ADD);
@@ -386,7 +390,8 @@ BOOL ProbeWriteMedia(struct FSData *volume)
     if (DoIO((struct IORequest *)io) != 0 || io->io_Actual != 0)
         return FALSE;
 
-    return ReadChangeNumber(&volume->media_change);
+    volume->write_media_checked = ReadChangeNumber(&volume->media_change);
+    return volume->write_media_checked;
 }
 
 static BOOL SameWriteMedia(struct FSData *volume)

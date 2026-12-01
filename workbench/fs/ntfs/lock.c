@@ -255,6 +255,7 @@ LONG LockFile(struct DirEntry *de, LONG access, struct ExtFileLock **lock)
     fl->pos = 0;
 
     fl->can_overwrite = FALSE;
+    fl->recheck_overwrite = FALSE;
     fl->do_notify = FALSE;
 
     fl->gl = gl;
@@ -317,6 +318,7 @@ LONG LockRoot(LONG access, struct ExtFileLock **lock)
     fl->pos = 0;
 
     fl->can_overwrite = FALSE;
+    fl->recheck_overwrite = FALSE;
     fl->do_notify = FALSE;
 
     if (IsListEmpty(&glob->data->info->root_lock.locks))
@@ -399,6 +401,7 @@ LONG CopyLock(struct ExtFileLock *fl, struct ExtFileLock **lock)
 void FreeLock(struct ExtFileLock *fl)
 {
     struct NotifyNode *nn;
+    struct FSData *volume;
 
     D(bug("[NTFS]: %s()\n", __func__));
 
@@ -407,6 +410,7 @@ void FreeLock(struct ExtFileLock *fl)
 
     D(bug("[NTFS] %s: lock @ 0x%08x\n", __func__, fl));
 
+    volume = fl->data;
     if (fl->do_notify)
         SendNotifyByLock(fl->dir->ioh.data, fl->gl);
 
@@ -420,7 +424,7 @@ void FreeLock(struct ExtFileLock *fl)
             nn->gl = NULL;
 
         if (fl->gl != &fl->data->info->root_lock)
-            _FreeVecPooled(glob->data->info->mem_pool, fl->gl);
+            _FreeVecPooled(volume->info->mem_pool, fl->gl);
 
         D(bug("[NTFS] %s: freed associated global lock\n", __func__));
     }
@@ -437,7 +441,7 @@ void FreeLock(struct ExtFileLock *fl)
                 fl->entry->entry->cblock = NULL;
 
                 if (fl->entry->entry->buf != NULL) {
-                    FreeMem(fl->entry->entry->buf, glob->data->mft_size << SECTORSIZE_SHIFT);
+                    FreeMem(fl->entry->entry->buf, volume->mft_size << SECTORSIZE_SHIFT);
                     fl->entry->entry->buf = NULL;
                 }
             }
@@ -447,25 +451,25 @@ void FreeLock(struct ExtFileLock *fl)
         if (fl->entry->key != NULL) {
             if ((fl->entry->key->indx != NULL) && (fl->entry->key->indx != fl->dir->ioh.mft.buf)) {
                 D(bug("[NTFS] %s: freeing old key indx buffer @ 0x%p\n", __func__, fl->entry->key->indx));
-                FreeMem(fl->entry->key->indx, glob->data->idx_size << SECTORSIZE_SHIFT);
+                FreeMem(fl->entry->key->indx, volume->idx_size << SECTORSIZE_SHIFT);
                 fl->entry->key->indx = NULL;
             }
             D(bug("[NTFS] %s: freeing old key @ 0x%p\n", __func__, fl->entry->key));
             FreeMem(fl->entry->key, sizeof(struct Index_Key));
             fl->entry->key = NULL;
         }
-        _FreeVecPooled(glob->data->info->mem_pool, fl->entry);
+        _FreeVecPooled(volume->info->mem_pool, fl->entry);
         fl->entry = NULL;
     }
 
     if (fl->dir) {
         ReleaseDirHandle(fl->dir);
-        _FreeVecPooled(glob->data->info->mem_pool, fl->dir);
+        _FreeVecPooled(volume->info->mem_pool, fl->dir);
         fl->dir = NULL;
     }
 
-    if (fl->data != glob->data)
-        AttemptDestroyVolume(fl->data);
+    _FreeVecPooled(volume->info->mem_pool, fl);
 
-    _FreeVecPooled(glob->data->info->mem_pool, fl);
+    if (volume != glob->data)
+        AttemptDestroyVolume(volume);
 }

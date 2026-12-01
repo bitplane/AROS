@@ -360,6 +360,12 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
     if (lock->gl->attr & ATTR_READ_ONLY)
         return ERROR_WRITE_PROTECTED;
 
+    if (lock->recheck_overwrite) {
+        err = RecheckOverwriteMFT(lock->entry->entry);
+        if (err)
+            return err;
+        lock->recheck_overwrite = FALSE;
+    }
     err = OverwriteMFTData(lock->entry->entry, lock->pos, data, want, written);
     lock->pos += *written;
     if (*written)
