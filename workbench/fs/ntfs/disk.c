@@ -335,6 +335,66 @@ void ProcessDiskChange(void)
     D(bug("[NTFS] %s: Done\n", __func__));
 }
 
+static BOOL ReadChangeNumber(ULONG *number)
+{
+    struct IOStdReq *io = &glob->diskioreq->iotd_Req;
+
+    io->io_Command = TD_CHANGENUM;
+    io->io_Length = 0;
+    io->io_Data = NULL;
+    io->io_Actual = 0;
+    if (DoIO((struct IORequest *)io) != 0)
+        return FALSE;
+    *number = io->io_Actual;
+    return TRUE;
+}
+
+BOOL ProbeOverwrite(struct FSData *volume)
+{
+    struct DosEnvec *env = BADDR(glob->fssm->fssm_Environ);
+    struct IOStdReq *io = &glob->diskioreq->iotd_Req;
+    struct DriveGeometry geometry = {0};
+    BSTR control;
+
+    if (env->de_TableSize < DE_CONTROL || !env->de_Control)
+        return FALSE;
+    control = (BSTR)env->de_Control;
+    if (AROS_BSTR_strlen(control) != sizeof("overwrite") - 1 ||
+        memcmp(AROS_BSTR_ADDR(control), "overwrite", sizeof("overwrite") - 1) != 0)
+        return FALSE;
+
+    /* The prototype uses normal writes, without an atomic media-change check.
+     * Restrict it to fixed disks with working media and protection queries. */
+    io->io_Command = TD_GETGEOMETRY;
+    io->io_Length = sizeof(geometry);
+    io->io_Data = &geometry;
+    io->io_Actual = 0;
+    if (DoIO((struct IORequest *)io) != 0 ||
+        geometry.dg_SectorSize != (1UL << SECTORSIZE_SHIFT) ||
+        geometry.dg_DeviceType != DG_DIRECT_ACCESS ||
+        (geometry.dg_Flags & DGF_REMOVABLE))
+        return FALSE;
+
+    io->io_Command = TD_PROTSTATUS;
+    io->io_Length = 0;
+    io->io_Data = NULL;
+    io->io_Actual = 1;
+    if (DoIO((struct IORequest *)io) != 0 || io->io_Actual != 0)
+        return FALSE;
+
+    return ReadChangeNumber(&volume->media_change);
+}
+
+BOOL CheckWriteMedia(struct FSData *volume)
+{
+    ULONG current;
+
+    if (volume->overwrite &&
+        (!ReadChangeNumber(&current) || current != volume->media_change))
+        volume->overwrite = FALSE;
+    return volume->overwrite;
+}
+
 LONG FlushVolume(void)
 {
     struct FSData *volume = glob->data;
@@ -345,6 +405,8 @@ LONG FlushVolume(void)
     if (!Cache_Flush(volume->cache))
         return ERROR_UNKNOWN;
     if (volume->needs_update) {
+        if (!CheckWriteMedia(volume))
+            return ERROR_DEVICE_NOT_MOUNTED;
         io->io_Command = CMD_UPDATE;
         io->io_Length = 0;
         io->io_Data = NULL;
@@ -435,7 +497,7 @@ ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nbloc
     }
 
     if (do_write) {
-        if (volume != glob->data || !glob->disk_inserted)
+        if (volume != glob->data || !glob->disk_inserted || !CheckWriteMedia(volume))
             return TDERR_DiskChanged;
         /* An incomplete transfer may also have changed the device cache. */
         volume->needs_update = TRUE;

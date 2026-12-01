@@ -204,6 +204,8 @@ struct FSData {
     struct cache		*cache;
     UQUAD			first_device_sector;
     BOOL                        needs_update;
+    BOOL                        overwrite;
+    ULONG                       media_change;
 
     ULONG			sectorsize;
     ULONG			sectorsize_bits;
