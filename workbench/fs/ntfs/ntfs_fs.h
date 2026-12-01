@@ -185,6 +185,7 @@ struct NotifyNode {
     struct GlobalLock       *gl;        		/* Pointer to global lock if this file is
 							    locked. If it's not, this is NULL */
 
+    UQUAD                    record;     /* MFT record resolved at registration */
     struct NotifyRequest    *nr;        		/* The request that DOS passed us */
 };
 
