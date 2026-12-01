@@ -335,7 +335,7 @@ LONG LockRoot(LONG access, struct ExtFileLock **lock)
     return 0;
 }
 
-static void FreeLockEntry(struct ExtFileLock *fl)
+void FreeLockEntry(struct ExtFileLock *fl)
 {
     struct DirEntry *entry = fl->entry;
     struct FSData *volume = fl->data;

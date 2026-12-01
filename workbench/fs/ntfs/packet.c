@@ -149,19 +149,7 @@ void ProcessPackets(void)
 
             if ((err = FillFIB(fl, fib)) == 0) {
                 if (fl->gl->attr & ATTR_DIRECTORY) {
-                    if (fl->entry) {
-                        if (fl->entry->key) {
-                            if ((fl->entry->key->indx) && (fl->entry->key->indx !=fl->dir->ioh.mft.buf)) {
-                                D(bug("[NTFS] %s: ** EXAMINE_OBJECT: freeing old key indx buffer @ 0x%p\n", __func__, fl->entry->key->indx));
-                                FreeMem(fl->entry->key->indx, glob->data->idx_size << SECTORSIZE_SHIFT);
-                                fl->entry->key->indx = NULL;
-                            }
-                            D(bug("[NTFS] %s: ** EXAMINE_OBJECT: freeing old key @ 0x%p\n", __func__, fl->entry->key));
-                            FreeMem(fl->entry->key, sizeof(struct Index_Key));
-                            fl->entry->key = NULL;
-                        }
-                        fl->entry = NULL;
-                    }
+                    FreeLockEntry(fl);
                     fl->dir->parent_mft = fl->dir->ioh.mft.mftrec_no;
                     fl->dir->ioh.mft.mftrec_no = fl->gl->first_cluster / glob->data->mft_size;
                     ReleaseDirHandle(fl->dir);
