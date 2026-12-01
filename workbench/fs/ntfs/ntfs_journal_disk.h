@@ -7,9 +7,12 @@
 
 #include <stdint.h>
 
-#define NTFS_JOURNAL_UNITS 5
+/* One ownership unit, a before/after pair per page, descriptor and token. */
+#define NTFS_JOURNAL_V3_UNITS 5u
+#define NTFS_JOURNAL_UNITS 11u
 #define NTFS_JOURNAL_SECTORS 8
-#define NTFS_JOURNAL_OWNER "AROSNTF3"
+#define NTFS_JOURNAL_V3_OWNER "AROSNTF3"
+#define NTFS_JOURNAL_OWNER "AROSNTF4"
 #define NTFS_JOURNAL_HEADER_BYTES 52
 #define NTFS_JOURNAL_SERIAL_OFFSET 8
 #define NTFS_JOURNAL_PARTITION_OFFSET 16
@@ -19,12 +22,12 @@
 #define NTFS_JOURNAL_AFTER_CRC_OFFSET 44
 #define NTFS_JOURNAL_HEADER_CRC_OFFSET 48
 
-enum JournalUnit {
-    JOURNAL_OWNER_UNIT,
-    JOURNAL_BEFORE_UNIT,
-    JOURNAL_AFTER_UNIT,
-    JOURNAL_DESCRIPTOR_UNIT,
-    JOURNAL_TOKEN_UNIT
+enum JournalPage {
+    JOURNAL_MFT,
+    JOURNAL_ROOT_INDEX,
+    JOURNAL_MFT_BITMAP,
+    JOURNAL_VOLUME_BITMAP,
+    JOURNAL_PAGES
 };
 
 static inline uint32_t NTFSJournalCRC(const void *data, uint32_t length)
