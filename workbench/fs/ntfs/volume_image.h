@@ -53,5 +53,6 @@ static inline uint32_t BitmapBytes(uint32_t count)
 }
 
 int CheckVolumeImage(FILE *);
+int FormatVolumeImage(FILE *, unsigned mib, const char *label);
 
 #endif
