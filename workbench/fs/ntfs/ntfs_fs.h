@@ -202,7 +202,7 @@ struct FSData {
     struct VolumeInfo		*info;
 
     struct cache		*cache;
-    ULONG			first_device_sector;
+    UQUAD			first_device_sector;
 
     ULONG			sectorsize;
     ULONG			sectorsize_bits;

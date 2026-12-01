@@ -508,7 +508,7 @@ IPTR ReadMFTAttribData(struct NTFSMFTAttr *at, struct MFTAttr *attrentry, UBYTE 
                     block >= at->mft->data->total_sectors)
                     return ERROR_OBJECT_WRONG_TYPE;
                 at->mft->cblock = Cache_GetBlock(at->mft->data->cache,
-                    at->mft->data->first_device_sector + block, &at->mft->cbuf);
+                    block, &at->mft->cbuf);
                 if (at->mft->cblock == NULL)
                     return IoErr() ? IoErr() : ERROR_UNKNOWN;
                 CopyMem(at->mft->cbuf + offset, dest, copy);
@@ -1030,7 +1030,9 @@ LONG ReadBootSector(struct FSData *fs_data )
 {
     struct DosEnvec *de = BADDR(glob->fssm->fssm_Environ);
     LONG err;
-    ULONG bsize = de->de_SizeBlock * 4;
+    ULONG bsize = 1UL << SECTORSIZE_SHIFT;
+    UQUAD sectors_per_cyl, partition_sectors;
+    const UQUAD sector_limit = (~(UQUAD)0 >> SECTORSIZE_SHIFT) + 1;
     struct NTFSBootSector *boot;
     UQUAD volserial;
     BOOL invalid = FALSE;
@@ -1044,8 +1046,21 @@ LONG ReadBootSector(struct FSData *fs_data )
     }
 
     /* The rest of this handler currently uses fixed 512-byte sector offsets. */
-    if (bsize != (1UL << SECTORSIZE_SHIFT))
+    if (de->de_SizeBlock != bsize / 4)
         return ERROR_NOT_IMPLEMENTED;
+    if (de->de_HighCyl < de->de_LowCyl ||
+        !de->de_BlocksPerTrack || !de->de_Surfaces ||
+        de->de_Surfaces > sector_limit / de->de_BlocksPerTrack)
+        return ERROR_NOT_A_DOS_DISK;
+
+    sectors_per_cyl = (UQUAD)de->de_BlocksPerTrack * de->de_Surfaces;
+    if (de->de_HighCyl >= sector_limit / sectors_per_cyl)
+        return IOERR_BADADDRESS;
+
+    fs_data->first_device_sector = sectors_per_cyl * de->de_LowCyl;
+    partition_sectors = sectors_per_cyl * ((UQUAD)de->de_HighCyl - de->de_LowCyl + 1);
+    fs_data->total_sectors = partition_sectors;
+    fs_data->sectorsize = bsize;
     boot = AllocMem(bsize, MEMF_ANY);
     if (!boot)
         return ERROR_NO_FREE_STORE;
@@ -1056,12 +1071,7 @@ LONG ReadBootSector(struct FSData *fs_data )
      * the boot sector. In practice it doesn't matter - we're going to use
      * this once and once only.
      */
-    fs_data->first_device_sector =
-        de->de_BlocksPerTrack * de->de_Surfaces * de->de_LowCyl;
-
-    D(bug("[NTFS] %s: trying bootsector at sector %ld (%ld bytes)\n", __func__, fs_data->first_device_sector, bsize));
-
-    if ((err = AccessDisk(FALSE, fs_data->first_device_sector, 1, bsize, (UBYTE *)boot)) != 0) {
+    if ((err = AccessDisk(fs_data, FALSE, 0, 1, (UBYTE *)boot)) != 0) {
         D(bug("[NTFS] %s: failed to read boot block (%ld)\n", __func__, err));
         goto cleanup;
     }
@@ -1109,21 +1119,12 @@ LONG ReadBootSector(struct FSData *fs_data )
 
     D(bug("[NTFS] %s:\tVolumeSize in sectors = %ld\n", __func__, fs_data->total_sectors));
     D(bug("[NTFS] %s:\t                in bytes = %ld\n", __func__, fs_data->total_sectors * fs_data->sectorsize));
-    {
-        UQUAD partition_sectors;
-        if (de->de_HighCyl < de->de_LowCyl) {
-            err = ERROR_NOT_A_DOS_DISK;
-            goto cleanup;
-        }
-        partition_sectors = (UQUAD)de->de_BlocksPerTrack * de->de_Surfaces *
-            ((UQUAD)de->de_HighCyl - de->de_LowCyl + 1);
-        if (fs_data->total_sectors == 0 || fs_data->total_sectors > partition_sectors) {
-            err = IOERR_BADADDRESS;
-            goto cleanup;
-        }
+    if (fs_data->total_sectors == 0 || fs_data->total_sectors > partition_sectors) {
+        err = IOERR_BADADDRESS;
+        goto cleanup;
     }
 
-    fs_data->cache = Cache_CreateCache(64, 64, fs_data->sectorsize);
+    fs_data->cache = Cache_CreateCache(fs_data, 64, 64);
     if (fs_data->cache == NULL) {
         D(bug("[NTFS] %s: failed to create cache\n", __func__));
         err = ERROR_NO_FREE_STORE;
@@ -1172,7 +1173,7 @@ LONG ReadBootSector(struct FSData *fs_data )
     )
 
     for (i = 0; i < fs_data->mft_size; i++) {
-        if ((fs_data->mft.cblock = Cache_GetBlock(fs_data->cache, fs_data->first_device_sector + fs_data->mft_start + i, &fs_data->mft.cbuf)) == NULL) {
+        if ((fs_data->mft.cblock = Cache_GetBlock(fs_data->cache, fs_data->mft_start + i, &fs_data->mft.cbuf)) == NULL) {
             err = IoErr();
             D(bug("[NTFS] %s: failed to read MFT (error:%ld)\n", __func__, err));
             goto cleanup;

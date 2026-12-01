@@ -23,7 +23,7 @@ LONG InitDiskHandler(struct FileSysStartupMsg *);
 void CleanupDiskHandler(void);
 void UpdateDisk(void);
 void Probe_64bit_support(void);
-ULONG AccessDisk(BOOL, ULONG, ULONG, ULONG, UBYTE *);
+ULONG AccessDisk(struct FSData *, BOOL, UQUAD, ULONG, UBYTE *);
 
 /* info.c */
 void FillDiskInfo (struct InfoData *);

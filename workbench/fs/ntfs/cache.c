@@ -48,6 +48,7 @@
  */
 
 #include <dos/dos.h>
+#include <exec/errors.h>
 
 #include <proto/exec.h>
 #include <proto/dos.h>
@@ -67,7 +68,14 @@
    ((struct BlockRange *)(((A) != NULL) ? \
    (((BYTE *)(A)) - (IPTR)&((struct BlockRange *)NULL)->node2) : NULL))
 
-APTR Cache_CreateCache(ULONG hash_size, ULONG block_count, ULONG block_size)
+/* A cache range at the end of the volume can be shorter than RANGE_SIZE. */
+static ULONG RangeSectors(struct Cache *c, UQUAD sector)
+{
+    UQUAD remaining = c->volume->total_sectors - sector;
+    return remaining < RANGE_SIZE ? (ULONG)remaining : RANGE_SIZE;
+}
+
+APTR Cache_CreateCache(struct FSData *volume, ULONG hash_size, ULONG block_count)
 {
     struct Cache *c;
     ULONG i;
@@ -82,7 +90,8 @@ APTR Cache_CreateCache(ULONG hash_size, ULONG block_count, ULONG block_size)
         success = FALSE;
 
     if(success) {
-        c->block_size = block_size;
+        c->volume = volume;
+        c->block_size = volume->sectorsize;
         c->block_count = block_count;
         c->hash_size = hash_size;
 
@@ -164,7 +173,11 @@ APTR Cache_GetBlock(APTR cache, UQUAD blockNum, UBYTE **data)
         &c->hash_table[(blockNum >> RANGE_SHIFT) & (c->hash_size - 1)];
     struct MinNode *n;
 
-    D(bug("[NTFS]: %s(%d)\n", __func__, blockNum));
+    if (blockNum >= c->volume->total_sectors) {
+        *data = NULL;
+        SetIoErr(IOERR_BADADDRESS);
+        return NULL;
+    }
 
     /* Change block number to the start block of a range and get byte offset
      * within range */
@@ -204,13 +217,12 @@ APTR Cache_GetBlock(APTR cache, UQUAD blockNum, UBYTE **data)
 
             /* Read the block from disk */
             if (b) {
-                if((error = AccessDisk(FALSE, blockNum, RANGE_SIZE,
-                                       c->block_size, b->data)) == 0) {
-                    /* Remove block from its old position in the hash */
+                if(b->state == BS_VALID)
+                    Remove((struct Node *)b);
 
-                    if(b->state == BS_VALID)
-                        Remove((struct Node *)b);
-
+                error = AccessDisk(c->volume, FALSE, blockNum,
+                                   RangeSectors(c, blockNum), b->data);
+                if(error == 0) {
                     /* Add it to the hash at the new location */
 
                     AddHead((struct List *)l, (struct Node *)&b->node1);
@@ -287,7 +299,7 @@ BOOL Cache_Flush(APTR cache)
         /* Write dirty block range to disk */
 
         b = NODE2(n);
-        error = AccessDisk(TRUE, b->num, RANGE_SIZE, c->block_size, b->data);
+        error = AccessDisk(c->volume, TRUE, b->num, RangeSectors(c, b->num), b->data);
 
         /* Transfer block range to free list if unused, or put back on dirty
          * list upon an error */
