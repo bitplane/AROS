@@ -175,6 +175,32 @@ void ProcessPackets(void)
             break;
         }
 
+        case ACTION_CHANGE_MODE: {
+            struct ExtFileLock *lock;
+
+            if (!pkt->dp_Arg2) {
+                err = ERROR_REQUIRED_ARG_MISSING;
+                break;
+            }
+            if (pkt->dp_Arg1 == CHANGE_LOCK) {
+                lock = BADDR(pkt->dp_Arg2);
+            } else if (pkt->dp_Arg1 == CHANGE_FH) {
+                const struct FileHandle *fh = BADDR(pkt->dp_Arg2);
+
+                lock = BADDR(fh->fh_Arg1);
+            } else {
+                err = ERROR_BAD_NUMBER;
+                break;
+            }
+            if (!lock) {
+                err = ERROR_REQUIRED_ARG_MISSING;
+                break;
+            }
+            if (!(err = TestLock(lock)) && !(err = ChangeLockMode(lock, pkt->dp_Arg3)))
+                res = DOSTRUE;
+            break;
+        }
+
         case ACTION_EXAMINE_OBJECT:
         case ACTION_EXAMINE_FH: {
             struct ExtFileLock *fl = BADDR(pkt->dp_Arg1);

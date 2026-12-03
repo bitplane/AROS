@@ -381,6 +381,31 @@ void FreeLockEntry(struct ExtFileLock *fl)
     fl->entry = NULL;
 }
 
+LONG ChangeLockMode(struct ExtFileLock *lock, LONG mode)
+{
+    if (mode != SHARED_LOCK && mode != EXCLUSIVE_LOCK)
+        return ERROR_BAD_NUMBER;
+    if (mode == lock->fl_Access)
+        return 0;
+    if (mode == EXCLUSIVE_LOCK) {
+        struct GlobalLock *file;
+        struct MinNode *node;
+
+        if (lock->gl == &lock->data->info->root_lock)
+            return ERROR_OBJECT_IN_USE;
+        ForeachNode(&lock->data->info->locks, file) {
+            if (file->first_cluster != lock->gl->first_cluster)
+                continue;
+            ForeachNode(&file->locks, node)
+                if (node != &lock->node)
+                    return ERROR_OBJECT_IN_USE;
+        }
+    }
+    lock->fl_Access = mode;
+    lock->gl->access = mode;
+    return 0;
+}
+
 LONG CopyLock(struct ExtFileLock *fl, struct ExtFileLock **lock)
 {
     struct DirEntry de;

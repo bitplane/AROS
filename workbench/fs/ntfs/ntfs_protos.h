@@ -120,6 +120,7 @@ LONG TestLock(struct ExtFileLock *);
 LONG LockFileByName(struct ExtFileLock *, UBYTE *, LONG, LONG, struct ExtFileLock **);
 LONG LockFile(struct DirEntry *, LONG, struct ExtFileLock **) ;
 LONG LockRoot(LONG, struct ExtFileLock **);
+LONG ChangeLockMode(struct ExtFileLock *, LONG);
 LONG CopyLock(struct ExtFileLock *, struct ExtFileLock **);
 void FreeLockEntry(struct ExtFileLock *fl);
 void FreeLock(struct ExtFileLock *);
