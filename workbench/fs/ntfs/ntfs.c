@@ -1308,42 +1308,162 @@ static void SetClusterUsed(UBYTE *bitmap, UQUAD lcn, BOOL used)
         bitmap[lcn / 8] &= ~(1u << (lcn % 8));
 }
 
-static void StageVolumeBitmap(struct FSData *volume, UBYTE *bitmap, ULONG pages,
-                              struct JournalImages *images, ULONG *mask)
+/* One transaction may edit several bitmap pages, regardless of the size of
+ * the volume bitmap. Keep original bits for allocation decisions until commit.
+ */
+struct VolumeBitmap {
+    struct FSData *volume;
+    struct JournalImages *images;
+    UBYTE *read_buffer;
+    UQUAD read_sector;
+    ULONG changed_pages;
+};
+
+static LONG ReadVolumeBitmapPage(struct VolumeBitmap *bitmap, UQUAD lcn, BOOL change,
+                                 UBYTE **before, UBYTE **after)
 {
-    UQUAD sector = volume->journal_home[JOURNAL_VOLUME_BITMAP];
+    struct FSData *volume = bitmap->volume;
+    UQUAD sector = volume->journal_home[JOURNAL_VOLUME_BITMAP] +
+        (lcn / (NTFS_JOURNAL_BYTES * 8)) * NTFS_JOURNAL_SECTORS;
+    struct JournalImages *page = bitmap->images + FIRST_DATA_BITMAP_SLOT;
     ULONG i;
 
-    for (i = 0; i < pages; ++i) {
-        struct JournalImages *image = &images[FIRST_DATA_BITMAP_SLOT + i];
-
-        image->before = bitmap + i * NTFS_JOURNAL_BYTES;
-        image->after = image->before + pages * NTFS_JOURNAL_BYTES;
-        if (memcmp(image->before, image->after, NTFS_JOURNAL_BYTES)) {
-            image->kind = JOURNAL_VOLUME_BITMAP;
-            image->sector = sector + i * NTFS_JOURNAL_SECTORS;
-            *mask |= 1u << (FIRST_DATA_BITMAP_SLOT + i);
+    for (i = 0; i < bitmap->changed_pages; ++i, ++page) {
+        if (page->sector == sector) {
+            *before = page->before;
+            *after = page->after;
+            return 0;
         }
+    }
+    if (!JournalPageFits(volume, JOURNAL_VOLUME_BITMAP, sector))
+        return ERROR_OBJECT_WRONG_TYPE;
+    if (!bitmap->read_buffer) {
+        bitmap->read_buffer = AllocVec(NTFS_JOURNAL_BYTES, MEMF_ANY);
+        if (!bitmap->read_buffer)
+            return ERROR_NO_FREE_STORE;
+    }
+    if (bitmap->read_sector != sector) {
+        bitmap->read_sector = 0;
+        if (AccessJournalBlock(volume, FALSE, sector, bitmap->read_buffer))
+            return ERROR_UNKNOWN;
+        bitmap->read_sector = sector;
+    }
+    if (!change) {
+        *before = *after = bitmap->read_buffer;
+        return 0;
+    }
+
+    if (bitmap->changed_pages == NTFS_JOURNAL_SLOTS - FIRST_DATA_BITMAP_SLOT)
+        return ERROR_NOT_IMPLEMENTED;
+    page->before = AllocVec(2 * NTFS_JOURNAL_BYTES, MEMF_ANY);
+    if (!page->before)
+        return ERROR_NO_FREE_STORE;
+    page->after = page->before + NTFS_JOURNAL_BYTES;
+    memcpy(page->before, bitmap->read_buffer, NTFS_JOURNAL_BYTES);
+    memcpy(page->after, bitmap->read_buffer, NTFS_JOURNAL_BYTES);
+    page->kind = JOURNAL_VOLUME_BITMAP;
+    page->sector = sector;
+    ++bitmap->changed_pages;
+    *before = page->before;
+    *after = page->after;
+    return 0;
+}
+
+static LONG VolumeClusterUsed(struct VolumeBitmap *bitmap, UQUAD lcn, BOOL *used)
+{
+    UBYTE *before, *after;
+    LONG err = ReadVolumeBitmapPage(bitmap, lcn, FALSE, &before, &after);
+
+    if (!err) {
+        ULONG bit = lcn % (NTFS_JOURNAL_BYTES * 8);
+
+        *used = ClusterAllocated(before, bit) || ClusterAllocated(after, bit);
+    }
+    return err;
+}
+
+static LONG ChangeVolumeCluster(struct VolumeBitmap *bitmap, UQUAD lcn, BOOL used)
+{
+    UBYTE *before, *after;
+    ULONG bit = lcn % (NTFS_JOURNAL_BYTES * 8);
+    LONG err = ReadVolumeBitmapPage(bitmap, lcn, TRUE, &before, &after);
+
+    if (err)
+        return err;
+    if (ClusterAllocated(before, bit) == used || ClusterAllocated(after, bit) == used)
+        return ERROR_OBJECT_WRONG_TYPE;
+    SetClusterUsed(after, bit, used);
+    return 0;
+}
+
+static LONG FindFreeVolumeCluster(struct VolumeBitmap *bitmap, UQUAD *cursor, UQUAD *cluster)
+{
+    struct FSData *volume = bitmap->volume;
+    UQUAD limit = volume->total_sectors / NTFS_JOURNAL_SECTORS;
+
+    while (*cursor < limit) {
+        UQUAD candidate = (*cursor)++;
+        BOOL used;
+        LONG err;
+
+        if (!JournalDataCluster(volume, candidate))
+            continue;
+        err = VolumeClusterUsed(bitmap, candidate, &used);
+        if (err)
+            return err;
+        if (!used) {
+            *cluster = candidate;
+            return 0;
+        }
+    }
+    return ERROR_DISK_FULL;
+}
+
+static void StageVolumeBitmap(const struct VolumeBitmap *bitmap, ULONG *mask)
+{
+    ULONG i;
+
+    for (i = FIRST_DATA_BITMAP_SLOT; i < FIRST_DATA_BITMAP_SLOT + bitmap->changed_pages; ++i) {
+        const struct JournalImages *page = &bitmap->images[i];
+
+        if (memcmp(page->before, page->after, NTFS_JOURNAL_BYTES))
+            *mask |= 1u << i;
     }
 }
 
-/* Replacement clusters are chosen from space free in both bitmap images.
- * The old file remains authoritative until the metadata transaction commits.
- */
-static LONG PlanFileClusters(struct FSData *volume, struct DataPlan *plan,
-                             const UBYTE *before, UBYTE *after, UQUAD clusters,
-                             UQUAD first, UQUAD last)
+static void ReleaseVolumeBitmap(struct VolumeBitmap *bitmap)
 {
-    UQUAD limit = volume->total_sectors / NTFS_JOURNAL_SECTORS;
+    ULONG i;
+
+    for (i = FIRST_DATA_BITMAP_SLOT; i < FIRST_DATA_BITMAP_SLOT + bitmap->changed_pages; ++i)
+        FreeVec(bitmap->images[i].before);
+    FreeVec(bitmap->read_buffer);
+}
+
+/* The old file remains authoritative until the metadata transaction commits. */
+static LONG PlanFileClusters(struct VolumeBitmap *bitmap, struct DataPlan *plan,
+                             UQUAD clusters, UQUAD first, UQUAD last)
+{
+    struct FSData *volume = bitmap->volume;
     UQUAD cursor = volume->journal_data_first, vcn;
 
     for (vcn = 0; vcn < clusters || vcn < plan->old_clusters; ++vcn) {
         UQUAD original = DataCluster(plan->old, plan->old_count, vcn);
+        LONG err;
 
-        if (original && !ClusterAllocated(before, original))
-            return ERROR_OBJECT_WRONG_TYPE;
+        if (original) {
+            BOOL used;
+
+            err = VolumeClusterUsed(bitmap, original, &used);
+            if (err)
+                return err;
+            if (!used)
+                return ERROR_OBJECT_WRONG_TYPE;
+        }
         if (vcn >= clusters) {
-            SetClusterUsed(after, original, FALSE);
+            err = ChangeVolumeCluster(bitmap, original, FALSE);
+            if (err)
+                return err;
             continue;
         }
         if (!original || (first < last && vcn >= first && vcn < last)) {
@@ -1353,22 +1473,30 @@ static LONG PlanFileClusters(struct FSData *volume, struct DataPlan *plan,
                 const struct DataRun *tail = &plan->next[plan->next_count - 1];
                 UQUAD next = tail->lcn + tail->clusters;
 
-                if (JournalDataCluster(volume, next) &&
-                    !ClusterAllocated(before, next) && !ClusterAllocated(after, next))
-                    replacement = next;
+                if (JournalDataCluster(volume, next)) {
+                    BOOL used;
+
+                    err = VolumeClusterUsed(bitmap, next, &used);
+                    if (err)
+                        return err;
+                    if (!used)
+                        replacement = next;
+                }
             }
             if (!replacement) {
-                while (cursor < limit && (!JournalDataCluster(volume, cursor) ||
-                       ClusterAllocated(before, cursor) || ClusterAllocated(after, cursor)))
-                    ++cursor;
-                if (cursor == limit)
-                    return ERROR_DISK_FULL;
-                replacement = cursor++;
+                err = FindFreeVolumeCluster(bitmap, &cursor, &replacement);
+                if (err)
+                    return err;
             }
-            if (original)
-                SetClusterUsed(after, original, FALSE);
+            if (original) {
+                err = ChangeVolumeCluster(bitmap, original, FALSE);
+                if (err)
+                    return err;
+            }
+            err = ChangeVolumeCluster(bitmap, replacement, TRUE);
+            if (err)
+                return err;
             original = replacement;
-            SetClusterUsed(after, original, TRUE);
         }
         if (!AppendDataCluster(plan, original))
             return ERROR_NOT_IMPLEMENTED;
@@ -1429,49 +1557,38 @@ static LONG WriteFileClusters(struct FSData *volume, const struct DataPlan *plan
 static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *data,
                                  UBYTE *attr, ULONG available, UQUAD old_size, UQUAD size,
                                  BOOL resident, const UBYTE *source, UQUAD offset, ULONG count,
-                                 struct JournalImages *images, ULONG *mask, UBYTE **storage,
+                                 struct VolumeBitmap *bitmap, UBYTE **storage,
                                  ULONG *new_length, UQUAD *allocated)
 {
     struct DataPlan *plan;
-    UBYTE *before, *after, *page;
-    UQUAD sector = volume->journal_home[JOURNAL_VOLUME_BITMAP];
-    UQUAD pages = (volume->journal_limit[JOURNAL_VOLUME_BITMAP] - sector) / NTFS_JOURNAL_SECTORS;
+    UBYTE *page;
     UQUAD clusters = resident ? 0 : ClustersForData(size);
     UQUAD first = source && offset < old_size ? offset : old_size;
     UQUAD last = source ? offset + count : old_size;
     BOOL was_resident = data->residentflag == ATTR_RESIDENT_FORM;
     BOOL extend_tail = !was_resident && !resident && size > old_size &&
         first == old_size && old_size % NTFS_JOURNAL_BYTES;
-    ULONG bitmap_bytes, i;
     LONG err = ERROR_UNKNOWN;
 
     if (size > (volume->total_sectors << SECTORSIZE_SHIFT) ||
-        old_size > (volume->total_sectors << SECTORSIZE_SHIFT) ||
-        pages == 0 || pages > NTFS_JOURNAL_SLOTS - FIRST_DATA_BITMAP_SLOT)
+        old_size > (volume->total_sectors << SECTORSIZE_SHIFT))
         return ERROR_NOT_IMPLEMENTED;
     if (!source && size <= old_size)
         first = last = 0;
     else if (last < size && size > old_size)
         last = size;
-    bitmap_bytes = pages * NTFS_JOURNAL_BYTES;
-    *storage = AllocVec(2 * bitmap_bytes + NTFS_JOURNAL_BYTES + sizeof(*plan), MEMF_CLEAR);
+    *storage = AllocVec(NTFS_JOURNAL_BYTES + sizeof(*plan), MEMF_CLEAR);
     if (!*storage)
         return ERROR_NO_FREE_STORE;
-    before = *storage;
-    after = before + bitmap_bytes;
-    page = after + bitmap_bytes;
+    page = *storage;
     plan = (struct DataPlan *)(page + NTFS_JOURNAL_BYTES);
 
     if (!was_resident && !LoadDataRuns(volume, data, plan, FALSE))
         return ERROR_NOT_IMPLEMENTED;
-    for (i = 0; i < pages; ++i)
-        if (AccessJournalBlock(volume, FALSE, sector + i * NTFS_JOURNAL_SECTORS, before + i * NTFS_JOURNAL_BYTES))
-            return ERROR_UNKNOWN;
-    memcpy(after, before, bitmap_bytes);
     /* The tail can stay at its current location when its committed prefix
      * stays byte-for-byte identical. Flush the new bytes before publishing EOF.
      */
-    err = PlanFileClusters(volume, plan, before, after, clusters,
+    err = PlanFileClusters(bitmap, plan, clusters,
                            extend_tail ? ClustersForData(first) : first / NTFS_JOURNAL_BYTES,
                            ClustersForData(last));
     if (err)
@@ -1509,7 +1626,6 @@ static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *da
             return err;
     }
 
-    StageVolumeBitmap(volume, before, pages, images, mask);
     return 0;
 }
 
@@ -1522,13 +1638,14 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     struct TimestampFields fields = {0};
     const struct MFTAttr *data, *protection, *metadata;
     struct JournalImages images[NTFS_JOURNAL_SLOTS] = {0};
+    struct VolumeBitmap bitmap = { .volume = volume, .images = images };
     struct DateStamp date;
     struct WriteIndex directory;
     UQUAD when, sector, home, reference, old_size, allocated, old_sectors, new_sectors;
     ULONG bytes, used, attr_at, available, new_length, tail, protection_offset = 0;
     ULONG metadata_bytes = 0;
     ULONG mask = 1u << JOURNAL_MFT;
-    UBYTE *storage, *bitmap_storage = NULL, *record, *target, *index, *key, *attr;
+    UBYTE *storage, *data_storage = NULL, *record, *target, *index, *key, *attr;
     BOOL resident, was_resident;
     LONG err;
 
@@ -1644,8 +1761,8 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         allocated = new_length - 24;
     } else {
         err = UpdateDataAllocation(volume, data, attr, available, old_size, size,
-                                   resident, source, lock->pos, count, images, &mask,
-                                   &bitmap_storage, &new_length, &allocated);
+                                   resident, source, lock->pos, count, &bitmap,
+                                   &data_storage, &new_length, &allocated);
         if (err)
             goto done;
         err = ERROR_UNKNOWN;
@@ -1706,6 +1823,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     if (NTFSRestoreRecord(record, bytes, "FILE"))
         goto done;
 
+    StageVolumeBitmap(&bitmap, &mask);
     err = CommitJournal(volume, images, mask);
     if (!err) {
         RefreshTimestampLocks(mft, record, bytes);
@@ -1726,7 +1844,8 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     }
 
 done:
-    FreeVec(bitmap_storage);
+    FreeVec(data_storage);
+    ReleaseVolumeBitmap(&bitmap);
     FreeVec(storage);
     return err;
 }
@@ -1937,7 +2056,6 @@ struct DirectoryGrowth {
     UBYTE *entries;
     UBYTE *page;
     UBYTE *encoded;
-    UBYTE *bitmap;
     UBYTE *visited;
     UQUAD cursor;
     ULONG records;
@@ -1945,7 +2063,6 @@ struct DirectoryGrowth {
     ULONG key_count;
     ULONG block_count;
     ULONG ordinal;
-    ULONG bitmap_pages;
     UWORD root_instance;
     UWORD allocation_instance;
     UWORD bitmap_instance;
@@ -2130,64 +2247,44 @@ static LONG PrepareDirectoryGrowth(struct FSData *volume, ULONG directory, ULONG
     return 0;
 }
 
-static LONG PrepareIndexBitmap(struct DirectoryGrowth *growth, UBYTE **storage)
+static LONG ReleaseIndexAllocation(struct DirectoryGrowth *growth, struct VolumeBitmap *bitmap)
 {
-    struct FSData *volume = growth->volume;
-    UQUAD sector = volume->journal_home[JOURNAL_VOLUME_BITMAP];
-    UQUAD pages = (volume->journal_limit[JOURNAL_VOLUME_BITMAP] - sector) / NTFS_JOURNAL_SECTORS;
-    UBYTE *after;
     ULONG i;
 
-    if (!pages || pages > NTFS_JOURNAL_SLOTS - FIRST_DATA_BITMAP_SLOT)
-        return ERROR_NOT_IMPLEMENTED;
-    /* Share the allocation map with file deletion and the other parent in a move. */
-    if (!*storage) {
-        *storage = AllocVec(2 * pages * NTFS_JOURNAL_BYTES, MEMF_ANY);
-        if (!*storage)
-            return ERROR_NO_FREE_STORE;
-        for (i = 0; i < pages; ++i)
-            if (AccessJournalBlock(volume, FALSE, sector + i * NTFS_JOURNAL_SECTORS,
-                                   *storage + i * NTFS_JOURNAL_BYTES))
-                return ERROR_UNKNOWN;
-        memcpy(*storage + pages * NTFS_JOURNAL_BYTES, *storage, pages * NTFS_JOURNAL_BYTES);
-    }
-    growth->bitmap_pages = pages;
-    growth->bitmap = *storage;
-    after = growth->bitmap + pages * NTFS_JOURNAL_BYTES;
     for (i = 0; i < growth->runs.old_count; ++i) {
         const struct DataRun *run = &growth->runs.old[i];
         UQUAD lcn;
 
         for (lcn = run->lcn; lcn < run->lcn + run->clusters; ++lcn) {
-            if (!ClusterAllocated(growth->bitmap, lcn) || !ClusterAllocated(after, lcn))
-                return ERROR_OBJECT_WRONG_TYPE;
-            SetClusterUsed(after, lcn, FALSE);
+            LONG err = ChangeVolumeCluster(bitmap, lcn, FALSE);
+
+            if (err)
+                return err;
         }
     }
-    growth->cursor = volume->journal_data_first;
+    growth->cursor = growth->volume->journal_data_first;
     return 0;
 }
 
-static LONG WriteIndexNode(struct DirectoryGrowth *growth, ULONG first, ULONG end, BOOL branch,
+static LONG WriteIndexNode(struct DirectoryGrowth *growth, struct VolumeBitmap *bitmap,
+                           ULONG first, ULONG end, BOOL branch,
                            ULONG last_child)
 {
     struct FSData *volume = growth->volume;
     UBYTE *page = growth->page;
     UBYTE *header = page + 24, *out = header + 40;
-    UBYTE *bitmap = growth->bitmap + growth->bitmap_pages * NTFS_JOURNAL_BYTES;
-    UQUAD limit = volume->total_sectors / NTFS_JOURNAL_SECTORS;
     ULONG child_bytes = branch ? 8 : 0, i;
     UQUAD lcn;
 
-    while (growth->cursor < limit && (!JournalDataCluster(volume, growth->cursor) ||
-           ClusterAllocated(growth->bitmap, growth->cursor) || ClusterAllocated(bitmap, growth->cursor)))
-        ++growth->cursor;
-    if (growth->cursor == limit)
-        return ERROR_DISK_FULL;
-    lcn = growth->cursor++;
+    LONG err = FindFreeVolumeCluster(bitmap, &growth->cursor, &lcn);
+
+    if (err)
+        return err;
     if (!AppendDataCluster(&growth->runs, lcn))
         return ERROR_NOT_IMPLEMENTED;
-    SetClusterUsed(bitmap, lcn, TRUE);
+    err = ChangeVolumeCluster(bitmap, lcn, TRUE);
+    if (err)
+        return err;
     memset(page, 0, NTFS_JOURNAL_BYTES);
     memcpy(page, "INDX", 4);
     NTFSPut16(page + 4, 40);
@@ -2226,7 +2323,7 @@ static LONG WriteIndexNode(struct DirectoryGrowth *growth, ULONG first, ULONG en
 /* Each pair of nodes promotes the separator between them to the next level.
  * The root record keeps one terminal pointer to the final external node.
  */
-static LONG PackIndexTree(struct DirectoryGrowth *growth)
+static LONG PackIndexTree(struct DirectoryGrowth *growth, struct VolumeBitmap *bitmap)
 {
     ULONG i, count = growth->key_count, root_child = 0, pos = NTFSGet32(growth->entries);
     BOOL branch = FALSE;
@@ -2267,7 +2364,7 @@ static LONG PackIndexTree(struct DirectoryGrowth *growth)
             if (end == first)
                 return ERROR_DISK_FULL;
             stop_child = end < count ? growth->keys[end].child : root_child;
-            err = WriteIndexNode(growth, first, end, branch, stop_child);
+            err = WriteIndexNode(growth, bitmap, first, end, branch, stop_child);
             if (err)
                 return err;
             if (end == count) {
@@ -2286,7 +2383,6 @@ static LONG PackIndexTree(struct DirectoryGrowth *growth)
 
 static LONG StoreGrownDirectory(struct DirectoryGrowth *growth, struct JournalImages *images, ULONG *mask)
 {
-    struct FSData *volume = growth->volume;
     UBYTE *record = growth->root.record, *attr = growth->root.header - 48;
     ULONG bitmap_bytes = ((growth->block_count + 7) / 8 + 7u) & ~7u;
     ULONG available = record + growth->root.bytes - attr;
@@ -2354,7 +2450,6 @@ static LONG StoreGrownDirectory(struct DirectoryGrowth *growth, struct JournalIm
         NTFSPut32(record + 24, attr + 88 - record);
     }
 
-    StageVolumeBitmap(volume, growth->bitmap, growth->bitmap_pages, images, mask);
     return StoreWriteIndex(&growth->root, images, 0, mask);
 }
 
@@ -2397,16 +2492,16 @@ static BOOL RemoveNamespaceKey(struct NamespaceIndex *namespace, const UBYTE *na
 }
 
 static LONG StoreNamespaceIndex(struct NamespaceIndex *namespace, struct JournalImages *images,
-                                ULONG *mask, UBYTE **bitmap)
+                                ULONG *mask, struct VolumeBitmap *bitmap)
 {
     struct DirectoryGrowth *tree = namespace->tree;
     LONG err;
 
     if (!tree)
         return StoreWriteIndex(&namespace->index, images, NTFSGet32(namespace->index.header + 4), mask);
-    err = PrepareIndexBitmap(tree, bitmap);
+    err = ReleaseIndexAllocation(tree, bitmap);
     if (!err)
-        err = PackIndexTree(tree);
+        err = PackIndexTree(tree, bitmap);
     if (!err)
         err = StoreGrownDirectory(tree, images, mask);
     return err;
@@ -2469,8 +2564,8 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     struct DirEntry entry = { .data = volume, .no = 0xfffffffeUL };
     struct WriteIndex index;
     struct DirectoryGrowth *growth = NULL;
-    UBYTE *bitmap_storage = NULL;
     struct JournalImages images[NTFS_JOURNAL_SLOTS] = {0};
+    struct VolumeBitmap bitmap = { .volume = volume, .images = images };
     struct ExtFileLock *created = NULL;
     struct DateStamp date;
     UQUAD now, home, directory;
@@ -2630,9 +2725,9 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
         goto done;
     if (growth) {
         ++growth->key_count;
-        err = PrepareIndexBitmap(growth, &bitmap_storage);
+        err = ReleaseIndexAllocation(growth, &bitmap);
         if (!err)
-            err = PackIndexTree(growth);
+            err = PackIndexTree(growth, &bitmap);
         if (!err)
             err = StoreGrownDirectory(growth, images, &mask);
         if (!err && !FlushJournalDevice(volume))
@@ -2665,6 +2760,7 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     if (err)
         goto done;
 
+    StageVolumeBitmap(&bitmap, &mask);
     err = CommitJournal(volume, images, mask);
     if (err) {
         FreeLock(created);
@@ -2685,7 +2781,7 @@ done:
         FreeMem(entry.entry, sizeof(*entry.entry));
     }
     ReleaseDirectoryGrowth(growth);
-    FreeVec(bitmap_storage);
+    ReleaseVolumeBitmap(&bitmap);
     FreeVec(storage);
     return err;
 }
@@ -2773,13 +2869,14 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;
     BOOL directory = (lock->gl->attr & ATTR_DIRECTORY) != 0;
     struct JournalImages images[NTFS_JOURNAL_SLOTS] = {0};
+    struct VolumeBitmap bitmap = { .volume = volume, .images = images };
     struct JournalImages *file_page = &images[JOURNAL_MFT];
     struct JournalImages *mft_bitmap = &images[JOURNAL_MFT_BITMAP];
     struct NamespaceIndex parent = {0};
     struct DirectoryGrowth *child_tree = NULL;
     const struct MFTAttr *data = NULL;
     const UBYTE *name;
-    UBYTE *storage, *bitmap_storage = NULL, *scratch, *record, *target, *at;
+    UBYTE *storage, *data_storage = NULL, *scratch, *record, *target, *at;
     UQUAD sector, id, parent_id, old_sectors = 0;
     ULONG bytes, name_size, ordinal, mask;
     LONG err;
@@ -2883,10 +2980,9 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
 
     mask = (1u << JOURNAL_MFT) | (1u << JOURNAL_MFT_BITMAP);
     if (child_tree) {
-        err = PrepareIndexBitmap(child_tree, &bitmap_storage);
+        err = ReleaseIndexAllocation(child_tree, &bitmap);
         if (err)
             goto done;
-        StageVolumeBitmap(volume, child_tree->bitmap, child_tree->bitmap_pages, images, &mask);
         old_sectors = child_tree->runs.old_clusters * NTFS_JOURNAL_SECTORS;
     }
     if (data && data->residentflag == ATTR_NONRESIDENT_FORM) {
@@ -2897,7 +2993,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         old_sectors = AROS_LE2QUAD(data->data.non_resident.allocated_size) >> SECTORSIZE_SHIFT;
         /* Use the same allocation checks as a normal truncate. */
         err = UpdateDataAllocation(volume, data, attribute, AROS_LE2LONG(data->length), entry->size,
-            0, TRUE, NULL, 0, 0, images, &mask, &bitmap_storage, &ignored_length, &ignored_size);
+            0, TRUE, NULL, 0, 0, &bitmap, &data_storage, &ignored_length, &ignored_size);
         if (err)
             goto done;
         memcpy(record, entry->buf, bytes);
@@ -2908,7 +3004,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     err = NTFSProtectRecord(record, target, bytes, "FILE");
     if (err)
         goto done;
-    err = StoreNamespaceIndex(&parent, images, &mask, &bitmap_storage);
+    err = StoreNamespaceIndex(&parent, images, &mask, &bitmap);
     if (err)
         goto done;
     if (parent.tree && parent.tree->block_count && !FlushJournalDevice(volume)) {
@@ -2917,6 +3013,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     }
     memcpy(mft_bitmap->after, mft_bitmap->before, NTFS_JOURNAL_BYTES);
     SetClusterUsed(mft_bitmap->after, id, FALSE);
+    StageVolumeBitmap(&bitmap, &mask);
     err = CommitJournal(volume, images, mask);
     if (!err) {
         if (parent.tree)
@@ -2931,7 +3028,8 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
 done:
     ReleaseDirectoryGrowth(child_tree);
     ReleaseDirectoryGrowth(parent.tree);
-    FreeVec(bitmap_storage);
+    FreeVec(data_storage);
+    ReleaseVolumeBitmap(&bitmap);
     FreeVec(storage);
     return err;
 }
@@ -2976,12 +3074,13 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     struct FSData *volume = lock->data;
     struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;
     struct JournalImages images[NTFS_JOURNAL_SLOTS] = {0};
+    struct VolumeBitmap bitmap = { .volume = volume, .images = images };
     struct JournalImages *file_page = &images[JOURNAL_MFT];
     struct NamespaceIndex source = {0}, destination = {0};
     struct NamespaceIndex *output = &source;
     const struct MFTAttr *data = NULL, *name_attr;
     const UBYTE *old_name;
-    UBYTE *storage, *record, *target, *attr, *key, *scratch, *bitmap_storage = NULL;
+    UBYTE *storage, *record, *target, *attr, *key, *scratch;
     UQUAD id, reference, sector, parent, new_parent;
     ULONG bytes, old_used, old_key_size, new_key_size, name_at, old_length, new_length;
     ULONG new_ordinal, position, used, index_bytes, i;
@@ -3107,17 +3206,18 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     if (err)
         goto done;
     if (output != &source) {
-        err = StoreNamespaceIndex(&source, images, &mask, &bitmap_storage);
+        err = StoreNamespaceIndex(&source, images, &mask, &bitmap);
         if (err)
             goto done;
     }
-    err = StoreNamespaceIndex(output, images, &mask, &bitmap_storage);
+    err = StoreNamespaceIndex(output, images, &mask, &bitmap);
     if (err)
         goto done;
     if ((source.tree || destination.tree) && !FlushJournalDevice(volume)) {
         err = ERROR_UNKNOWN;
         goto done;
     }
+    StageVolumeBitmap(&bitmap, &mask);
     err = CommitJournal(volume, images, mask);
     if (!err) {
         if (!source.tree)
@@ -3140,7 +3240,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
 done:
     ReleaseDirectoryGrowth(source.tree);
     ReleaseDirectoryGrowth(destination.tree);
-    FreeVec(bitmap_storage);
+    ReleaseVolumeBitmap(&bitmap);
     FreeVec(storage);
     return err;
 }
