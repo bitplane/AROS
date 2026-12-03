@@ -4203,6 +4203,54 @@ static int bitcount(ULONG n)
 #endif
 }
 
+static void ReadVolumeUsage(struct FSData *volume)
+{
+    const ULONG buffer_size = 4096;
+    struct NTFSMFTEntry entry = { .data = volume, .mftrec_no = MFT_REC_BITMAP };
+    UQUAD clusters = volume->total_sectors / volume->cluster_sectors;
+    UQUAD bytes = clusters / 8 + (clusters % 8 != 0);
+    UQUAD used = 0, offset;
+    struct JournalRun run;
+    UBYTE *buffer = NULL;
+    BOOL contiguous;
+
+    if (InitMFTEntry(&entry, MFT_REC_BITMAP) || entry.size < bytes)
+        goto done;
+    buffer = AllocVec(buffer_size, MEMF_ANY);
+    if (!buffer)
+        goto done;
+    contiguous = JournalRun(&entry, AT_DATA, "", &run);
+    if (contiguous && run.size < bytes)
+        goto done;
+    for (offset = 0; offset < bytes;) {
+        ULONG size = bytes - offset < buffer_size ? bytes - offset : buffer_size;
+        ULONG i;
+
+        if (contiguous) {
+            ULONG sectors = (size + volume->sectorsize - 1) >> SECTORSIZE_SHIFT;
+
+            if (AccessDisk(volume, FALSE, run.sector + (offset >> SECTORSIZE_SHIFT), sectors, buffer))
+                goto done;
+        } else if (ReadMFTAttrib(&entry.attr, buffer, offset, size, 0)) {
+            goto done;
+        }
+        offset += size;
+        if (offset == bytes && clusters % 8)
+            buffer[size - 1] &= (1u << (clusters % 8)) - 1;
+        for (i = 0; i + sizeof(ULONG) <= size; i += sizeof(ULONG))
+            used += bitcount(((const ULONG *)buffer)[i / sizeof(ULONG)]);
+        for (; i < size; ++i)
+            used += bitcount(buffer[i]);
+    }
+    volume->used_sectors = used * volume->cluster_sectors;
+
+done:
+    FreeVec(buffer);
+    FreeMFTAttrib(&entry.attr);
+    if (entry.buf)
+        FreeMem(entry.buf, volume->mft_size << SECTORSIZE_SHIFT);
+}
+
 static BOOL NTFSRecordSectors(BYTE encoded, ULONG cluster_sectors, ULONG *sectors)
 {
     ULONG count;
@@ -4510,32 +4558,6 @@ LONG ReadBootSector(struct FSData *fs_data )
 
                 D(bug("[NTFS] %s:\tVolumeLabel = '%s'\n", __func__, &fs_data->volume.name[1]));
             }
-        } else if (strcmp(dir_entry.entryname, "$Bitmap") == 0) {
-            struct NTFSMFTAttr bitmapatrr;
-            UBYTE *MFTBitmap;
-            int i, allocated = 0;
-
-            D(bug("[NTFS] %s: ## found $Bitmap entry\n", __func__));
-            D(bug("[NTFS] %s: ## size = %u\n", __func__, dir_entry.entry->size));
-
-            MFTBitmap = AllocVec(dir_entry.entry->size, MEMF_ANY);
-            if (MFTBitmap == NULL) {
-                D(bug("[NTFS] %s: failed to allocate bitmap buffer\n", __func__));
-                continue;
-            }
-
-            INIT_MFTATTRIB(&bitmapatrr, dir_entry.entry);
-            if (MapMFTAttrib (&bitmapatrr, dir_entry.entry, AT_DATA)) {
-                if (ReadMFTAttrib(&bitmapatrr, MFTBitmap, 0, dir_entry.entry->size, 0) == 0) {
-                    D(bug("[NTFS] %s: read $Bitmap into buffer @ 0x%p\n", __func__, MFTBitmap));
-                    for (i = 0; i < (dir_entry.entry->size / 4); i++) {
-                        allocated += bitcount(*(ULONG *)(MFTBitmap + (i * 4)));
-                    }
-                    D(bug("[NTFS] %s: allocated = %u\n", __func__, allocated));
-                    fs_data->used_sectors = allocated * fs_data->cluster_sectors;
-                }
-            }
-            FreeVec(MFTBitmap);
         }
     }
 
@@ -4559,6 +4581,7 @@ LONG ReadBootSector(struct FSData *fs_data )
             goto cleanup;
         ReleaseJournalReplay(fs_data, &replay);
     }
+    ReadVolumeUsage(fs_data);
     fs_data->overwrite = clean_volume && !hibernation_file && CheckWriteMedia(fs_data);
     bug("[NTFS] %s: successfully detected NTFS Filesystem.\n", __func__);
 
