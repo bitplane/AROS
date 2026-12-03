@@ -7,8 +7,11 @@
 
 #include <stdint.h>
 
-#define NTFS_FORMAT_MIN_BYTES (16u * 1024u * 1024u)
-#define NTFS_FORMAT_MAX_BYTES (512u * 1024u * 1024u)
+#define NTFS_FORMAT_MIN_MIB 16u
+/* Twelve 4 KiB journal pages can cover this allocation bitmap. */
+#define NTFS_FORMAT_MAX_MIB 1536u
+#define NTFS_FORMAT_MIN_BYTES (NTFS_FORMAT_MIN_MIB * 1024u * 1024u)
+#define NTFS_FORMAT_MAX_BYTES (NTFS_FORMAT_MAX_MIB * 1024u * 1024u)
 #define NTFS_FORMAT_MAX_LABEL 29u
 #define NTFS_FORMAT_BUFFER_BYTES (65536u * 2)
 

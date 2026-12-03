@@ -16,10 +16,9 @@
 
 #define MFT_BITMAP_LCN 2u
 #define MFT_LCN 4u
-/* Reserve one sixteenth of the volume for MFT records. On the largest
- * image the allocation bitmap still fits in a single journal page.
- */
+/* Reserve one sixteenth for records up to one page of MFT bitmap bits. */
 #define MFT_RECORDS_PER_MIB 64u
+#define MFT_MAX_RECORDS (IMAGE_CLUSTER * 8)
 #define MFT_HOME_RECORD 64u
 #define LOG_BYTES (2u * 1024 * 1024)
 #define UPCASE_BYTES (65536u * 2)
@@ -632,6 +631,8 @@ int FormatNTFS(const struct NTFSFormatOutput *out, uint32_t bytes, const char *l
     layout.clusters = (layout.bytes - IMAGE_SECTOR) / IMAGE_CLUSTER;
     layout.mirror = layout.clusters / 2;
     layout.records = (bytes / (1024u * 1024u)) * MFT_RECORDS_PER_MIB;
+    if (layout.records > MFT_MAX_RECORDS)
+        layout.records = MFT_MAX_RECORDS;
     layout.log = MFT_LCN + layout.records * IMAGE_RECORD / IMAGE_CLUSTER;
     layout.attrdef = layout.log + ClustersFor(LOG_BYTES);
     layout.root_index = layout.attrdef + 1;
