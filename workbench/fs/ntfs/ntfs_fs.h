@@ -132,6 +132,16 @@ struct Index_Key {
 };
 
 /* Single directory entry */
+/* Name lookups can consume a DOS alias without giving it a listing ordinal. */
+struct NTFSNameLookup {
+    const UBYTE *name;
+    ULONG length;
+    BOOL utf16;
+    BOOL by_reference;
+    BOOL ambiguous_alias;
+    UQUAD alias_reference;
+};
+
 struct DirEntry {
     struct FSData      		*data;			/* Filesystem data */
     struct Index_Key		*key;

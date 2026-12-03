@@ -5355,13 +5355,50 @@ IPTR InitMFTEntry(struct NTFSMFTEntry *mft, ULONG mft_id)
 
     return 0;
 }
+static BOOL IsRecycleBin(const UBYTE *name, ULONG length)
+{
+    const char *recycle = "$Recycle.Bin";
+    ULONG i;
+
+    if (length != 12)
+        return FALSE;
+    for (i = 0; i < length; ++i)
+        if (NTFSGet16(name + 2 * i) != (UBYTE)recycle[i])
+            return FALSE;
+    return TRUE;
+}
+
+static LONG MatchIndexName(struct FSData *volume, const struct NTFSNameLookup *lookup,
+                           const UBYTE *name, ULONG length, BOOL *match)
+{
+    ULONG i;
+    LONG order, err;
+    char legacy[NTFS_MAX_NAME_UNITS];
+
+    *match = FALSE;
+    if (lookup->length != length)
+        return 0;
+    if (lookup->utf16) {
+        err = CompareNTFSName(volume, lookup->name, length, name, length, &order);
+        if (err)
+            return err;
+        *match = order == 0;
+    } else {
+        /* Legacy mappings use one DOS byte for each UTF-16 unit. */
+        for (i = 0; i < length; ++i)
+            legacy[i] = glob->from_unicode[NTFSGet16(name + 2 * i)];
+        *match = !strnicmp((const char *)lookup->name, legacy, length);
+    }
+    return 0;
+}
+
 LONG
 ProcessFSEntry(struct NTFSMFTEntry *diro, struct DirEntry *de, ULONG **countptr,
-    UBYTE *idx_base, ULONG idx_bytes)
+    UBYTE *idx_base, ULONG idx_bytes, struct NTFSNameLookup *lookup)
 {
     ULONG *count = NULL;
     UBYTE *np;
-    int ns_len;
+    ULONG ns_len;
 
     D(bug("[NTFS]: %s(NTFSMFTEntry @ %p)\n", __func__, (void *)diro));
 
@@ -5393,98 +5430,82 @@ ProcessFSEntry(struct NTFSMFTEntry *diro, struct DirEntry *de, ULONG **countptr,
             return 0;
         }
 
-        if (de->key->pos + 8 + sizeof(UWORD) > idx_end)
-            return ERROR_INVALID_COMPONENT_NAME;
+        UWORD step = NTFSGet16(de->key->pos + 8);
 
-        UWORD step_tmp;
-        memcpy(&step_tmp, de->key->pos + 8, sizeof(UWORD));
-        UWORD step = AROS_LE2WORD(step_tmp);
         if (step < 0x10 || step > idx_end - de->key->pos)
             return ERROR_INVALID_COMPONENT_NAME;
-
-        if (de->key->pos + 0x50 + 2 > idx_end) {
+        if (step < 0x52) {
             de->key->pos += step;
             continue;
         }
 
         np = de->key->pos + 0x50;
-        ns_len = (UBYTE)*np++;
+        ns_len = *np++;
         UBYTE ns_type = *np++;
 
-        if (ns_len <= 0 || ns_len > 255) {
+        /* The key header and name must fit inside this index entry. */
+        if (!ns_len || step < 0x52 + 2 * ns_len) {
             de->key->pos += step;
             continue;
         }
 
-        size_t name_bytes = (size_t)ns_len * 2;
-        if ((size_t)step < 0x52 + name_bytes) {
-            de->key->pos += step;
-            continue;
-        }
+        if (ns_type <= 3 && de->data) {
+            UQUAD reference = NTFSGet64(de->key->pos);
+            UQUAD id = reference & MFTREF_MASK;
+            BOOL alias = ns_type == 2;
+            BOOL matches = !alias;
 
-        if (ns_type != 2) {
-            if (de->key->pos + 4 + sizeof(UWORD) > idx_end) {
+            if (id > UINT32_MAX) {
                 de->key->pos += step;
                 continue;
             }
+            if (!alias && count)
+                ++*count;
+            if (!alias && diro->mftrec_no == FILE_ROOT && IsRecycleBin(np, ns_len)) {
+                --ns_len;
+                np += 2;
+            }
+            if (lookup) {
+                if (lookup->by_reference) {
+                    matches = !alias && lookup->alias_reference == reference;
+                } else {
+                    LONG err = MatchIndexName(diro->data, lookup, np, ns_len, &matches);
 
-            UWORD mft_high_tmp;
-            memcpy(&mft_high_tmp, de->key->pos + 4, sizeof(UWORD));
-            if (AROS_LE2WORD(mft_high_tmp)) {
-                de->key->pos += step;
-                continue;
+                    if (err)
+                        return err;
+                }
             }
 
-            if (de->key->pos + 0x48 + sizeof(ULONG) > idx_end) {
-                de->key->pos += step;
-                continue;
+            if (alias && matches) {
+                if (lookup->alias_reference && lookup->alias_reference != reference)
+                    lookup->ambiguous_alias = TRUE;
+                lookup->alias_reference = reference;
             }
+            if (!alias && matches && (lookup || !count || *count == de->no)) {
+                char *name = NTFSNameFromDisk(diro->data, np, ns_len);
 
-            ULONG entrytype_tmp;
-            memcpy(&entrytype_tmp, de->key->pos + 0x48, sizeof(ULONG));
-            ULONG entrytype = AROS_LE2LONG(entrytype_tmp);
-
-            if (de->data) {
-                if (count)
-                    (*count)++;
-
-                if (!de->entry)
-                    de->entry = AllocMem(sizeof(struct NTFSMFTEntry), MEMF_ANY | MEMF_CLEAR);
-                if (!de->entry)
+                if (!name)
                     return ERROR_NO_FREE_STORE;
+                if (!de->entry)
+                    de->entry = AllocMem(sizeof(*de->entry), MEMF_ANY | MEMF_CLEAR);
+                if (!de->entry) {
+                    FreeVec(name);
+                    return ERROR_NO_FREE_STORE;
+                }
+                if (lookup && count)
+                    de->no = *count;
 
                 de->entry->data = diro->data;
-
-                ULONG mftrec_tmp;
-                memcpy(&mftrec_tmp, de->key->pos, sizeof(ULONG));
-                de->entry->mftrec_no = AROS_LE2LONG(mftrec_tmp);
+                de->entry->mftrec_no = id;
                 de->entry->index_vcn = de->key->indx == diro->buf ? ~(UQUAD)0 :
                     NTFSGet64(de->key->indx + 16);
-                if (diro->data->timestamps) {
-                    UWORD sequence;
-                    memcpy(&sequence, de->key->pos + 6, sizeof(sequence));
-                    de->entry->indexed_sequence = AROS_LE2WORD(sequence);
-                }
-                de->entrytype = entrytype;
+                de->entry->indexed_sequence = reference >> 48;
+                de->entrytype = NTFSGet32(de->key->pos + 0x48);
                 de->key->name = np;
                 de->key->name_length = ns_len;
-
-                char *entrynamestr = NTFSNameFromDisk(diro->data, np, ns_len);
-                if (!entrynamestr)
-                    return ERROR_NO_FREE_STORE;
-
                 FreeVec(de->entryname);
-                de->entryname = entrynamestr;
-
-                D(
-                    bug("[NTFS] %s: ", __func__);
-                    if (count)
-                        bug("<#%lu>", (unsigned long)*count);
-                    bug(" Label '%s'\n", de->entryname);
-                )
-
-                if ((!count) || (*count == de->no))
-                    return 1;
+                de->entryname = name;
+                return 1;
             }
         }
 
