@@ -168,7 +168,8 @@ void ProcessPackets(void)
 
             err = 0;
 
-            if (fl1 == fl2 || fl1->gl == fl2->gl)
+            if (fl1 == fl2 || (fl1 && fl2 && fl1->data == fl2->data &&
+                fl1->gl->first_cluster == fl2->gl->first_cluster))
                 res = DOSTRUE;
 
             break;

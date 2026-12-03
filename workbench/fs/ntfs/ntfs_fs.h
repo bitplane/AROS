@@ -181,12 +181,12 @@ struct ExtFileLock {
 struct GlobalLock {
     struct MinNode      node;
 
-    ULONG               dir_cluster;    		/* First cluster of the directory we're in */
+    UQUAD               dir_cluster;    		/* First cluster of the directory we're in */
     ULONG               dir_entry;      		/* This is our dir entry within dir_cluster */
 
     LONG                access;         		/* Access mode, shared or exclusive */
 
-    ULONG               first_cluster;  		/* First data cluster */
+    UQUAD               first_cluster;  		/* First data cluster */
 
     ULONG               attr;           		/* File attributes, from the dir entry */
     ULONG               protection;

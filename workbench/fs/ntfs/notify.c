@@ -70,7 +70,7 @@ void SendNotifyByLock(struct FSData *sb, struct GlobalLock *gl)
 {
     struct NotifyNode *nn;
 
-    D(bug("[NTFS] notifying for lock (%ld/%ld)\n", gl->dir_cluster, gl->dir_entry));
+    D(bug("[NTFS] notifying for lock (%ld/%ld)\n", (IPTR)gl->dir_cluster, gl->dir_entry));
 
     ForeachNode(&sb->info->notifies, nn)
     if (nn->gl == gl)
