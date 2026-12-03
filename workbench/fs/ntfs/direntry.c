@@ -214,6 +214,30 @@ LONG ReleaseDirHandle(struct DirHandle *dh)
     return 0;
 }
 
+/* Release the objects a path lookup allocated, before its directory handle. */
+void ReleaseDirEntry(const struct DirHandle *dir, struct DirEntry *entry)
+{
+    struct FSData *volume = dir->ioh.data;
+
+    if (entry->key) {
+        if (entry->key->indx && entry->key->indx != dir->ioh.mft.buf)
+            FreeMem(entry->key->indx, volume->idx_size << SECTORSIZE_SHIFT);
+        FreeMem(entry->key, sizeof(*entry->key));
+        entry->key = NULL;
+    }
+    if (entry->entry) {
+        if (entry->entry->cblock)
+            Cache_FreeBlock(volume->cache, entry->entry->cblock);
+        FreeMFTAttrib(&entry->entry->attr);
+        if (entry->entry->buf)
+            FreeMem(entry->entry->buf, volume->mft_size << SECTORSIZE_SHIFT);
+        FreeMem(entry->entry, sizeof(*entry->entry));
+        entry->entry = NULL;
+    }
+    FreeVec(entry->entryname);
+    entry->entryname = NULL;
+}
+
 LONG GetDirEntry(struct DirHandle *dh, ULONG no, struct DirEntry *de)
 {
     ULONG *count = &dh->cur_no;
