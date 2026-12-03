@@ -102,8 +102,8 @@ static int CreateImage(const char *path, const char *label, const char *size, co
 
     errno = 0;
     mib = strtoul(size, &end, 10);
-    if (*end || errno || mib < 16 || mib > 512) {
-        fputs("Image size must be 16 to 512 MiB\n", stderr);
+    if (*end || errno || mib < NTFS_FORMAT_MIN_MIB || mib > NTFS_FORMAT_MAX_MIB) {
+        fprintf(stderr, "Image size must be %u to %u MiB\n", NTFS_FORMAT_MIN_MIB, NTFS_FORMAT_MAX_MIB);
         return 0;
     }
     errno = 0;
