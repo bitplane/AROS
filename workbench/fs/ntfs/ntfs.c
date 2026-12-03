@@ -2963,6 +2963,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     key = attr + 24;
     NTFSPut64(key, output->reference);
     key[64] = length;
+    key[65] = 1; /* The new name is in the Win32 namespace. */
     memset(key + NTFS_FILE_NAME_FIXED, 0, new_length - 24 - NTFS_FILE_NAME_FIXED);
     for (i = 0; i < length; ++i)
         NTFSPut16(key + NTFS_FILE_NAME_FIXED + 2 * i, name[i]);
