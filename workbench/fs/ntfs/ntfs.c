@@ -33,6 +33,7 @@
 #include "journal.h"
 #include "ntfs_record.h"
 #include "ntfs_format.h"
+#include "charset.h"
 
 #if defined(__has_builtin)
 #  if __has_builtin(__builtin_popcountl)
@@ -717,6 +718,20 @@ static UWORD FoldASCII(UWORD ch)
     return ch >= 'a' && ch <= 'z' ? ch - ('a' - 'A') : ch;
 }
 
+static BOOL LoadNameCollation(struct FSData *volume, const struct JournalRun *stream)
+{
+    UBYTE page[1u << SECTORSIZE_SHIFT];
+    ULONG i;
+
+    if (stream->size != 65536u * 2 || AccessDisk(volume, FALSE, stream->sector, 1, page))
+        return FALSE;
+    volume->upcase_sector = stream->sector;
+    for (i = 0; i < 128 && NTFSGet16(page + 2 * i) == FoldASCII(i); ++i)
+        ;
+    volume->ascii_upcase = i == 128;
+    return TRUE;
+}
+
 BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
 {
     struct JournalRun mft, mirror, index = {0}, mft_bitmap, volume_bitmap;
@@ -795,17 +810,8 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
                 end = stream->sector + stream->sectors;
             if (system[i].number == MFT_REC_ATTRDEF)
                 reserved = stream->sector + stream->sectors;
-            if (system[i].number == MFT_REC_UPCASE) {
-                UBYTE page[1u << SECTORSIZE_SHIFT];
-
-                if (stream->size != 65536u * 2 ||
-                    AccessDisk(volume, FALSE, stream->sector, 1, page))
-                    goto fail;
-                volume->journal_upcase = stream->sector;
-                for (j = 0; j < 128 && NTFSGet16(page + 2 * j) == FoldASCII(j); ++j)
-                    ;
-                volume->journal_ascii_upcase = j == 128;
-            }
+            if (system[i].number == MFT_REC_UPCASE && !LoadNameCollation(volume, stream))
+                goto fail;
         }
         if (reserved && reserved < volume->total_sectors / NTFS_JOURNAL_SECTORS * NTFS_JOURNAL_SECTORS) {
             const struct JournalRun fixed[] = {mft, mirror, mft_bitmap, volume_bitmap};
@@ -2185,11 +2191,14 @@ static LONG FoldNTFSNameUnit(struct FSData *volume, UWORD unit, UWORD *folded)
     UBYTE *data;
     APTR block;
 
-    if (unit < 128 && volume->journal_ascii_upcase) {
+    /* A read-only mount can lack a usable $UpCase table. Match exact
+     * UTF-16 units there, with case folding limited to ASCII.
+     */
+    if (!volume->upcase_sector || (unit < 128 && volume->ascii_upcase)) {
         *folded = FoldASCII(unit);
         return 0;
     }
-    block = Cache_GetBlock(volume->cache, volume->journal_upcase + (offset >> SECTORSIZE_SHIFT), &data);
+    block = Cache_GetBlock(volume->cache, volume->upcase_sector + (offset >> SECTORSIZE_SHIFT), &data);
     if (!block)
         return IoErr() ? IoErr() : ERROR_UNKNOWN;
     *folded = NTFSGet16(data + (offset & (volume->sectorsize - 1)));
@@ -2197,14 +2206,14 @@ static LONG FoldNTFSNameUnit(struct FSData *volume, UWORD unit, UWORD *folded)
     return 0;
 }
 
-/* Compare a DOS path component with a UTF-16LE key using this volume's $UpCase. */
+/* Compare UTF-16LE keys using this volume's $UpCase. */
 LONG CompareNTFSName(struct FSData *volume, const UBYTE *name, ULONG length,
                      const UBYTE *key, ULONG units, LONG *order)
 {
     ULONG i;
 
     for (i = 0; i < length && i < units; ++i) {
-        UWORD a = glob->to_unicode[name[i]], b = NTFSGet16(key + 2 * i);
+        UWORD a = NTFSGet16(name + 2 * i), b = NTFSGet16(key + 2 * i);
         LONG err;
 
         if (a == b)
@@ -2268,28 +2277,6 @@ static LONG FindLeafInsertion(struct FSData *volume, UBYTE *header, const UBYTE 
         pos += bytes;
     }
     return ERROR_OBJECT_WRONG_TYPE;
-}
-
-static BOOL ValidJournalName(const UBYTE *name, ULONG length)
-{
-    ULONG i;
-
-    UWORD last;
-
-    if (!length || length > 255)
-        return FALSE;
-    last = glob->to_unicode[name[length - 1]];
-    if (last == ' ' || last == '.')
-        return FALSE;
-    for (i = 0; i < length; ++i) {
-        UWORD unit = glob->to_unicode[name[i]];
-
-        if (unit < 32 || unit == 127 || (unit < 128 && strchr("<>:\"/\\|?*", unit)) ||
-            (unit >= 0xd800 && unit <= 0xdfff) || unit >= 0xfffe ||
-            glob->from_unicode[unit] != name[i])
-            return FALSE;
-    }
-    return TRUE;
 }
 
 static void InsertLeafKey(UBYTE *header, ULONG position, ULONG used, const UBYTE *key,
@@ -3328,9 +3315,10 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     struct ExtFileLock *created = NULL;
     struct DateStamp date;
     UQUAD now, home, directory, index_vcn;
-    UBYTE filename[256], *storage, *record, *scratch, *index_header, *next, *key, *info;
+    UBYTE filename[NTFS_MAX_UTF8_NAME + 1], encoded[2 * NTFS_MAX_NAME_UNITS];
+    UBYTE *storage, *record, *scratch, *index_header, *next, *key, *info;
     UBYTE *leaf_buffer = NULL;
-    ULONG bytes, key_size, position, ordinal, used, index_length, id, j;
+    ULONG units, bytes, key_size, position, ordinal, used, index_length, id, j;
     ULONG mask = (1u << JOURNAL_MFT) | (1u << JOURNAL_MFT_BITMAP);
     ULONG attributes = is_directory ? ATTR_DIRECTORY : ATTR_ARCHIVE;
     UWORD sequence, update;
@@ -3343,7 +3331,8 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
         return ERROR_OBJECT_WRONG_TYPE;
     directory = relative ? relative->gl->first_cluster / volume->mft_size : MFT_REC_ROOT;
     index_vcn = directory == MFT_REC_ROOT ? 0 : ~(UQUAD)0;
-    if (!ValidJournalName(name, length))
+    units = NTFSNameToDisk(volume, name, length, encoded, TRUE);
+    if (!units)
         return ERROR_INVALID_COMPONENT_NAME;
     memcpy(filename, name, length);
     filename[length] = 0;
@@ -3367,13 +3356,13 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     scratch = storage + 2 * JOURNAL_PAGES * NTFS_JOURNAL_BYTES;
     record = scratch + NTFS_JOURNAL_BYTES;
 
-    key_size = NTFS_FILE_NAME_FIXED + 2 * length;
+    key_size = NTFS_FILE_NAME_FIXED + 2 * units;
     index_length = (16 + key_size + 7u) & ~7u;
 prepare_index:
     err = ReadWriteIndex(volume, directory, scratch, &index, &images[JOURNAL_ROOT_INDEX]);
     if (!err) {
         index_header = index.header;
-        err = FindLeafInsertion(volume, index_header, name, length, &position, &ordinal, &used);
+        err = FindLeafInsertion(volume, index_header, encoded, units, &position, &ordinal, &used);
         if (!err && index_length > WriteIndexCapacity(&index) - used)
             err = ERROR_NOT_IMPLEMENTED;
     }
@@ -3383,9 +3372,9 @@ prepare_index:
         if (!err) {
             index.reference = growth->root.reference;
             index_header = growth->entries;
-            err = FindLeafInsertion(volume, index_header, name, length, &position, &ordinal, &used);
+            err = FindLeafInsertion(volume, index_header, encoded, units, &position, &ordinal, &used);
             if (!err) {
-                LONG leaf_error = ReadSplitLeafInsertion(growth, directory, name, length, index_length,
+                LONG leaf_error = ReadSplitLeafInsertion(growth, directory, encoded, units, index_length,
                     position, &index, &images[JOURNAL_VOLUME_BITMAP], &leaf_buffer,
                     &position, &ordinal, &used, &index_vcn);
 
@@ -3455,10 +3444,9 @@ prepare_index:
             memcpy(key + 8 + 8 * j, &now, sizeof(now));
         }
         NTFSPut32(key + 56, is_directory ? ATTR_DIRECTORY : ATTR_ARCHIVE);
-        key[64] = length;
+        key[64] = units;
         key[65] = 1; /* One Win32 name, with no separate DOS alias. */
-        for (j = 0; j < length; ++j)
-            NTFSPut16(key + NTFS_FILE_NAME_FIXED + 2 * j, glob->to_unicode[name[j]]);
+        memcpy(key + NTFS_FILE_NAME_FIXED, encoded, 2 * units);
         if (is_directory) {
             UBYTE *header, *value;
 
@@ -3843,6 +3831,8 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
                         const UBYTE *name, ULONG length)
 {
     struct FSData *volume = lock->data;
+    UBYTE encoded[2 * NTFS_MAX_NAME_UNITS];
+    ULONG units;
     struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;
     struct JournalImages images[NTFS_JOURNAL_SLOTS] = {0};
     struct VolumeBitmap bitmap = { .volume = volume, .images = images };
@@ -3868,7 +3858,8 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         return ERROR_OBJECT_IN_USE;
     if (relative && (relative->data != volume || !(relative->gl->attr & ATTR_DIRECTORY)))
         return ERROR_OBJECT_WRONG_TYPE;
-    if (!ValidJournalName(name, length))
+    units = NTFSNameToDisk(volume, name, length, encoded, TRUE);
+    if (!units)
         return ERROR_INVALID_COMPONENT_NAME;
     id = entry->mftrec_no;
     parent = lock->gl->dir_cluster / volume->mft_size;
@@ -3891,7 +3882,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     old_used = NTFSGet32(entry->buf + 24);
     name_at = (const UBYTE *)name_attr - entry->buf;
     old_length = AROS_LE2LONG(name_attr->length);
-    new_key_size = NTFS_FILE_NAME_FIXED + 2 * length;
+    new_key_size = NTFS_FILE_NAME_FIXED + 2 * units;
     new_length = (24 + new_key_size + 7u) & ~7u;
     if (new_length > bytes - old_used + old_length)
         return ERROR_DISK_FULL;
@@ -3924,7 +3915,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
                 goto done;
         }
     }
-    err = FindLeafInsertion(volume, output->index.header, name, length, &position, &new_ordinal, &used);
+    err = FindLeafInsertion(volume, output->index.header, encoded, units, &position, &new_ordinal, &used);
     if (err)
         goto done;
     if (!output->tree && index_bytes > WriteIndexCapacity(&output->index) - used) {
@@ -3938,7 +3929,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
             err = ERROR_OBJECT_WRONG_TYPE;
             goto done;
         }
-        err = FindLeafInsertion(volume, output->index.header, name, length, &position, &new_ordinal, &used);
+        err = FindLeafInsertion(volume, output->index.header, encoded, units, &position, &new_ordinal, &used);
         if (err)
             goto done;
     }
@@ -3964,11 +3955,10 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     NTFSPut32(record + 24, old_used - old_length + new_length);
     key = attr + 24;
     NTFSPut64(key, output->index.reference);
-    key[64] = length;
+    key[64] = units;
     key[65] = 1; /* The new name is in the Win32 namespace. */
     memset(key + NTFS_FILE_NAME_FIXED, 0, new_length - 24 - NTFS_FILE_NAME_FIXED);
-    for (i = 0; i < length; ++i)
-        NTFSPut16(key + NTFS_FILE_NAME_FIXED + 2 * i, glob->to_unicode[name[i]]);
+    memcpy(key + NTFS_FILE_NAME_FIXED, encoded, 2 * units);
 
     InsertLeafKey(output->index.header, position, used, key, new_key_size, reference, index_bytes);
     if (output->tree)
@@ -4005,6 +3995,12 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         lock->entry->cluster = lock->gl->dir_cluster;
         lock->entry->no = lock->gl->dir_entry;
         RefreshTimestampLocks(entry, record, bytes);
+        {
+            ULONG visible = NTFSNamePrefix(volume, (const char *)name, length, sizeof(lock->gl->name) - 1);
+
+            memcpy(lock->gl->name, name, visible);
+            lock->gl->name[visible] = '\0';
+        }
         NotifyEntryMoved(lock, parent, directory);
     }
 
@@ -4920,22 +4916,12 @@ ProcessFSEntry(struct NTFSMFTEntry *diro, struct DirEntry *de, ULONG **countptr,
                 de->key->name = np;
                 de->key->name_length = ns_len;
 
-                char *entrynamestr = AllocVec(ns_len + 1, MEMF_ANY);
+                char *entrynamestr = NTFSNameFromDisk(diro->data, np, ns_len);
                 if (!entrynamestr)
                     return ERROR_NO_FREE_STORE;
 
-                if (de->entryname)
-                    FreeVec(de->entryname);
+                FreeVec(de->entryname);
                 de->entryname = entrynamestr;
-
-                const UBYTE *charset = glob->from_unicode;
-                for (int i = 0; i < ns_len; i++) {
-                    UWORD code_tmp;
-                    memcpy(&code_tmp, np + (i * 2), sizeof(UWORD));
-                    UWORD unicode_char = AROS_LE2WORD(code_tmp);
-                    de->entryname[i] = charset[unicode_char];
-                }
-                de->entryname[ns_len] = '\0';
 
                 D(
                     bug("[NTFS] %s: ", __func__);
@@ -5113,6 +5099,7 @@ LONG ReadBootSector(struct FSData *fs_data )
     fs_data->total_sectors = partition_sectors;
     fs_data->sectorsize = bsize;
     fs_data->overwrite = MountControlIs("overwrite") && ProbeWriteMedia(fs_data);
+    fs_data->utf8_names = MountControlIs("utf8");
     {
         struct DosEnvec *env = BADDR(glob->fssm->fssm_Environ);
 
@@ -5240,6 +5227,13 @@ LONG ReadBootSector(struct FSData *fs_data )
             err = ERROR_NOT_A_DOS_DISK;
             goto cleanup;
         }
+    }
+
+    if (fs_data->utf8_names && !fs_data->upcase_sector) {
+        struct JournalRun upcase;
+
+        if (JournalRecordRun(fs_data, MFT_REC_UPCASE, AT_DATA, "", &upcase))
+            LoadNameCollation(fs_data, &upcase);
     }
 
     struct DirHandle dh;
