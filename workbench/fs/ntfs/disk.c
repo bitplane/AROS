@@ -635,15 +635,16 @@ struct DeviceFormat {
     UBYTE scratch[1u << SECTORSIZE_SHIFT];
 };
 
-static int WriteFormatDevice(void *context, uint32_t offset, const void *data, uint32_t size)
+static int WriteFormatDevice(void *context, uint64_t offset, const void *data, uint32_t size)
 {
     struct DeviceFormat *format = context;
     struct FSData *volume = &format->volume;
     ULONG block_size = sizeof(format->scratch);
-    ULONG sector = offset / block_size, within = offset % block_size;
+    UQUAD sector = offset / block_size, limit = (UQUAD)format->sectors * block_size;
+    ULONG within = offset % block_size;
     const UBYTE *source = data;
 
-    if (!size || offset >= format->sectors * block_size || size > format->sectors * block_size - offset) {
+    if (!size || offset >= limit || size > limit - offset) {
         format->error = ERROR_SEEK_ERROR;
         return 0;
     }

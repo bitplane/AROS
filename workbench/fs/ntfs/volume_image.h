@@ -11,7 +11,7 @@
 #include "ntfs_format.h"
 #include "ntfs_journal_disk.h"
 
-/* First supported raw image profile. Offsets fit in a 32-bit signed long. */
+/* Supported raw image geometry. */
 #define IMAGE_SECTOR 512u
 #define IMAGE_CLUSTER 4096u
 #define IMAGE_RECORD 1024u
