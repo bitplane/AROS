@@ -528,6 +528,8 @@ LONG CommitJournal(struct FSData *volume, const struct JournalImages *images, UL
             FreeVec(block);
             return ERROR_OBJECT_WRONG_TYPE;
         }
+    if (volume->compressed)
+        volume->compressed->valid = FALSE;
     memset(block, 0, NTFS_JOURNAL_BYTES);
     memcpy(block, DescriptorMagic(volume), 8);
     crc_offset = DescriptorCRC(volume);
