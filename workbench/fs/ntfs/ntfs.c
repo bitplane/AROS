@@ -916,7 +916,8 @@ static LONG ReadResidentWriteIndex(struct FSData *volume, UQUAD directory, UBYTE
     index->image = image;
     index->bytes = volume->mft_size << SECTORSIZE_SHIFT;
     index->resize = resize;
-    if (directory >= (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size)
+    if (volume->journal_units != NTFS_JOURNAL_UNITS ||
+        directory >= (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size)
         return ERROR_NOT_IMPLEMENTED;
     sector = volume->mft_start + directory * volume->mft_size;
     image->sector = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
