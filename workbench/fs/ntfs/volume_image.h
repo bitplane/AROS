@@ -52,7 +52,16 @@ static inline uint32_t BitmapBytes(uint32_t count)
     return (count + 7) / 8;
 }
 
+/* A journal starts on a cluster boundary and uses 64-bit device byte offsets. */
+static inline int JournalPartitionStartFits(uint64_t start, uint64_t image_bytes)
+{
+    const uint64_t sector_limit = UINT64_MAX / IMAGE_SECTOR + 1;
+
+    return start % (IMAGE_CLUSTER / IMAGE_SECTOR) == 0 &&
+        start <= sector_limit - image_bytes / IMAGE_SECTOR;
+}
+
 int CheckVolumeImage(FILE *);
-int FormatVolumeImage(FILE *, unsigned mib, const char *label);
+int FormatVolumeImage(FILE *, unsigned mib, const char *label, uint64_t partition_start);
 
 #endif
