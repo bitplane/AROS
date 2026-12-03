@@ -720,6 +720,128 @@ static BOOL JournalRecordRun(struct FSData *volume, ULONG number, ULONG type,
     return ok;
 }
 
+#define LOG_PROBE_SECTORS 64
+#define LOG_MAX_PAGE_BYTES 65536u
+#define LOG_RESTART_HEADER_BYTES 30u
+#define LOG_RESTART_AREA_BYTES 44u
+#define LOG_CLEAN_DISMOUNT 2u
+#define LOG_NO_CLIENT 0xffffu
+
+struct LogRestart {
+    UQUAD lsn;
+    BOOL clean;
+};
+
+static BOOL LogPageSize(ULONG bytes)
+{
+    return bytes >= (1u << SECTORSIZE_SHIFT) && bytes <= LOG_MAX_PAGE_BYTES &&
+        !(bytes & (bytes - 1));
+}
+
+static BOOL DecodeLogRestart(UBYTE *page, ULONG bytes, UQUAD stream_bytes,
+                             struct LogRestart *restart)
+{
+    ULONG offset = NTFSGet16(page + 24), major = NTFSGet16(page + 28);
+    ULONG minor = NTFSGet16(page + 26), record_page = NTFSGet32(page + 20);
+    ULONG fixups = NTFSGet16(page + 4), fixup_end = fixups + 2 * NTFSGet16(page + 6);
+    const UBYTE *area;
+    ULONG length, client, clients;
+    UQUAD log_bytes;
+
+    if (NTFSGet32(page + 16) != bytes || !LogPageSize(record_page) ||
+        !((major == 1 && minor == 1) || (major == 2 && minor == 0)) ||
+        fixups < LOG_RESTART_HEADER_BYTES || offset < fixup_end || (offset & 7) ||
+        offset > bytes - LOG_RESTART_AREA_BYTES ||
+        NTFSDecodeRecord(page, bytes, "RSTR") != NTFS_RECORD_OK)
+        return FALSE;
+    area = page + offset;
+    length = NTFSGet16(area + 20);
+    client = NTFSGet16(area + 12);
+    clients = NTFSGet16(area + 8);
+    log_bytes = NTFSGet64(area + 24);
+    if (length < LOG_RESTART_AREA_BYTES || length > bytes - offset ||
+        log_bytes < 2 * bytes + record_page || log_bytes > stream_bytes ||
+        (client != LOG_NO_CLIENT && client >= clients))
+        return FALSE;
+
+    restart->lsn = NTFSGet64(area);
+    restart->clean = (NTFSGet16(area + 14) & LOG_CLEAN_DISMOUNT) || client == LOG_NO_CLIENT;
+    return TRUE;
+}
+
+static BOOL LogBytesErased(const UBYTE *block, ULONG bytes)
+{
+    ULONG i, word;
+
+    /* The probe passes complete 512-byte sectors. */
+    for (i = 0; i < bytes; i += sizeof(word)) {
+        memcpy(&word, block + i, sizeof(word));
+        if (word != ~(ULONG)0)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* Windows can leave a pending journal with the volume's dirty bit clear.
+ * Allow writes only when the native log is erased or a clean restart is
+ * established. The native log is never changed by this check.
+ */
+static BOOL NativeLogIsClean(struct FSData *volume)
+{
+    struct JournalRun stream;
+    struct LogRestart first, second;
+    UBYTE header[1u << SECTORSIZE_SHIFT], *page;
+    ULONG page_bytes, sectors;
+    UQUAD remaining, position;
+    BOOL clean = FALSE;
+
+    if (!JournalRecordRun(volume, FILE_LOGFILE, AT_DATA, "", &stream)) {
+        D(bug("[NTFS] Cannot establish a clean native log from its stream layout\n"));
+        return FALSE;
+    }
+    if (stream.size < 2 * sizeof(header) || stream.size % sizeof(header) ||
+        AccessDisk(volume, FALSE, stream.sector, 1, header))
+        return FALSE;
+    if (LogBytesErased(header, sizeof(header))) {
+        page = AllocVec(LOG_PROBE_SECTORS << SECTORSIZE_SHIFT, MEMF_ANY);
+        if (!page)
+            return FALSE;
+        position = stream.sector + 1;
+        remaining = (stream.size >> SECTORSIZE_SHIFT) - 1;
+        while (remaining) {
+            sectors = remaining < LOG_PROBE_SECTORS ? remaining : LOG_PROBE_SECTORS;
+            if (AccessDisk(volume, FALSE, position, sectors, page) ||
+                !LogBytesErased(page, sectors << SECTORSIZE_SHIFT))
+                break;
+            position += sectors;
+            remaining -= sectors;
+        }
+        clean = remaining == 0;
+    } else {
+        if (memcmp(header, "RSTR", 4))
+            return FALSE;
+        page_bytes = NTFSGet32(header + 16);
+        if (!LogPageSize(page_bytes) || 2 * page_bytes > stream.size)
+            return FALSE;
+        sectors = page_bytes >> SECTORSIZE_SHIFT;
+        page = AllocVec(page_bytes, MEMF_ANY);
+        if (!page)
+            return FALSE;
+        /* A torn copy can hide a more recent restart. Require both copies. */
+        if (!AccessDisk(volume, FALSE, stream.sector, sectors, page) &&
+            DecodeLogRestart(page, page_bytes, stream.size, &first) &&
+            !AccessDisk(volume, FALSE, stream.sector + sectors, sectors, page) &&
+            DecodeLogRestart(page, page_bytes, stream.size, &second)) {
+            if (first.lsn == second.lsn)
+                clean = first.clean && second.clean;
+            else
+                clean = first.lsn > second.lsn ? first.clean : second.clean;
+        }
+    }
+    FreeVec(page);
+    return clean;
+}
+
 static UWORD FoldASCII(UWORD ch)
 {
     return ch >= 'a' && ch <= 'z' ? ch - ('a' - 'A') : ch;
@@ -5751,6 +5873,8 @@ LONG ReadBootSector(struct FSData *fs_data )
         fs_data->volume.name[17] = 0;
     }
 
+    if (clean_volume && !hibernation_file && (fs_data->overwrite || fs_data->timestamps))
+        clean_volume = NativeLogIsClean(fs_data);
     fs_data->timestamps = fs_data->timestamps && clean_volume && !hibernation_file;
     if (replay.mask) {
         err = fs_data->timestamps ? ReplayJournal(fs_data, &replay) : ERROR_DISK_WRITE_PROTECTED;
