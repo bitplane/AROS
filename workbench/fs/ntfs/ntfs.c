@@ -2863,7 +2863,7 @@ static LONG FindLeafInsertion(struct FSData *volume, UBYTE *header, const UBYTE 
             return 0;
         }
         if (flags || NTFSGet16(entry + 4) || key_size < NTFS_FILE_NAME_FIXED ||
-            key_size > bytes - 16 || !key[64] || key[65] == 2 || key[65] > 3 ||
+            key_size > bytes - 16 || !key[64] || key[65] > 3 ||
             key_size != NTFS_FILE_NAME_FIXED + 2u * key[64])
             return ERROR_NOT_IMPLEMENTED;
         err = CompareNTFSName(volume, name, length, key + NTFS_FILE_NAME_FIXED, key[64], &order);
@@ -2876,7 +2876,8 @@ static LONG FindLeafInsertion(struct FSData *volume, UBYTE *header, const UBYTE 
             *ordinal = number;
             found = TRUE;
         }
-        ++number;
+        if (key[65] != 2)
+            ++number;
         pos += bytes;
     }
     return ERROR_OBJECT_WRONG_TYPE;
@@ -2994,8 +2995,10 @@ static void PublishIndexEdit(struct ExtFileLock *edited, ULONG ordinal, BOOL ins
 }
 
 struct IndexLocation {
+    ULONG offset;
     ULONG ordinal;
     ULONG vcn;
+    ULONG source_ordinal;
 };
 
 enum {
@@ -3004,7 +3007,7 @@ enum {
 };
 
 struct PackedIndexKey {
-    ULONG offset;
+    ULONG location;
     ULONG child;
 };
 
@@ -3014,6 +3017,7 @@ struct DirectoryGrowth {
     struct WriteIndex root;
     struct PackedIndexKey *keys;
     struct IndexLocation *locations;
+    ULONG *block_starts;
     UBYTE *entries;
     UBYTE *page;
     UBYTE *encoded;
@@ -3040,6 +3044,7 @@ static void ReleaseDirectoryGrowth(struct DirectoryGrowth *growth)
     FreeVec(growth->entries);
     FreeVec(growth->keys);
     FreeVec(growth->locations);
+    FreeVec(growth->block_starts);
     FreeVec(growth);
 }
 
@@ -3097,7 +3102,7 @@ static LONG CollectIndexKeys(struct DirectoryGrowth *growth, const UBYTE *header
         if (id >= growth->records ||
             value < NTFS_FILE_NAME_FIXED || value > bytes - 16 - child_bytes ||
             bytes - child_bytes != ((16 + value + 7u) & ~7u) || !key[64] ||
-            key[65] == 2 || key[65] > 3 || value != NTFS_FILE_NAME_FIXED + 2u * key[64] ||
+            key[65] > 3 || value != NTFS_FILE_NAME_FIXED + 2u * key[64] ||
             NTFSGet64(key) != growth->root.reference)
             return ERROR_OBJECT_WRONG_TYPE;
         if (branch) {
@@ -3107,13 +3112,26 @@ static LONG CollectIndexKeys(struct DirectoryGrowth *growth, const UBYTE *header
             next = NTFSGet32(flat + 4);
         }
         bytes -= child_bytes;
-        if (growth->locations[id].ordinal)
-            return ERROR_OBJECT_WRONG_TYPE;
+        if (growth->key_count) {
+            const struct IndexLocation *last = growth->locations + growth->key_count - 1;
+            const UBYTE *previous = flat + last->offset + 16;
+            LONG order;
+
+            err = CompareNTFSName(growth->volume, previous + NTFS_FILE_NAME_FIXED, previous[64],
+                                  key + NTFS_FILE_NAME_FIXED, key[64], &order);
+            if (err)
+                return err;
+            /* DOS looks up a single name for any spelling that folds to this key. */
+            if (order >= 0)
+                return ERROR_OBJECT_WRONG_TYPE;
+        }
         if (bytes > growth->capacity - next)
             return ERROR_DISK_FULL;
-        /* Packing replaces this marker with the new disk ordinal. */
-        growth->locations[id].ordinal = branch ? COLLECTED_BRANCH : COLLECTED_LEAF;
-        growth->locations[id].vcn = vcn;
+        /* The root comes first in DOS enumeration, followed by increasing VCN. */
+        growth->locations[growth->key_count++] = (struct IndexLocation){
+            next, branch ? COLLECTED_BRANCH : COLLECTED_LEAF, vcn,
+            key[65] == 2 ? ~(ULONG)0 : growth->block_starts[vcn + 1]++
+        };
         memcpy(flat + next, entry, bytes);
         NTFSPut16(flat + next + 8, bytes);
         NTFSPut16(flat + next + 12, 0);
@@ -3131,7 +3149,8 @@ static LONG PrepareDirectoryGrowth(struct FSData *volume, ULONG directory, ULONG
     struct NTFSMFTEntry record = { .data = volume };
     const struct MFTAttr *allocation, *bitmap;
     UBYTE *root, *entries;
-    ULONG used, root_bytes, i, bitmap_bytes = 0;
+    ULONG used, root_bytes, i, count, bitmap_bytes = 0;
+    UQUAD capacity;
     LONG err;
 
     growth = AllocVec(sizeof(*growth), MEMF_CLEAR);
@@ -3182,13 +3201,16 @@ static LONG PrepareDirectoryGrowth(struct FSData *volume, ULONG directory, ULONG
     if (NTFSGet32(scratch + used - 8) != 0xffffffffUL)
         return ERROR_OBJECT_WRONG_TYPE;
     growth->records = volume->journal_mft_records;
-    /* A single-name directory can contain at most one key for each record. */
-    growth->capacity = growth->records * ((16 + NTFS_FILE_NAME_FIXED + 2 * 255 + 7u) & ~7u) + 32;
-    if ((growth->runs.old_clusters + 1) * NTFS_JOURNAL_BYTES + extra + 32 < growth->capacity)
-        growth->capacity = (growth->runs.old_clusters + 1) * NTFS_JOURNAL_BYTES + extra + 32;
+    capacity = (growth->runs.old_clusters + 1) * NTFS_JOURNAL_BYTES + extra + 32;
+    if (capacity > UINT32_MAX)
+        return ERROR_NO_FREE_STORE;
+    growth->capacity = capacity;
     growth->entries = AllocVec(growth->capacity, MEMF_ANY);
-    growth->locations = AllocVec(growth->records * sizeof(*growth->locations), MEMF_CLEAR);
-    if (!growth->entries || !growth->locations)
+    /* An aligned index entry with a single UTF-16 unit occupies 88 bytes. */
+    growth->locations = AllocVec((growth->capacity / 88u) * sizeof(*growth->locations), MEMF_ANY);
+    growth->block_starts = AllocVec((growth->runs.old_clusters + 1) * sizeof(*growth->block_starts),
+                                   MEMF_CLEAR);
+    if (!growth->entries || !growth->locations || !growth->block_starts)
         return ERROR_NO_FREE_STORE;
     entries = growth->entries;
     memset(entries, 0, 16);
@@ -3204,6 +3226,19 @@ static LONG PrepareDirectoryGrowth(struct FSData *volume, ULONG directory, ULONG
         if (memcmp(on_disk, growth->visited, bitmap_bytes))
             return ERROR_OBJECT_WRONG_TYPE;
     }
+    count = 0;
+    for (i = 0; i <= growth->runs.old_clusters; ++i) {
+        ULONG keys = growth->block_starts[i];
+
+        growth->block_starts[i] = count;
+        count += keys;
+    }
+    for (i = 0; i < growth->key_count; ++i) {
+        struct IndexLocation *location = growth->locations + i;
+
+        if (location->source_ordinal != ~(ULONG)0)
+            location->source_ordinal += growth->block_starts[location->vcn + 1];
+    }
     used = NTFSGet32(entries + 4);
     if (used > growth->capacity - 16)
         return ERROR_DISK_FULL;
@@ -3211,9 +3246,6 @@ static LONG PrepareDirectoryGrowth(struct FSData *volume, ULONG directory, ULONG
     NTFSPut16(entries + used + 8, 16);
     NTFSPut16(entries + used + 12, INDEX_ENTRY_END);
     NTFSPut32(entries + 4, used + 16);
-    for (i = 0; i < growth->records; ++i)
-        if (growth->locations[i].ordinal)
-            ++growth->key_count;
     return 0;
 }
 
@@ -3264,9 +3296,9 @@ static LONG WriteIndexNode(struct DirectoryGrowth *growth, struct VolumeBitmap *
     NTFSPut32(header + 8, NTFS_JOURNAL_BYTES - 24);
     header[12] = branch;
     for (i = first; i < end; ++i) {
-        const UBYTE *entry = growth->entries + growth->keys[i].offset;
+        struct IndexLocation *location = growth->locations + growth->keys[i].location;
+        const UBYTE *entry = growth->entries + location->offset;
         ULONG bytes = NTFSGet16(entry + 8);
-        ULONG id = NTFSGet32(entry);
 
         memcpy(out, entry, bytes);
         if (branch) {
@@ -3274,8 +3306,8 @@ static LONG WriteIndexNode(struct DirectoryGrowth *growth, struct VolumeBitmap *
             NTFSPut16(out + 12, INDEX_ENTRY_NODE);
             NTFSPut64(out + bytes, growth->keys[i].child);
         }
-        growth->locations[id].ordinal = ++growth->ordinal;
-        growth->locations[id].vcn = growth->block_count;
+        location->ordinal = entry[16 + 65] == 2 ? 0 : ++growth->ordinal;
+        location->vcn = growth->block_count;
         out += bytes + child_bytes;
     }
     NTFSPut16(out + 8, 16 + child_bytes);
@@ -3295,7 +3327,7 @@ static LONG WriteIndexNode(struct DirectoryGrowth *growth, struct VolumeBitmap *
  */
 static LONG PackIndexTree(struct DirectoryGrowth *growth, struct VolumeBitmap *bitmap)
 {
-    ULONG i, count = growth->key_count, root_child = 0, pos = NTFSGet32(growth->entries);
+    ULONG i, count = growth->key_count, root_child = 0;
     BOOL branch = FALSE;
 
     if (!count)
@@ -3306,9 +3338,7 @@ static LONG PackIndexTree(struct DirectoryGrowth *growth, struct VolumeBitmap *b
         return ERROR_NO_FREE_STORE;
     growth->encoded = growth->page + NTFS_JOURNAL_BYTES;
     for (i = 0; i < count; ++i) {
-        growth->keys[i].offset = pos;
-        growth->keys[i].child = 0;
-        pos += NTFSGet16(growth->entries + pos + 8);
+        growth->keys[i] = (struct PackedIndexKey){ .location = i };
     }
 
     for (;;) {
@@ -3321,7 +3351,7 @@ static LONG PackIndexTree(struct DirectoryGrowth *growth, struct VolumeBitmap *b
             LONG err;
 
             while (end < count) {
-                ULONG bytes = NTFSGet16(growth->entries + growth->keys[end].offset + 8) + child_bytes;
+                ULONG bytes = NTFSGet16(growth->entries + growth->locations[growth->keys[end].location].offset + 8) + child_bytes;
 
                 if (bytes > NTFS_JOURNAL_BYTES - occupied)
                     break;
@@ -3341,7 +3371,7 @@ static LONG PackIndexTree(struct DirectoryGrowth *growth, struct VolumeBitmap *b
                 root_child = node;
                 break;
             }
-            growth->keys[above++] = (struct PackedIndexKey){ growth->keys[end].offset, node };
+            growth->keys[above++] = (struct PackedIndexKey){ growth->keys[end].location, node };
             first = end + 1;
         }
         if (!above)
@@ -3449,6 +3479,27 @@ static LONG ReadNamespaceIndex(struct FSData *volume, UQUAD directory, ULONG ext
     return err;
 }
 
+static void InsertNamespaceKey(UBYTE *header, struct DirectoryGrowth *tree, ULONG position,
+                               ULONG used, const UBYTE *key, ULONG value_bytes,
+                               UQUAD reference, ULONG bytes)
+{
+    if (tree) {
+        ULONG i = 0, next;
+
+        while (i < tree->key_count && tree->locations[i].offset < position)
+            ++i;
+        memmove(tree->locations + i + 1, tree->locations + i,
+                (tree->key_count - i) * sizeof(*tree->locations));
+        tree->locations[i] = (struct IndexLocation){
+            .offset = position, .vcn = ~(ULONG)0, .source_ordinal = ~(ULONG)0
+        };
+        ++tree->key_count;
+        for (next = i + 1; next < tree->key_count; ++next)
+            tree->locations[next].offset += bytes;
+    }
+    InsertLeafKey(header, position, used, key, value_bytes, reference, bytes);
+}
+
 static BOOL RemoveNamespaceKey(struct NamespaceIndex *namespace, const UBYTE *name,
                                ULONG length, UQUAD reference)
 {
@@ -3456,11 +3507,22 @@ static BOOL RemoveNamespaceKey(struct NamespaceIndex *namespace, const UBYTE *na
 
     if (!key)
         return FALSE;
-    RemoveLeafKey(namespace->index.header, key);
     if (namespace->tree) {
-        --namespace->tree->key_count;
-        namespace->tree->locations[reference & MFTREF_MASK].ordinal = 0;
+        struct DirectoryGrowth *tree = namespace->tree;
+        ULONG position = key - 16 - namespace->index.header;
+        ULONG bytes = NTFSGet16(namespace->index.header + position + 8), i = 0;
+
+        while (i < tree->key_count && tree->locations[i].offset != position)
+            ++i;
+        if (i == tree->key_count)
+            return FALSE;
+        --tree->key_count;
+        memmove(tree->locations + i, tree->locations + i + 1,
+                (tree->key_count - i) * sizeof(*tree->locations));
+        for (; i < tree->key_count; ++i)
+            tree->locations[i].offset -= bytes;
     }
+    RemoveLeafKey(namespace->index.header, key);
     return TRUE;
 }
 
@@ -3493,6 +3555,28 @@ static void RestartIndexListing(struct DirHandle *dir, UQUAD parent)
     dir->listing_reordered = TRUE;
 }
 
+static const struct IndexLocation *RepackedLocation(const struct DirectoryGrowth *growth,
+                                                    const struct GlobalLock *lock)
+{
+    UQUAD id = lock->first_cluster / growth->volume->mft_size;
+    const struct IndexLocation *only = NULL;
+    BOOL multiple = FALSE;
+    ULONG i;
+
+    for (i = 0; i < growth->key_count; ++i) {
+        const struct IndexLocation *location = growth->locations + i;
+
+        if (!location->ordinal || (NTFSGet64(growth->entries + location->offset) & MFTREF_MASK) != id)
+            continue;
+        if (location->source_ordinal == lock->dir_entry && location->source_ordinal != ~(ULONG)0)
+            return location;
+        multiple |= only != NULL;
+        only = location;
+    }
+    /* Newly created entries and single-name renames have no source ordinal. */
+    return multiple ? NULL : only;
+}
+
 static void PublishDirectoryGrowth(UQUAD parent, const struct DirectoryGrowth *growth)
 {
     struct FSData *volume = growth->volume;
@@ -3509,19 +3593,18 @@ static void PublishDirectoryGrowth(UQUAD parent, const struct DirectoryGrowth *g
     ForeachNode(&volume->info->root_lock.locks, node)
         RestartIndexListing(LOCKFROMNODE(node)->dir, parent);
     ForeachNode(&volume->info->locks, global_lock) {
-        ULONG id = global_lock->first_cluster / volume->mft_size;
-        const struct IndexLocation *key = global_lock->dir_cluster == parent && id < growth->records ?
-            &growth->locations[id] : NULL;
+        BOOL in_directory = global_lock->dir_cluster == parent;
+        const struct IndexLocation *key = in_directory ? RepackedLocation(growth, global_lock) : NULL;
 
-        if (key)
-            global_lock->dir_entry = key->ordinal - 1;
+        if (in_directory)
+            global_lock->dir_entry = key ? key->ordinal - 1 : ~(ULONG)0;
         ForeachNode(&global_lock->locks, node) {
             struct ExtFileLock *peer = LOCKFROMNODE(node);
 
-            if (key && key->ordinal && peer->entry) {
+            if (in_directory && peer->entry) {
                 peer->entry->no = global_lock->dir_entry;
                 if (peer->entry->entry)
-                    peer->entry->entry->index_vcn = key->vcn;
+                    peer->entry->entry->index_vcn = key ? key->vcn : ~(UQUAD)1;
             }
             RestartIndexListing(peer->dir, parent);
         }
@@ -3540,15 +3623,15 @@ static LONG ReadSplitLeafInsertion(const struct DirectoryGrowth *growth, ULONG d
 {
     const UBYTE *flat = growth->entries;
     const struct IndexLocation *candidate = NULL;
-    ULONG at, leaf_position, leaf_ordinal, leaf_used;
+    ULONG at, i, leaf_position, leaf_ordinal, leaf_used;
     LONG err;
 
-    for (at = NTFSGet32(flat); at <= flat_position; at += NTFSGet16(flat + at + 8)) {
-        const struct IndexLocation *location;
+    for (i = 0; i < growth->key_count; ++i) {
+        const struct IndexLocation *location = growth->locations + i;
 
-        if (NTFSGet16(flat + at + 12) == INDEX_ENTRY_END)
+        at = location->offset;
+        if (at > flat_position)
             break;
-        location = &growth->locations[NTFSGet32(flat + at)];
         if (location->ordinal == COLLECTED_LEAF && location->vcn != ~(ULONG)0)
             candidate = location;
         else if (at < flat_position)
@@ -3569,12 +3652,7 @@ static LONG ReadSplitLeafInsertion(const struct DirectoryGrowth *growth, ULONG d
         return err;
     if (bytes > WriteIndexCapacity(index) - leaf_used)
         return ERROR_NOT_IMPLEMENTED;
-    for (at = NTFSGet32(flat); NTFSGet16(flat + at + 12) != INDEX_ENTRY_END; at += NTFSGet16(flat + at + 8)) {
-        ULONG vcn = growth->locations[NTFSGet32(flat + at)].vcn;
-
-        if (vcn == ~(ULONG)0 || vcn < candidate->vcn)
-            ++leaf_ordinal;
-    }
+    leaf_ordinal += growth->block_starts[candidate->vcn + 1];
     *position = leaf_position;
     *ordinal = leaf_ordinal;
     *used = leaf_used;
@@ -4090,13 +4168,12 @@ prepare_index:
         NTFSPut32(record + 24, attr + 8 - record);
     }
 
-    InsertLeafKey(index_header, position, used, key, key_size,
-                  ((UQUAD)sequence << 48) | id, index_length);
+    InsertNamespaceKey(index_header, growth, position, used, key, key_size,
+                       ((UQUAD)sequence << 48) | id, index_length);
     err = NTFSProtectRecord(record, next, bytes, "FILE");
     if (err)
         goto done;
     if (growth) {
-        ++growth->key_count;
         err = ReleaseIndexAllocation(growth, &bitmap);
         if (!err)
             err = PackIndexTree(growth, &bitmap);
@@ -4581,9 +4658,8 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     memset(key + NTFS_FILE_NAME_FIXED, 0, new_length - 24 - NTFS_FILE_NAME_FIXED);
     memcpy(key + NTFS_FILE_NAME_FIXED, encoded, 2 * units);
 
-    InsertLeafKey(output->index.header, position, used, key, new_key_size, reference, index_bytes);
-    if (output->tree)
-        ++output->tree->key_count;
+    InsertNamespaceKey(output->index.header, output->tree, position, used, key,
+                       new_key_size, reference, index_bytes);
     err = NTFSProtectRecord(record, target, bytes, "FILE");
     if (err)
         goto done;
@@ -5548,6 +5624,37 @@ IPTR InitMFTEntry(struct NTFSMFTEntry *mft, ULONG mft_id)
 
     return 0;
 }
+/* Attribute instances distinguish visible names of the same file. */
+BOOL GetIndexNameInstance(const struct DirHandle *dir, const struct DirEntry *entry, UQUAD *id)
+{
+    struct NTFSMFTEntry *mft = entry->entry;
+    struct NTFSMFTAttr at;
+    struct MFTAttr *attr;
+    BOOL found = FALSE;
+
+    INIT_MFTATTRIB(&at, mft);
+    while ((attr = FindMFTAttrib(&at, AT_FILENAME))) {
+        ULONG size = AROS_LE2LONG(attr->data.resident.value_length);
+        const UBYTE *name;
+
+        if (attr->residentflag != ATTR_RESIDENT_FORM ||
+            size != NTFS_FILE_NAME_FIXED + 2u * entry->key->name_length)
+            continue;
+        name = (const UBYTE *)attr + AROS_LE2WORD(attr->data.resident.value_offset);
+        if ((NTFSGet64(name) & MFTREF_MASK) == dir->ioh.mft.mftrec_no &&
+            name[65] != 2 && name[64] == entry->key->name_length &&
+            !memcmp(name + NTFS_FILE_NAME_FIXED, entry->key->name, 2u * name[64])) {
+            UQUAD record = (at.flags & AF_ALST) ? NTFSGet64((const UBYTE *)at.attr_cur + 0x10) & MFTREF_MASK : mft->mftrec_no;
+
+            *id = (record << 16) | AROS_LE2WORD(attr->instance);
+            found = TRUE;
+            break;
+        }
+    }
+    FreeMFTAttrib(&at);
+    return found;
+}
+
 static BOOL IsRecycleBin(const UBYTE *name, ULONG length)
 {
     const char *recycle = "$Recycle.Bin";
