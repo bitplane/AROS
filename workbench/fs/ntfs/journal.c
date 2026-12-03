@@ -5,8 +5,8 @@
  * Bounded redo log for an explicitly provisioned volume. Version 4 reserves
  * one old/new image pair for each metadata page. A shared descriptor and
  * token publish the whole transaction. Version 3 uses one pair.
- * A v4 owner requires the formatter's fixed runs and single-leaf root index.
- * Expanding the root from another OS can take it outside this write profile.
+ * Version 4 writes require fixed runs and a single-leaf root index. If the
+ * layout changes, a clean journal permits a read-only mount.
  */
 
 #include <dos/dos.h>
@@ -87,7 +87,7 @@ static LONG JournalPending(const UBYTE *block)
     return pending;
 }
 
-static LONG MountWithoutJournal(struct FSData *volume, BOOL stale_owner, UBYTE *block)
+static LONG MountWithoutJournal(struct FSData *volume, BOOL known_owner, UBYTE *block)
 {
     ULONG units = volume->journal_units;
 
@@ -95,7 +95,7 @@ static LONG MountWithoutJournal(struct FSData *volume, BOOL stale_owner, UBYTE *
         return ERROR_UNKNOWN;
     if (units && JournalPending(block) != 0) {
         /* Both journal layouts end with the descriptor and the token. */
-        if (stale_owner || ReadJournalTail(volume, units - 2, block))
+        if (known_owner || ReadJournalTail(volume, units - 2, block))
             return ERROR_UNKNOWN;
         if (JournalMatchesVolume(volume, block) &&
             ((!memcmp(block, JOURNAL_V3_DESCRIPTOR, 8) &&
@@ -136,9 +136,10 @@ static LONG OpenOwner(struct FSData *volume, UQUAD partition_sectors, UBYTE *own
                     return ERROR_DISK_WRITE_PROTECTED;
                 if (AccessJournalBlock(volume, FALSE, volume->journal_sector, owner) ||
                     memcmp(owner, magic, 8) || !ValidHeader(volume, owner, NTFS_JOURNAL_HEADER_CRC_OFFSET) ||
-                    NTFSGet64(owner + NTFS_JOURNAL_BEFORE_CRC_OFFSET) ||
-                    !JournalHomePages(volume, NTFSGet64(owner + NTFS_JOURNAL_HOME_OFFSET)))
+                    NTFSGet64(owner + NTFS_JOURNAL_BEFORE_CRC_OFFSET))
                     return ERROR_NOT_A_DOS_DISK;
+                if (!JournalHomePages(volume, NTFSGet64(owner + NTFS_JOURNAL_HOME_OFFSET)))
+                    return MountWithoutJournal(volume, TRUE, owner);
                 return 0;
             }
         }
