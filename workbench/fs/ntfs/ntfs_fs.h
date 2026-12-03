@@ -25,7 +25,6 @@
 
 #include <aros/libcall.h>
 #include <devices/trackdisk.h>
-#include <libraries/uuid.h>
 
 #include "ntfs_struct.h"
 #include "ntfs_constants.h"
@@ -38,7 +37,10 @@
 /* NTFS reserves the first 16 MFT records for metadata. */
 #define MFT_FIRST_USER_RECORD 16
 
-extern struct Globals *glob;
+struct Globals *NTFSGlobals(void);
+#define glob (NTFSGlobals())
+#define DOSBase (glob->dos_base)
+#define UtilityBase (glob->utility_base)
 
 /* Filesystem structures */
 #if !defined(ID_NTFS_DISK)
@@ -200,7 +202,6 @@ struct VolumeInfo {
     struct MinList	notifies;
     APTR		mem_pool;
     struct GlobalLock	root_lock;
-    uuid_t		uuid;
 };
 
 struct VolumeIdentity {
@@ -249,7 +250,7 @@ struct FSData {
     ULONG			mft_size;
     UQUAD			mft_start;
 
-    uuid_t			uuid;
+    UQUAD                       serial;
 
     struct VolumeIdentity	volume;
 
@@ -258,6 +259,10 @@ struct FSData {
 };
 
 struct Globals {
+    struct DosLibrary *dos_base;
+    struct Library *utility_base;
+    struct DiskChangeData *disk_change;
+
     /* mem/task */
     struct Task *ourtask;
     struct MsgPort *ourport;

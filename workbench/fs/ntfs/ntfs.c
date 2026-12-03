@@ -19,7 +19,6 @@
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/utility.h>
-#include <proto/uuid.h>
 #include <proto/codesets.h>
 
 #include <clib/macros.h>
@@ -47,7 +46,6 @@
 //#define DEBUG_MFT
 #include "debug.h"
 
-extern struct Globals *glob;
 
 /* Validation helper */
 static BOOL ValidateMFTRecord(struct MFTRecordEntry *record, ULONG expected_size)
@@ -3881,14 +3879,12 @@ ProcessFSEntry(struct NTFSMFTEntry *diro, struct DirEntry *de, ULONG **countptr,
                     FreeVec(de->entryname);
                 de->entryname = entrynamestr;
 
+                const UBYTE *charset = glob->from_unicode;
                 for (int i = 0; i < ns_len; i++) {
                     UWORD code_tmp;
                     memcpy(&code_tmp, np + (i * 2), sizeof(UWORD));
                     UWORD unicode_char = AROS_LE2WORD(code_tmp);
-                    if (glob && glob->from_unicode)
-                        de->entryname[i] = glob->from_unicode[unicode_char];
-                    else
-                        de->entryname[i] = '?';
+                    de->entryname[i] = charset[unicode_char];
                 }
                 de->entryname[ns_len] = '\0';
 
@@ -4098,19 +4094,7 @@ LONG ReadBootSector(struct FSData *fs_data )
         goto cleanup;
     }
 
-    /* NTFS stores an eight-byte serial; a uuid_t is sixteen bytes. */
-    memset(&fs_data->uuid, 0, sizeof(fs_data->uuid));
-    CopyMem(&volserial, &fs_data->uuid, sizeof(volserial));
-
-    D(
-        char uuid_str[UUID_STRLEN + 1];
-        uuid_str[UUID_STRLEN] = 0;
-
-        /* convert UUID into human-readable format */
-        UUID_Unparse(&fs_data->uuid, uuid_str);
-
-        bug("[NTFS] %s:\tVolumeSerial = %s\n", __func__, uuid_str);
-    )
+    fs_data->serial = volserial;
 
     for (i = 0; i < fs_data->mft_size; i++) {
         if ((fs_data->mft.cblock = Cache_GetBlock(fs_data->cache, fs_data->mft_start + i, &fs_data->mft.cbuf)) == NULL) {
@@ -4278,21 +4262,13 @@ LONG ReadBootSector(struct FSData *fs_data )
     if (err != ERROR_OBJECT_NOT_FOUND)
         goto cleanup;
 
-    if (fs_data->volume.name[0] == '\0') {
-        char tmp[UUID_STRLEN + 1];
-        int t = 0;
-        UUID_Unparse(&fs_data->uuid, tmp);
-        for (i = 0; i < UUID_STRLEN; i++) {
-            if (tmp[i] == '-') {
-                tmp[t++] = tmp[i + 1];
-                i ++;
-            } else
-                t++;
-        }
-        tmp[t] = '\0';
-        int copy_len = (t < 30) ? t : 30;
-        CopyMem(tmp, fs_data->volume.name, copy_len);
-        fs_data->volume.name[copy_len] = '\0';
+    if (!fs_data->volume.name[0]) {
+        const char digits[] = "0123456789abcdef";
+
+        for (i = 0; i < 16; ++i)
+            fs_data->volume.name[i + 1] = digits[(volserial >> (60 - i * 4)) & 15];
+        fs_data->volume.name[0] = 17;
+        fs_data->volume.name[17] = 0;
     }
 
     fs_data->timestamps = fs_data->timestamps && clean_volume && !hibernation_file;

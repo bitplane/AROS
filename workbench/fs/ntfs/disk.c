@@ -23,7 +23,6 @@
 
 #include <proto/exec.h>
 #include <proto/dos.h>
-#include <proto/uuid.h>
 #include <proto/alib.h>
 
 #include <string.h>     /* for memset() */
@@ -113,7 +112,7 @@ static struct FSData *FindOfflineVolume(const struct FSData *volume)
     struct FSData *old;
 
     ForeachNode(&glob->sblist, old) {
-        if (!memcmp(&old->uuid, &volume->uuid, sizeof(volume->uuid)) &&
+        if (old->serial == volume->serial &&
             !stricmp(old->volume.name + 1, volume->volume.name + 1) &&
             old->first_device_sector == volume->first_device_sector &&
             old->total_sectors == volume->total_sectors &&
@@ -193,7 +192,6 @@ void DoDiskInsert(void)
                     vol_info = _AllocVecPooled(pool, sizeof(struct VolumeInfo));
                     if (vol_info != NULL) {
                         vol_info->mem_pool = pool;
-                        UUID_Copy((const uuid_t *)&fs_data->uuid, (uuid_t *)&vol_info->uuid);
                         NEWLIST(&vol_info->locks);
                         NEWLIST(&vol_info->notifies);
 
