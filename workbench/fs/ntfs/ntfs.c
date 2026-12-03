@@ -419,6 +419,36 @@ static struct MFTAttr *JournalAttribute(struct NTFSMFTEntry *mft, ULONG type, co
         ? selected : NULL;
 }
 
+/* NTFS allows a named data stream on both files and directories. Keep
+ * the exact DOS mask there because NTFS read-only combines write and delete.
+ */
+#define DOS_PROTECTION_STREAM "AROS.Protection"
+#define DOS_PROTECTION_NAME_LENGTH (sizeof(DOS_PROTECTION_STREAM) - 1)
+#define DOS_PROTECTION_VALUE_OFFSET ((24 + 2 * DOS_PROTECTION_NAME_LENGTH + 7u) & ~7u)
+#define DOS_PROTECTION_ATTRIBUTE_BYTES ((DOS_PROTECTION_VALUE_OFFSET + sizeof(ULONG) + 7u) & ~7u)
+
+static struct MFTAttr *ProtectionAttribute(struct NTFSMFTEntry *entry)
+{
+    struct MFTAttr *attr = JournalAttribute(entry, AT_DATA, DOS_PROTECTION_STREAM);
+
+    return attr && attr->residentflag == ATTR_RESIDENT_FORM &&
+        AROS_LE2LONG(attr->data.resident.value_length) == sizeof(ULONG) ? attr : NULL;
+}
+
+ULONG NTFSProtection(struct NTFSMFTEntry *entry, ULONG attributes)
+{
+    const struct MFTAttr *attr;
+
+    if (entry && entry->buf && ValidateMFTRecord((struct MFTRecordEntry *)entry->buf,
+                                               entry->data->mft_size << SECTORSIZE_SHIFT)) {
+        attr = ProtectionAttribute(entry);
+        if (attr)
+            return NTFSGet32((const UBYTE *)attr + AROS_LE2WORD(attr->data.resident.value_offset));
+    }
+    return ((attributes & ATTR_READ_ONLY) ? FIBF_DELETE | FIBF_WRITE : 0) |
+        ((attributes & ATTR_ARCHIVE) ? FIBF_ARCHIVE : 0);
+}
+
 /* Resolve an initialized, contiguous base stream from a stable MFT record. */
 static BOOL JournalRun(struct NTFSMFTEntry *mft, ULONG type, const char *name,
                        struct JournalRun *result)
@@ -1251,17 +1281,19 @@ static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *da
 }
 
 /* Change the final, unnamed data attribute without moving earlier attributes. */
-LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG count, UQUAD size)
+LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG count, UQUAD size,
+                       BOOL replace)
 {
     struct NTFSMFTEntry *mft;
     struct FSData *volume = lock->data;
     struct TimestampFields fields = {0};
-    const struct MFTAttr *data;
+    const struct MFTAttr *data, *protection;
     struct JournalImages images[NTFS_JOURNAL_SLOTS] = {0};
     struct DateStamp date;
     struct WriteIndex directory;
     UQUAD when, sector, home, reference, old_size, allocated, old_sectors, new_sectors;
-    ULONG bytes, used, attr_at, available, new_length, mask = 1u << JOURNAL_MFT;
+    ULONG bytes, used, attr_at, available, new_length, tail, protection_offset = 0;
+    ULONG mask = 1u << JOURNAL_MFT;
     UBYTE *storage, *bitmap_storage = NULL, *record, *target, *index, *key, *attr;
     BOOL resident, was_resident;
     LONG err;
@@ -1272,7 +1304,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         return ERROR_OBJECT_WRONG_TYPE;
     if (lock->fl_Access != EXCLUSIVE_LOCK)
         return ERROR_OBJECT_IN_USE;
-    if (lock->gl->attr & ATTR_READ_ONLY)
+    if (!replace && lock->gl->protection & FIBF_WRITE)
         return ERROR_WRITE_PROTECTED;
 
     err = FindTimestamp(mft, TRUE, &fields);
@@ -1288,16 +1320,25 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     was_resident = data->residentflag == ATTR_RESIDENT_FORM;
     old_size = was_resident ? AROS_LE2LONG(data->data.resident.value_length) :
         AROS_LE2QUAD(data->data.non_resident.data_size);
+    tail = attr_at + AROS_LE2LONG(data->length);
     if ((was_resident && AROS_LE2WORD(data->data.resident.value_offset) != 24) ||
-        attr_at + AROS_LE2LONG(data->length) + 8 != used ||
+        tail + 8 > used ||
         NTFSGet32(mft->buf + used - 8) != 0xffffffffUL || old_size != lock->gl->size ||
         attr_at >= bytes || bytes - attr_at < 32)
         return ERROR_NOT_IMPLEMENTED;
     if (source && (lock->pos > size || count > size - lock->pos))
         return ERROR_SEEK_ERROR;
-    available = bytes - attr_at - 8;
+    if (tail + 8 != used) {
+        protection = ProtectionAttribute(mft);
+        if ((const UBYTE *)protection != mft->buf + tail ||
+            tail + AROS_LE2LONG(protection->length) + 8 != used)
+            return ERROR_NOT_IMPLEMENTED;
+        protection_offset = AROS_LE2WORD(protection->data.resident.value_offset);
+    }
+    tail = used - tail - 8;
+    available = bytes - attr_at - tail - 8;
     resident = size <= available - 24;
-    if (!source && size == old_size)
+    if (!replace && !source && size == old_size)
         return 0;
     old_sectors = was_resident ? 0 :
         AROS_LE2QUAD(data->data.non_resident.allocated_size) >> SECTORSIZE_SHIFT;
@@ -1356,7 +1397,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
             memset(value + old_size, 0, (ULONG)(size - old_size));
         if (source)
             memcpy(value + lock->pos, source, count);
-        memset(value + size, 0, bytes - attr_at - 24 - (ULONG)size);
+        memset(value + size, 0, available - 24 - (ULONG)size);
         new_length = (24 + (ULONG)size + 7u) & ~7u;
         allocated = new_length - 24;
     } else {
@@ -1381,18 +1422,35 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         NTFSPut64(attr + 48, size);
         NTFSPut64(attr + 56, size);
     }
-    NTFSPut32(record + attr_at + new_length, 0xffffffffUL);
-    NTFSPut32(record + 24, attr_at + new_length + 8);
+    if (tail) {
+        UBYTE *next = attr + new_length;
+
+        memcpy(next, mft->buf + used - 8 - tail, tail);
+        NTFSPut32(next + protection_offset, replace ? 0 : lock->gl->protection & ~FIBF_ARCHIVE);
+    }
+    memset(attr + new_length + tail, 0, bytes - attr_at - new_length - tail);
+    NTFSPut32(attr + new_length + tail, 0xffffffffUL);
+    NTFSPut32(record + 24, attr_at + new_length + tail + 8);
 
     memcpy(record + fields.standard, &when, sizeof(when));
     memcpy(record + fields.name + NTFS_FILE_NAME_MODIFIED, &when, sizeof(when));
     NTFSPut64(record + fields.name + 40, allocated);
     NTFSPut64(record + fields.name + 48, size);
+    if (replace) {
+        ULONG standard = fields.standard - STDINFO_MODIFIED_TIME + STDINFO_FILE_ATTRIBUTES;
+        UBYTE *name = record + fields.name;
+
+        NTFSPut32(record + standard, NTFSGet32(record + standard) & ~ATTR_READ_ONLY);
+        NTFSPut32(name + 56, NTFSGet32(name + 56) & ~ATTR_READ_ONLY);
+    }
     if (memcmp(key + NTFS_FILE_NAME_MODIFIED, &when, sizeof(when)) ||
-        NTFSGet64(key + 40) != allocated || NTFSGet64(key + 48) != size) {
+        NTFSGet64(key + 40) != allocated || NTFSGet64(key + 48) != size ||
+        (replace && (NTFSGet32(key + 56) & ATTR_READ_ONLY))) {
         memcpy(key + NTFS_FILE_NAME_MODIFIED, &when, sizeof(when));
         NTFSPut64(key + 40, allocated);
         NTFSPut64(key + 48, size);
+        if (replace)
+            NTFSPut32(key + 56, NTFSGet32(key + 56) & ~ATTR_READ_ONLY);
         if (StoreWriteIndex(&directory, images, NTFSGet32(directory.header + 4), &mask))
             goto done;
     }
@@ -1407,6 +1465,12 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         RefreshTimestampLocks(mft, record, bytes);
         mft->size = size;
         lock->gl->size = size;
+        if (replace) {
+            lock->gl->attr &= ~ATTR_READ_ONLY;
+            lock->gl->protection = tail ? 0 : NTFSProtection(mft, lock->gl->attr);
+        } else if (tail) {
+            lock->gl->protection &= ~FIBF_ARCHIVE;
+        }
         new_sectors = resident ? 0 : allocated >> SECTORSIZE_SHIFT;
         if (old_sectors <= volume->used_sectors)
             volume->used_sectors = volume->used_sectors - old_sectors + new_sectors;
@@ -1536,6 +1600,25 @@ static UBYTE *CreateResidentAttribute(UBYTE **next, ULONG type, ULONG length, UW
     attr[22] = type == AT_FILENAME;
     *next += bytes;
     return attr + 24;
+}
+
+static void CreateProtectionAttribute(UBYTE **next, ULONG protection, UWORD instance)
+{
+    UBYTE *attr = *next;
+    ULONG i;
+
+    memset(attr, 0, DOS_PROTECTION_ATTRIBUTE_BYTES);
+    NTFSPut32(attr, AT_DATA);
+    NTFSPut32(attr + 4, DOS_PROTECTION_ATTRIBUTE_BYTES);
+    attr[9] = DOS_PROTECTION_NAME_LENGTH;
+    NTFSPut16(attr + 10, 24);
+    NTFSPut16(attr + 14, instance);
+    NTFSPut32(attr + 16, sizeof(ULONG));
+    NTFSPut16(attr + 20, DOS_PROTECTION_VALUE_OFFSET);
+    for (i = 0; i < DOS_PROTECTION_NAME_LENGTH; ++i)
+        NTFSPut16(attr + 24 + 2 * i, DOS_PROTECTION_STREAM[i]);
+    NTFSPut32(attr + DOS_PROTECTION_VALUE_OFFSET, protection);
+    *next += DOS_PROTECTION_ATTRIBUTE_BYTES;
 }
 
 static void UpdateIndexCursor(struct DirHandle *dir, UQUAD parent, ULONG ordinal, BOOL inserted)
@@ -1677,7 +1760,7 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     NTFSPut16(record + 22, FILERECORD_SEGMENT_IN_USE |
         (is_directory ? FILERECORD_NAME_INDEX_PRESENT : 0));
     NTFSPut32(record + 28, bytes);
-    NTFSPut16(record + 40, 3);
+    NTFSPut16(record + 40, 4);
     NTFSPut32(record + 44, id);
     NTFSPut16(record + 48, update);
     {
@@ -1699,8 +1782,11 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
         for (j = 0; j < length; ++j)
             NTFSPut16(key + NTFS_FILE_NAME_FIXED + 2 * j, name[j]);
         if (is_directory) {
-            UBYTE *header = attr;
-            UBYTE *value = CreateResidentAttribute(&attr, AT_INDEX_ROOT, 56, 2) + 8;
+            UBYTE *header, *value;
+
+            CreateProtectionAttribute(&attr, 0, 2);
+            header = attr;
+            value = CreateResidentAttribute(&attr, AT_INDEX_ROOT, 56, 3) + 8;
 
             header[9] = 4;
             NTFSPut16(header + 10, 24);
@@ -1718,6 +1804,7 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
             NTFSPut16(value + 44, INDEX_ENTRY_END);
         } else {
             CreateResidentAttribute(&attr, AT_DATA, 0, 2);
+            CreateProtectionAttribute(&attr, 0, 3);
         }
         NTFSPut32(attr, 0xffffffffUL);
         NTFSPut32(record + 24, attr + 8 - record);
@@ -1776,6 +1863,7 @@ static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL director
 {
     const struct MFTRecordEntry *record = (const struct MFTRecordEntry *)entry->buf;
     struct NTFSMFTAttr at;
+    const struct MFTAttr *protection;
     const UBYTE *name = NULL;
     UBYTE *pos, *end;
     ULONG streams = 0;
@@ -1787,6 +1875,7 @@ static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL director
         AROS_LE2WORD(record->link_count) != 1 || NTFSGet64(entry->buf + 32))
         return NULL;
 
+    protection = ProtectionAttribute(entry);
     INIT_MFTATTRIB(&at, entry);
     pos = (UBYTE *)at.attr_nxt;
     end = entry->buf + AROS_LE2LONG(record->bytes_in_use);
@@ -1798,6 +1887,11 @@ static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL director
             return streams == 3 ? name : NULL;
         if (!NTFSAttributeFits(&at, attr) || attr->attrflags)
             return NULL;
+        if (attr == protection || (type == AT_SECURITY_DESCRIPTOR &&
+            !attr->attrname_length && attr->residentflag == ATTR_RESIDENT_FORM)) {
+            pos += AROS_LE2LONG(attr->length);
+            continue;
+        }
         switch (type) {
             case AT_STANDARD_INFORMATION:
                 if (attr->attrname_length || attr->residentflag != ATTR_RESIDENT_FORM)
@@ -1854,7 +1948,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         return ERROR_DELETE_PROTECTED;
     if (lock->fl_Access != EXCLUSIVE_LOCK)
         return ERROR_OBJECT_IN_USE;
-    if (lock->gl->attr & (ATTR_SYSTEM | ATTR_READ_ONLY))
+    if ((lock->gl->attr & ATTR_SYSTEM) || (lock->gl->protection & FIBF_DELETE))
         return ERROR_DELETE_PROTECTED;
     parent_id = lock->gl->dir_cluster / volume->mft_size;
     id = entry->mftrec_no;
@@ -2015,7 +2109,8 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
 
     if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS)
         return ERROR_DISK_WRITE_PROTECTED;
-    if (!entry || entry->mftrec_no < MFT_FIRST_USER_RECORD || lock->gl->attr & ATTR_SYSTEM)
+    if (!entry || entry->mftrec_no < MFT_FIRST_USER_RECORD ||
+        (lock->gl->attr & ATTR_SYSTEM) || (lock->gl->protection & FIBF_DELETE))
         return ERROR_DELETE_PROTECTED;
     if (lock->fl_Access != EXCLUSIVE_LOCK)
         return ERROR_OBJECT_IN_USE;
@@ -2128,6 +2223,129 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         lock->gl->dir_cluster = new_parent * volume->mft_size;
         PublishIndexEdit(lock, new_ordinal, TRUE);
         NotifyEntryMoved(lock, parent, directory);
+    }
+
+done:
+    FreeVec(storage);
+    return err;
+}
+
+LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
+{
+    struct FSData *volume = lock->data;
+    struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;
+    struct JournalImages images[2] = {0};
+    struct JournalImages *file_page = &images[JOURNAL_MFT];
+    struct WriteIndex parent;
+    const struct MFTAttr *unnamed = NULL, *saved, *standard, *position;
+    const UBYTE *name;
+    UBYTE *storage, *record, *target, *key, *info, *attr;
+    UQUAD sector, id;
+    ULONG bytes, name_size, attributes, mask = 1u << JOURNAL_MFT;
+    BOOL directory = (lock->gl->attr & ATTR_DIRECTORY) != 0, key_changed;
+    LONG err;
+
+    if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS)
+        return ERROR_DISK_WRITE_PROTECTED;
+    if (!entry || entry->mftrec_no < MFT_FIRST_USER_RECORD || lock->gl->attr & ATTR_SYSTEM)
+        return ERROR_OBJECT_WRONG_TYPE;
+    if (lock->gl->protection == protection)
+        return 0;
+    name = GetSimpleEntryName(entry, directory, &unnamed, &name_size);
+    if (!name)
+        return ERROR_NOT_IMPLEMENTED;
+    standard = JournalAttribute(entry, AT_STANDARD_INFORMATION, "");
+    if (!standard || AROS_LE2LONG(standard->data.resident.value_length) <
+                     STDINFO_FILE_ATTRIBUTES + sizeof(ULONG))
+        return ERROR_NOT_IMPLEMENTED;
+    saved = ProtectionAttribute(entry);
+    position = directory ? JournalAttribute(entry, AT_INDEX_ROOT, "$I30") : unnamed;
+    if (!position)
+        return ERROR_NOT_IMPLEMENTED;
+    id = entry->mftrec_no;
+    sector = volume->mft_start + id * volume->mft_size;
+    file_page->sector = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
+    file_page->kind = JOURNAL_MFT;
+    if (!JournalPageFits(volume, JOURNAL_MFT, file_page->sector) ||
+        sector - file_page->sector > NTFS_JOURNAL_SECTORS - volume->mft_size)
+        return ERROR_NOT_IMPLEMENTED;
+
+    bytes = volume->mft_size << SECTORSIZE_SHIFT;
+    storage = AllocVec(5 * NTFS_JOURNAL_BYTES + bytes, MEMF_ANY);
+    if (!storage)
+        return ERROR_NO_FREE_STORE;
+    file_page->before = storage;
+    file_page->after = storage + NTFS_JOURNAL_BYTES;
+    images[JOURNAL_ROOT_INDEX].before = storage + 2 * NTFS_JOURNAL_BYTES;
+    images[JOURNAL_ROOT_INDEX].after = storage + 3 * NTFS_JOURNAL_BYTES;
+    record = storage + 5 * NTFS_JOURNAL_BYTES;
+
+    err = ReadWriteIndex(volume, lock->gl->dir_cluster / volume->mft_size,
+                         storage + 4 * NTFS_JOURNAL_BYTES, &parent, &images[JOURNAL_ROOT_INDEX]);
+    if (err)
+        goto done;
+    err = ERROR_OBJECT_WRONG_TYPE;
+    if (parent.reference != NTFSGet64(name))
+        goto done;
+    key = IndexFileName(parent.header, name, name_size, ((UQUAD)entry->indexed_sequence << 48) | id);
+    if (!key)
+        goto done;
+    err = ERROR_UNKNOWN;
+    if (AccessJournalBlock(volume, FALSE, file_page->sector, file_page->before))
+        goto done;
+    memcpy(file_page->after, file_page->before, NTFS_JOURNAL_BYTES);
+    target = file_page->after + ((sector - file_page->sector) << SECTORSIZE_SHIFT);
+    memcpy(record, target, bytes);
+    if (NTFSRestoreRecord(record, bytes, "FILE") || memcmp(record, entry->buf, bytes))
+        goto done;
+
+    /* Reflect a DOS mask that denies both changes in the native NTFS bit. */
+    info = record + ((const UBYTE *)standard - entry->buf) + AROS_LE2WORD(standard->data.resident.value_offset);
+    attributes = (protection & (FIBF_DELETE | FIBF_WRITE)) == (FIBF_DELETE | FIBF_WRITE) ? ATTR_READ_ONLY : 0;
+    NTFSPut32(info + STDINFO_FILE_ATTRIBUTES,
+        (NTFSGet32(info + STDINFO_FILE_ATTRIBUTES) & ~ATTR_READ_ONLY) | attributes);
+    NTFSPut32(record + (name - entry->buf) + 56, (NTFSGet32(name + 56) & ~ATTR_READ_ONLY) | attributes);
+    key_changed = (NTFSGet32(key + 56) & ATTR_READ_ONLY) != attributes;
+    if (key_changed)
+        NTFSPut32(key + 56, (NTFSGet32(key + 56) & ~ATTR_READ_ONLY) | attributes);
+    if (saved) {
+        attr = record + ((const UBYTE *)saved - entry->buf);
+        NTFSPut32(attr + AROS_LE2WORD(saved->data.resident.value_offset), protection);
+    } else {
+        ULONG used = NTFSGet32(record + 24);
+        UWORD instance = NTFSGet16(record + 40);
+        ULONG offset = (const UBYTE *)position - entry->buf;
+
+        if (!directory)
+            offset += AROS_LE2LONG(position->length);
+        if (bytes - used < DOS_PROTECTION_ATTRIBUTE_BYTES || instance == 0xffff) {
+            err = ERROR_DISK_FULL;
+            goto done;
+        }
+        attr = record + offset;
+        memmove(attr + DOS_PROTECTION_ATTRIBUTE_BYTES, attr, used - offset);
+        CreateProtectionAttribute(&attr, protection, instance);
+        NTFSPut32(record + 24, used + DOS_PROTECTION_ATTRIBUTE_BYTES);
+        NTFSPut16(record + 40, instance + 1);
+    }
+    err = NTFSProtectRecord(record, target, bytes, "FILE");
+    if (err)
+        goto done;
+    memcpy(record, target, bytes);
+    err = NTFSRestoreRecord(record, bytes, "FILE");
+    if (err)
+        goto done;
+    if (key_changed) {
+        err = StoreWriteIndex(&parent, images, NTFSGet32(parent.header + 4), &mask);
+        if (err)
+            goto done;
+    }
+    err = CommitJournal(volume, images, mask);
+    if (!err) {
+        lock->gl->attr = (lock->gl->attr & ~ATTR_READ_ONLY) | attributes;
+        lock->gl->protection = protection;
+        RefreshTimestampLocks(entry, record, bytes);
+        SendNotifyForDate(lock);
     }
 
 done:
