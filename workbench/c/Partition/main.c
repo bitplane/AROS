@@ -418,7 +418,7 @@ int main(void)
             Stricmp((CONST_STRPTR)ARG(SYSTYPE), "SFS") != 0 &&
             Stricmp((CONST_STRPTR)ARG(SYSTYPE), "NTFS") != 0)
         {
-            PutStr("SYSTYPE must be 'FFSIntl', 'SFS' or 'NTFS'.\n");
+            PutStr("ERROR: SYSTYPE must be 'FFSIntl', 'SFS' or 'NTFS'.\n");
             error = ERROR_REQUIRED_ARG_MISSING;
         }
 
@@ -457,7 +457,7 @@ int main(void)
                 sysType = &ntfs;
         }
         if (sysType == &ntfs && scheme != PHPTT_GPT) {
-            PutStr("Use SCHEME=GPT to create an aligned NTFS system partition.\n");
+            PutStr("ERROR: Use SCHEME=GPT to create an aligned NTFS system partition.\n");
             FreeArguments();
             return RETURN_FAIL;
         }
