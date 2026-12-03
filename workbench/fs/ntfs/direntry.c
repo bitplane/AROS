@@ -21,6 +21,7 @@
 
 #include "ntfs_fs.h"
 #include "ntfs_protos.h"
+#include "ntfs_record.h"
 
 #include "debug.h"
 
@@ -216,17 +217,22 @@ LONG ReleaseDirHandle(struct DirHandle *dh)
     return 0;
 }
 
+static void ReleaseIndexKey(const struct DirHandle *dir, struct DirEntry *entry)
+{
+    if (entry->key) {
+        if (entry->key->indx && entry->key->indx != dir->ioh.mft.buf)
+            FreeMem(entry->key->indx, dir->ioh.data->idx_size << SECTORSIZE_SHIFT);
+        FreeMem(entry->key, sizeof(*entry->key));
+        entry->key = NULL;
+    }
+}
+
 /* Release the objects a path lookup allocated, before its directory handle. */
 void ReleaseDirEntry(const struct DirHandle *dir, struct DirEntry *entry)
 {
     struct FSData *volume = dir->ioh.data;
 
-    if (entry->key) {
-        if (entry->key->indx && entry->key->indx != dir->ioh.mft.buf)
-            FreeMem(entry->key->indx, volume->idx_size << SECTORSIZE_SHIFT);
-        FreeMem(entry->key, sizeof(*entry->key));
-        entry->key = NULL;
-    }
+    ReleaseIndexKey(dir, entry);
     if (entry->entry) {
         if (entry->entry->cblock)
             Cache_FreeBlock(volume->cache, entry->entry->cblock);
@@ -430,69 +436,74 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
     return err;
 }
 
-LONG GetParentDir(struct DirHandle *dh, struct DirEntry *de)
+static LONG ReadParentRecord(struct DirHandle *dir, UQUAD *parent)
 {
-    LONG err = 0;
-    struct NTFSMFTAttr dirattr;
-    struct DirHandle parentdh;
-    struct MFTAttr *attrentry;
+    struct NTFSMFTAttr name;
+    struct MFTAttr *attr;
+    UBYTE reference[8];
+    LONG err = ERROR_OBJECT_WRONG_TYPE;
 
-    D(bug("[NTFS]: %s(dh @ 0x%p)\n", __func__, dh));
+    INIT_MFTATTRIB(&name, &dir->ioh.mft);
+    attr = FindMFTAttrib(&name, AT_FILENAME);
+    if (attr && attr->residentflag == ATTR_RESIDENT_FORM &&
+        !ReadMFTAttribData(&name, attr, reference, 0, sizeof(reference), 0)) {
+        *parent = NTFSGet64(reference) & MFTREF_MASK;
+        if (*parent == 2)
+            *parent = FILE_ROOT;
+        err = 0;
+    }
+    FreeMFTAttrib(&name);
+    return err;
+}
 
-    // if we're already at the root, then we can't go any further
-    if (dh->ioh.first_cluster == (dh->ioh.data->mft_start  * dh->ioh.data->mft_size)) {
-        D(bug("[NTFS] %s: trying to go up past the root, so entry not found\n", __func__));
-        return ERROR_OBJECT_NOT_FOUND;
+LONG GetDirectoryEntry(struct FSData *volume, UQUAD record, struct DirEntry *entry)
+{
+    struct DirHandle dir = {0};
+    UQUAD parent;
+    LONG err;
+
+    if (record == FILE_ROOT) {
+        /* The volume root has no containing directory or index key. */
+        entry->data = volume;
+        entry->cluster = FILE_ROOT * volume->mft_size;
+        entry->entrytype = ATTR_DIRECTORY;
+        entry->no = -1;
+        return 0;
     }
 
-    D(bug("[NTFS] %s: finding parent of directory MFT #%u\n", __func__, (IPTR)dh->ioh.mft.mftrec_no));
-
-//    InitDirHandle(dh->ioh.data, dh, TRUE);
-    if (dh->parent_mft == 0) {
-        INIT_MFTATTRIB(&dirattr, &dh->ioh.mft);
-        attrentry = FindMFTAttrib(&dirattr, AT_FILENAME);
-        attrentry = (struct MFTAttr *)((IPTR)attrentry + AROS_LE2WORD(attrentry->data.resident.value_offset));
-
-        // take us up
-        parentdh.ioh.mft.mftrec_no = *(UQUAD *)((IPTR)attrentry) & MFTREF_MASK;
-    } else
-        parentdh.ioh.mft.mftrec_no = dh->parent_mft;
-    if (parentdh.ioh.mft.mftrec_no == 0x2)
-        parentdh.ioh.mft.mftrec_no = FILE_ROOT;
-
-    de->cluster = parentdh.ioh.first_cluster = parentdh.ioh.mft.mftrec_no * glob->data->mft_size;
-
-    D(bug("[NTFS] %s: parent_mft = %u [%u]\n", __func__, (IPTR)(parentdh.ioh.first_cluster / glob->data->mft_size), (IPTR)parentdh.ioh.mft.mftrec_no));
-    parentdh.ioh.mft.buf = NULL;
-    err = InitDirHandle(dh->ioh.data, &parentdh, FALSE);
-    if (err != 0)
+    dir.ioh.mft.mftrec_no = record;
+    err = InitDirHandle(volume, &dir, FALSE);
+    if (!err)
+        err = ReadParentRecord(&dir, &parent);
+    ReleaseDirHandle(&dir);
+    if (err)
         return err;
 
-    if ((parentdh.ioh.mft.mftrec_no != 0x2) && (parentdh.ioh.mft.mftrec_no != FILE_ROOT)) {
-        INIT_MFTATTRIB(&dirattr, &parentdh.ioh.mft);
-        attrentry = FindMFTAttrib(&dirattr, AT_FILENAME);
-        attrentry = (struct MFTAttr *)((IPTR)attrentry + AROS_LE2WORD(attrentry->data.resident.value_offset));
-
-        // take us up
-        parentdh.ioh.mft.mftrec_no = *(UQUAD *)((IPTR)attrentry) & MFTREF_MASK;
-        if (parentdh.ioh.mft.mftrec_no == 0x2)
-            parentdh.ioh.mft.mftrec_no = FILE_ROOT;
-        parentdh.ioh.first_cluster = parentdh.ioh.mft.mftrec_no * glob->data->mft_size;
-
-        D(bug("[NTFS] %s: grandparent_mft = %u [%u]\n", __func__, (IPTR)(parentdh.ioh.first_cluster / glob->data->mft_size), (IPTR)parentdh.ioh.mft.mftrec_no));
-        ReleaseDirHandle(&parentdh);
-        err = InitDirHandle(dh->ioh.data, &parentdh, TRUE);
-        if (err != 0)
-            return err;
-
-        err = GetDirEntryByCluster(&parentdh, de->cluster, de);
-    } else {
-        de->entry->mftrec_no = parentdh.ioh.mft.mftrec_no;
-        de->entrytype = ATTR_DIRECTORY;
-        de->no = -1;
-    }
-    ReleaseDirHandle(&parentdh);
+    dir.ioh.mft.mftrec_no = parent;
+    err = InitDirHandle(volume, &dir, FALSE);
+    if (!err)
+        err = GetDirEntryByCluster(&dir, record * volume->mft_size, entry);
+    ReleaseIndexKey(&dir, entry);
+    if (err)
+        ReleaseDirEntry(&dir, entry);
+    ReleaseDirHandle(&dir);
     return err;
+}
+
+static LONG GetParentDir(struct DirHandle *dir, struct DirEntry *entry)
+{
+    UQUAD parent;
+    LONG err;
+
+    if (dir->ioh.mft.mftrec_no == FILE_ROOT)
+        return ERROR_OBJECT_NOT_FOUND;
+
+    err = ReadParentRecord(dir, &parent);
+    if (err)
+        return err;
+
+    ReleaseDirEntry(dir, entry);
+    return GetDirectoryEntry(dir->ioh.data, parent, entry);
 }
 
 LONG GetDirEntryByCluster(struct DirHandle *dh, UQUAD cluster, struct DirEntry *de)
@@ -616,17 +627,8 @@ LONG GetDirEntryByPath(struct DirHandle *dh, STRPTR path, ULONG pathlen, struct 
                 return ERROR_OBJECT_WRONG_TYPE;
             }
 
-            if (de->key) {
-                if ((de->key->indx) && (de->key->indx != dh->ioh.mft.buf)) {
-                    D(bug("[NTFS] %s: freeing old key indx buffer @ 0x%p\n", __func__, de->key->indx));
-                    FreeMem(de->key->indx, dh->ioh.data->idx_size << SECTORSIZE_SHIFT);
-                    de->key->indx = NULL;
-                }
-                D(bug("[NTFS] %s: freeing old key @ 0x%p\n", __func__, de->key));
-                FreeMem(de->key, sizeof(struct Index_Key));
-                de->key = NULL;
-            }
-            dh->ioh.mft.mftrec_no = de->entry->mftrec_no;
+            ReleaseIndexKey(dh, de);
+            dh->ioh.mft.mftrec_no = de->entry ? de->entry->mftrec_no : FILE_ROOT;
             ReleaseDirHandle(dh);
             err = InitDirHandle(dh->ioh.data, dh, TRUE);
             if (err != 0)

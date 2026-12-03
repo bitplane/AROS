@@ -74,73 +74,25 @@ LONG OpCopyLock(struct ExtFileLock *lock, struct ExtFileLock **copy)
 
 LONG OpLockParent(struct ExtFileLock *lock, struct ExtFileLock **parent)
 {
+    struct DirEntry entry = {0};
+    struct FSData *volume = glob->data;
     LONG err;
-    struct DirEntry de;
-    struct DirHandle dh;
-    struct NTFSMFTAttr dirattr;
-    struct MFTAttr *attrentry;
 
-    D(bug("[NTFS]: %s(lock @ 0x%p)\n", __func__, lock));
-
-    if (parent == NULL) {
-        D(bug("[NTFS] %s: NULL parent pointer\n", __func__));
+    if (parent == NULL)
         return ERROR_REQUIRED_ARG_MISSING;
-    }
 
-    // the root has no parent, but as a special case we have to return success
-    // with the zero lock
-    if (lock == NULL || lock->gl == &glob->data->info->root_lock) {
+    if (lock == NULL || lock->gl == &volume->info->root_lock) {
         *parent = NULL;
         return 0;
     }
 
-    // if we're in the root directory, then the root is our parent
-    if (lock->gl->dir_cluster == glob->data->info->root_lock.dir_cluster)
+    if (lock->gl->dir_cluster == volume->info->root_lock.dir_cluster)
         return LockRoot(SHARED_LOCK, parent);
 
-    memset(&de, 0, sizeof(struct DirEntry));
-    memset(&dh, 0, sizeof(struct DirHandle));
-
-    // get the parent dir
-    if (lock->gl->attr & ATTR_DIRECTORY) {
-        dh.ioh.mft.mftrec_no = lock->dir->ioh.mft.mftrec_no;
-        if ((err = InitDirHandle(glob->data, &dh, FALSE)) != 0)
-            return err;
-
-        if ((err = GetDirEntryByPath(&dh, "/", 1, &de)) != 0) {
-            ReleaseDirHandle(&dh);
-            return err;
-        }
-    } else {
-        dh.ioh.mft.mftrec_no = lock->gl->dir_cluster / glob->data->mft_size;
-        if ((err = InitDirHandle(glob->data, &dh, FALSE)) != 0)
-            return err;
-
-        INIT_MFTATTRIB(&dirattr, &dh.ioh.mft);
-        attrentry = FindMFTAttrib(&dirattr, AT_FILENAME);
-        attrentry = (struct MFTAttr *)((IPTR)attrentry + AROS_LE2WORD(attrentry->data.resident.value_offset));
-
-        // take us up
-        dh.ioh.mft.mftrec_no = AROS_LE2QUAD(*(UQUAD *)((IPTR)attrentry)) & MFTREF_MASK;
-        if (dh.ioh.mft.mftrec_no == 0x2)
-            dh.ioh.mft.mftrec_no = FILE_ROOT;
-        dh.ioh.first_cluster = dh.ioh.mft.mftrec_no * glob->data->mft_size;
-        D(bug("[NTFS] %s: parent_mft = %u [%u]\n", __func__, (IPTR)(dh.ioh.first_cluster / glob->data->mft_size), (IPTR)dh.ioh.mft.mftrec_no));
-        ReleaseDirHandle(&dh);
-        if ((err = InitDirHandle(dh.ioh.data, &dh, TRUE)) != 0)
-            return err;
-
-        if ((err = GetDirEntryByCluster(&dh, lock->gl->dir_cluster, &de)) != 0) {
-            ReleaseDirHandle(&dh);
-            return err;
-        }
-    }
-
-    D(bug("[NTFS] %s: found parent!\n", __func__));
-
-    ReleaseDirHandle(&dh);
-    err = LockFile(&de, SHARED_LOCK, parent);
-
+    err = GetDirectoryEntry(volume, lock->gl->dir_cluster / volume->mft_size, &entry);
+    if (!err)
+        err = LockFile(&entry, SHARED_LOCK, parent);
+    ReleaseDirEntry(lock->dir, &entry);
     return err;
 }
 
