@@ -201,7 +201,7 @@ void ProcessPackets(void)
         }
 
         case ACTION_EXAMINE_NEXT: {
-            struct ExtFileLock *fl = BADDR(pkt->dp_Arg1), *lock = NULL;
+            struct ExtFileLock *fl = BADDR(pkt->dp_Arg1);
             struct FileInfoBlock *fib = BADDR(pkt->dp_Arg2);
             struct DirEntry de;
 
@@ -221,16 +221,10 @@ void ProcessPackets(void)
                 break;
             }
 
-            err = LockFile(&de, SHARED_LOCK, &lock);
+            err = FillDirEntryFIB(&de, fib);
             ReleaseDirEntry(fl->dir, &de);
-            if (err)
-                break;
-
-            if (!(err = FillFIB(lock, fib))) {
+            if (!err)
                 res = DOSTRUE;
-            }
-
-            FreeLock(lock);
 
             break;
         }

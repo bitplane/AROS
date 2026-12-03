@@ -140,6 +140,8 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
 {
     LONG err;
     struct ExtFileLock *lock;
+    BOOL journal = glob->data->timestamps && glob->data->journal_units == NTFS_JOURNAL_UNITS;
+    BOOL exclusive = action == ACTION_FINDOUTPUT || (action == ACTION_FINDUPDATE && !journal);
 
     D(bug("[NTFS]: %s('", __func__); RawPutChars(name, namelen); bug("')\n"));
     D(bug("[NTFS] %s: action = %s\n", __func__,
@@ -152,34 +154,21 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
         return ERROR_REQUIRED_ARG_MISSING;
     }
 
-    if (action == ACTION_FINDOUTPUT &&
-        (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS))
+    if (action == ACTION_FINDOUTPUT && !journal)
         return ERROR_DISK_WRITE_PROTECTED;
 
-    // no filename means they're trying to open whatever dirlock is (which
-    // despite the name may not actually be a dir). since there's already an
-    // extant lock, it's never going to be possible to get an exclusive lock,
-    // so this will only work for FINDINPUT (read-only)
-    if (namelen == 0) {
-        D(bug("[NTFS] %s: trying to copy passed dir lock\n", __func__));
-
-        if (action != ACTION_FINDINPUT) {
-            D(bug("[NTFS] %s: can't copy lock for write (exclusive)\n", __func__));
+    if (!namelen) {
+        if (exclusive)
             return ERROR_OBJECT_IN_USE;
-        }
-
-        // dirs can't be opened
-        if (dirlock == NULL || dirlock->gl->attr & ATTR_DIRECTORY) {
-            D(bug("[NTFS] %s: dir lock is a directory, which can't be opened\n", __func__));
+        if (!dirlock || (dirlock->gl->attr & ATTR_DIRECTORY))
             return ERROR_OBJECT_WRONG_TYPE;
-        }
-
-        // it's a file, just copy the lock
-        return CopyLock(dirlock, filelock);
+        err = CopyLock(dirlock, filelock);
+        if (!err && journal)
+            (*filelock)->can_overwrite = TRUE;
+        return err;
     }
 
-    // lock the file
-    err = LockFileByName(dirlock, name, namelen, action == ACTION_FINDINPUT ? SHARED_LOCK : EXCLUSIVE_LOCK, &lock);
+    err = LockFileByName(dirlock, name, namelen, exclusive ? EXCLUSIVE_LOCK : SHARED_LOCK, &lock);
 
     // found it
     if (err == 0) {
@@ -200,9 +189,7 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
                 return err;
             }
         }
-        lock->can_overwrite = action != ACTION_FINDINPUT &&
-            (lock->data->overwrite ||
-             (lock->data->timestamps && lock->data->journal_units == NTFS_JOURNAL_UNITS));
+        lock->can_overwrite = journal || (action != ACTION_FINDINPUT && lock->data->overwrite);
         *filelock = lock;
         return 0;
     }
@@ -217,8 +204,13 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
         return ERROR_OBJECT_NOT_FOUND;
     }
 
-    if (glob->data->timestamps && glob->data->journal_units == NTFS_JOURNAL_UNITS)
-        return CreateByPath(dirlock, name, namelen, FALSE, filelock);
+    if (journal) {
+        err = CreateByPath(dirlock, name, namelen, FALSE, filelock);
+        if (!err && !exclusive) {
+            (*filelock)->fl_Access = SHARED_LOCK;
+            (*filelock)->gl->access = SHARED_LOCK;
+        }
+    }
     return err;
 }
 
@@ -418,6 +410,23 @@ LONG OpSetFileSize(struct ExtFileLock *lock, QUAD offset, LONG offsetfrom, UQUAD
     err = FileOffset(lock, offset, offsetfrom, &size);
     if (err)
         return err;
+    if (size < lock->gl->size && lock->fl_Access == SHARED_LOCK) {
+        struct GlobalLock *file;
+
+        /* DOS keeps other open file positions valid when a shared handle shrinks a file. */
+        ForeachNode(&lock->data->info->locks, file) {
+            struct MinNode *node;
+
+            if (file->first_cluster != lock->gl->first_cluster)
+                continue;
+            ForeachNode(&file->locks, node) {
+                struct ExtFileLock *peer = LOCKFROMNODE(node);
+
+                if (peer != lock && peer->pos > size)
+                    size = peer->pos;
+            }
+        }
+    }
     err = UpdateJournalFile(lock, NULL, 0, size, FALSE);
     if (!err)
         *newsize = size;

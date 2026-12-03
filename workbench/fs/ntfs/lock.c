@@ -146,7 +146,8 @@ LONG LockFile(struct DirEntry *de, LONG access, struct ExtFileLock **lock)
     ForeachNode(&glob->data->info->locks, node) {
         BOOL same_entry = node->dir_cluster == de->cluster && node->dir_entry == de->no;
 
-        if (access == EXCLUSIVE_LOCK && (same_entry || (record && node->first_cluster == record)))
+        if ((same_entry || (record && node->first_cluster == record)) &&
+            (access == EXCLUSIVE_LOCK || node->access == EXCLUSIVE_LOCK))
             return ERROR_OBJECT_IN_USE;
         if (same_entry) {
             gl = node;

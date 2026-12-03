@@ -63,6 +63,7 @@ LONG GetDirectoryEntry(struct FSData *, UQUAD, struct DirEntry *);
 
 LONG UpdateDirEntry(struct DirEntry *);
 
+LONG FillDirEntryFIB(struct DirEntry *, struct FileInfoBlock *);
 LONG FillFIB(struct ExtFileLock *, struct FileInfoBlock *);
 
 /* names.c */
