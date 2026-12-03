@@ -185,7 +185,7 @@ struct GlobalLock {
     ULONG               protection;
     UQUAD               size;           		/* File size, from the dir entry */
 
-    UBYTE 		name[256];  			/* Copy of the name (bstr) */
+    char                name[256];              /* Bounded copy for Examine */
 
     struct MinList      locks;          		/* List of ExtFileLocks opened on this file */
 };
@@ -240,11 +240,12 @@ struct FSData {
     ULONG                       journal_mft_records;
     UQUAD                       journal_data_first;
     UQUAD                       journal_mirror;
-    UQUAD                       journal_upcase;
-    BOOL                        journal_ascii_upcase;
+    UQUAD                       upcase_sector;
+    BOOL                        ascii_upcase;
     UQUAD                       journal_root_reserved;
     ULONG                       journal_units;
     BOOL                        timestamps;
+    BOOL                        utf8_names;
     BOOL                        journal_failed;
 
     ULONG			sectorsize;

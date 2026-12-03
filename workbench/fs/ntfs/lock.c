@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "ntfs_fs.h"
+#include "charset.h"
 #include "ntfs_protos.h"
 #include "support.h"
 
@@ -44,7 +45,7 @@ void DumpLocks(struct FSData *fs_data)
     ForeachNode(&fs_data->info->locks, gl) {
         ListLength(&gl->locks, count);
         bug("[NTFS] %s:\t    (%ld/%ld) ", __func__, gl->dir_cluster / glob->data->mft_size, gl->dir_entry);
-        RawPutChars(&(gl->name[1]), gl->name[0]);
+        RawPutChars(gl->name, strlen(gl->name));
         bug(": %ld references\n",  count);
     }
 }
@@ -241,16 +242,20 @@ LONG LockFile(struct DirEntry *de, LONG access, struct ExtFileLock **lock)
         if (fl->entry->entry)
             gl->size = fl->entry->entry->size;
 
+        gl->name[0] = '\0';
         if (fl->entry->entryname) {
-            gl->name[0] = strlen(fl->entry->entryname) + 1;
-            CopyMem(fl->entry->entryname, &gl->name[1], gl->name[0]);
+            ULONG length = NTFSNamePrefix(fl->data, fl->entry->entryname, strlen(fl->entry->entryname),
+                                          sizeof(gl->name) - 1);
+
+            memcpy(gl->name, fl->entry->entryname, length);
+            gl->name[length] = '\0';
         }
 
         NEWLIST(&gl->locks);
 
         ADDTAIL(&glob->data->info->locks, gl);
 
-        D(bug("[NTFS] %s: created new global lock for '%s'\n", __func__, &gl->name[1]));
+        D(bug("[NTFS] %s: created new global lock for '%s'\n", __func__, gl->name));
 
         /* TODO : look through the notify list. if there's any in there that aren't
          * currently attached to a global lock, expand them and if they are

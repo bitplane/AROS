@@ -20,6 +20,7 @@
 #include "cache.h"
 
 #include "ntfs_fs.h"
+#include "charset.h"
 #include "journal.h"
 #include "ntfs_protos.h"
 #include "ntfs_record.h"
@@ -451,6 +452,8 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
                 // $Recycle.Bin
             {
                 char *fixedname = AllocVec(strlen(de->entryname), MEMF_ANY|MEMF_CLEAR);
+                if (!fixedname)
+                    return ERROR_NO_FREE_STORE;
                 CopyMem(de->entryname + 1, fixedname, strlen(de->entryname) - 1);
                 FreeVec(de->entryname);
                 de->entryname = fixedname;
@@ -571,21 +574,29 @@ LONG GetDirEntryByCluster(struct DirHandle *dh, UQUAD cluster, struct DirEntry *
 
 LONG GetDirEntryByName(struct DirHandle *dh, STRPTR name, ULONG namelen, struct DirEntry *de)
 {
+    struct FSData *volume = dh->ioh.data;
+    BOOL collate = volume->utf8_names || (volume->timestamps && volume->upcase_sector);
+    UBYTE encoded[2 * NTFS_MAX_NAME_UNITS];
+    ULONG units = 0;
     LONG err;
 
     D(bug("[NTFS]: %s('", __func__); RawPutChars(name, namelen) ; bug("')\n"));
 
+    if (collate) {
+        units = NTFSNameToDisk(volume, (const UBYTE *)name, namelen, encoded, FALSE);
+        if (!units)
+            return ERROR_OBJECT_NOT_FOUND;
+    }
     // loop through the entries until we find a match
     while ((err = GetNextDirEntry(dh, de, FALSE)) == 0) {
-        struct FSData *volume = dh->ioh.data;
         BOOL match;
 
-        if (volume->timestamps && volume->journal_upcase) {
+        if (collate) {
             LONG order;
 
-            if (namelen != de->key->name_length)
+            if (units != de->key->name_length)
                 continue;
-            err = CompareNTFSName(volume, (const UBYTE *)name, namelen, de->key->name, de->key->name_length, &order);
+            err = CompareNTFSName(volume, encoded, units, de->key->name, de->key->name_length, &order);
             if (err)
                 return err;
             match = order == 0;
@@ -794,8 +805,9 @@ LONG FillFIB (struct ExtFileLock *fl, struct FileInfoBlock *fib)
         D(bug("[NTFS] %s:\t Date: days %ld minutes %ld ticks %ld\n", __func__, fib->fib_Date.ds_Days, fib->fib_Date.ds_Minute, fib->fib_Date.ds_Tick));
     }
 
-    len = gl->name[0] <= 106 ? gl->name[0] : 106;
-    CopyMem(gl->name, fib->fib_FileName, len + 1);
+    len = NTFSNamePrefix(fs_data, gl->name, strlen(gl->name), sizeof(fib->fib_FileName) - 2);
+    fib->fib_FileName[0] = len;
+    memcpy(fib->fib_FileName + 1, gl->name, len);
     fib->fib_FileName[len + 1] = '\0';
     D(bug("[NTFS] %s:\t\tname (len %ld) %s\n", __func__, len, fib->fib_FileName + 1));
 
