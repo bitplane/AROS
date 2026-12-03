@@ -368,15 +368,11 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
     return err;
 }
 
-LONG OpSetFileSize(struct ExtFileLock *lock, QUAD offset, LONG offsetfrom, UQUAD *newsize)
+static LONG FileOffset(const struct ExtFileLock *lock, QUAD offset, LONG mode, UQUAD *result)
 {
-    UQUAD base, size;
-    LONG err;
+    UQUAD base;
 
-    if (!lock || !lock->can_overwrite || !lock->data->timestamps ||
-        lock->data->journal_units != NTFS_JOURNAL_UNITS)
-        return ERROR_DISK_WRITE_PROTECTED;
-    switch (offsetfrom) {
+    switch (mode) {
     case OFFSET_BEGINNING: base = 0; break;
     case OFFSET_CURRENT: base = lock->pos; break;
     case OFFSET_END: base = lock->gl->size; break;
@@ -388,13 +384,40 @@ LONG OpSetFileSize(struct ExtFileLock *lock, QUAD offset, LONG offsetfrom, UQUAD
 
         if (distance > base)
             return ERROR_SEEK_ERROR;
-        size = base - distance;
+        *result = base - distance;
     } else {
         if ((UQUAD)offset > ~(UQUAD)0 - base)
             return ERROR_SEEK_ERROR;
-        size = base + offset;
+        *result = base + offset;
     }
+    return 0;
+}
 
+LONG OpSeek(struct ExtFileLock *lock, QUAD offset, LONG mode, UQUAD *previous)
+{
+    UQUAD pos;
+    LONG err = FileOffset(lock, offset, mode, &pos);
+
+    if (err)
+        return err;
+    if (pos > lock->gl->size || pos > INT64_MAX || lock->pos > INT64_MAX)
+        return ERROR_SEEK_ERROR;
+    *previous = lock->pos;
+    lock->pos = pos;
+    return 0;
+}
+
+LONG OpSetFileSize(struct ExtFileLock *lock, QUAD offset, LONG offsetfrom, UQUAD *newsize)
+{
+    UQUAD size;
+    LONG err;
+
+    if (!lock || !lock->can_overwrite || !lock->data->timestamps ||
+        lock->data->journal_units != NTFS_JOURNAL_UNITS)
+        return ERROR_DISK_WRITE_PROTECTED;
+    err = FileOffset(lock, offset, offsetfrom, &size);
+    if (err)
+        return err;
     err = UpdateJournalFile(lock, NULL, 0, size, FALSE);
     if (!err)
         *newsize = size;
