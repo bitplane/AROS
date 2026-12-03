@@ -448,6 +448,8 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
                 CopyMem(de->entryname + 1, fixedname, strlen(de->entryname) - 1);
                 FreeVec(de->entryname);
                 de->entryname = fixedname;
+                de->key->name += 2;
+                --de->key->name_length;
             }
         }
 
@@ -569,8 +571,23 @@ LONG GetDirEntryByName(struct DirHandle *dh, STRPTR name, ULONG namelen, struct 
 
     // loop through the entries until we find a match
     while ((err = GetNextDirEntry(dh, de, FALSE)) == 0) {
-        if ((strnicmp((char *) name, de->entryname, namelen) == 0) &&
-                (strlen(de->entryname) == namelen)) {
+        struct FSData *volume = dh->ioh.data;
+        BOOL match;
+
+        if (volume->timestamps && volume->journal_upcase) {
+            LONG order;
+
+            if (namelen != de->key->name_length)
+                continue;
+            err = CompareNTFSName(volume, (const UBYTE *)name, namelen, de->key->name, de->key->name_length, &order);
+            if (err)
+                return err;
+            match = order == 0;
+        } else {
+            match = strlen(de->entryname) == namelen &&
+                strnicmp((char *)name, de->entryname, namelen) == 0;
+        }
+        if (match) {
             D(bug("[NTFS] %s: matched name '%s' at entry %ld, returning\n", __func__, de->entryname, de->no));
             break;
         }
