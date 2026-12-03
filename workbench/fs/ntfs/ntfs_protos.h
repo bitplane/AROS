@@ -104,6 +104,7 @@ LONG OpRenameFile(struct ExtFileLock *, UBYTE *, ULONG, struct ExtFileLock *, UB
 LONG OpCreateDir(struct ExtFileLock *, UBYTE *, ULONG, struct ExtFileLock **);
 LONG OpRead(struct ExtFileLock *, UBYTE *, UQUAD, UQUAD *);
 LONG OpWrite(struct ExtFileLock *, UBYTE *, ULONG, ULONG *);
+LONG OpSeek(struct ExtFileLock *, QUAD, LONG, UQUAD *);
 LONG OpSetFileSize(struct ExtFileLock *, QUAD, LONG, UQUAD *);
 LONG OpSetProtect(struct ExtFileLock *, UBYTE *, ULONG, ULONG);
 LONG OpSetMetadata(struct ExtFileLock *, UBYTE *, ULONG, const UBYTE *, ULONG, ULONG);
