@@ -116,6 +116,7 @@ struct DirHandle {
     struct NTFSMFTAttr		idx_attr;
     ULONG               	cur_no;			/* Last entry returned, for GetNextDirEntry */
     BOOL                index_stale;
+    ULONG               cursor_record;
 };
 
 struct Index_Key {

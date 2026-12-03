@@ -55,6 +55,7 @@ LONG InitDirHandle(struct FSData *fs_data, struct DirHandle *dh, BOOL reuse)
         dh->ioh.mft.cblock = NULL;
     }
     dh->index_stale = FALSE;
+    dh->cursor_record = ~(ULONG)0;
     dh->idx_root_buf = NULL;
     dh->idx_root = NULL;
     dh->idx_root_len = 0;
@@ -242,7 +243,7 @@ void ReleaseDirEntry(const struct DirHandle *dir, struct DirEntry *entry)
 static LONG RefreshDirHandle(struct DirHandle *dir)
 {
     struct FSData *volume = dir->ioh.data;
-    ULONG cursor = dir->cur_no;
+    ULONG cursor = dir->cur_no, record = dir->cursor_record;
     LONG err;
 
     if (!dir->index_stale)
@@ -251,6 +252,7 @@ static LONG RefreshDirHandle(struct DirHandle *dir)
     err = InitDirHandle(volume, dir, FALSE);
     dir->index_stale = err != 0;
     dir->cur_no = cursor;
+    dir->cursor_record = record;
     return err;
 }
 
@@ -421,6 +423,7 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
 
         D(bug("[NTFS] %s: returning entry #%u\n", __func__, dh->cur_no));
 
+        dh->cursor_record = de->entry->mftrec_no;
         return 0;
     }
 
