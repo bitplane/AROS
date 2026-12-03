@@ -1268,8 +1268,11 @@ static ULONG StoreDataRuns(UBYTE *pairs, ULONG available, const struct DataPlan 
         ULONG len_bytes = 1, delta_bytes = 1, j;
         QUAD sign_limit = 128;
 
-        while (rest >>= 8)
+        /* NTFS mapping pairs encode positive lengths with a clear sign bit. */
+        while (rest >= 0x80) {
+            rest >>= 8;
             ++len_bytes;
+        }
         while (delta_bytes < sizeof(delta) &&
                (signed_delta < -sign_limit || signed_delta >= sign_limit)) {
             ++delta_bytes;
