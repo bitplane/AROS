@@ -53,6 +53,7 @@ LONG InitDirHandle(struct FSData *, struct DirHandle *, BOOL);
 LONG ReleaseDirHandle(struct DirHandle *);
 
 void ReleaseDirEntry(const struct DirHandle *, struct DirEntry *);
+BOOL GetIndexNameInstance(const struct DirHandle *, const struct DirEntry *, UQUAD *);
 LONG GetDirEntry(struct DirHandle *, ULONG, struct DirEntry *);
 LONG GetNextDirEntry(struct DirHandle *, struct DirEntry *, BOOL);
 LONG GetDirEntryByCluster(struct DirHandle *, UQUAD, struct DirEntry *);

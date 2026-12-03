@@ -106,6 +106,11 @@ struct IOHandle {
     UQUAD			bitmap_len;
 };
 
+struct ListedName {
+    UQUAD reference;
+    UQUAD instance;
+};
+
 /* A handle on a directory */
 struct DirHandle {
     struct IOHandle		ioh;
@@ -117,6 +122,9 @@ struct DirHandle {
     BOOL                index_stale;
     UBYTE              *listed_records;
     ULONG               listed_bytes;
+    struct ListedName  *listed_names;
+    ULONG               listed_name_count;
+    ULONG               listed_name_limit;
     BOOL                listing_reordered;
 };
 

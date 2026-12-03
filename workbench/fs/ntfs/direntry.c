@@ -54,6 +54,7 @@ LONG InitDirHandle(struct FSData *fs_data, struct DirHandle *dh, BOOL reuse)
         FreeVec(dh->idx_root_buf);
         FreeVec(dh->ioh.bitmap);
         FreeVec(dh->listed_records);
+        FreeVec(dh->listed_names);
     } else {
         dh->ioh.data = fs_data;
         dh->ioh.mft.cblock = NULL;
@@ -61,6 +62,9 @@ LONG InitDirHandle(struct FSData *fs_data, struct DirHandle *dh, BOOL reuse)
     dh->index_stale = FALSE;
     dh->listed_records = NULL;
     dh->listed_bytes = 0;
+    dh->listed_names = NULL;
+    dh->listed_name_count = 0;
+    dh->listed_name_limit = 0;
     dh->listing_reordered = FALSE;
     dh->idx_root_buf = NULL;
     dh->idx_root = NULL;
@@ -202,7 +206,8 @@ LONG ReleaseDirHandle(struct DirHandle *dh)
     RESET_DIRHANDLE(dh);
     FreeVec(dh->listed_records);
     dh->listed_records = NULL;
-
+    FreeVec(dh->listed_names);
+    dh->listed_names = NULL;
 
     if (dh->idx_attr.mft == &dh->ioh.mft) {
         FreeMFTAttrib(&dh->idx_attr);
@@ -259,18 +264,24 @@ static LONG RefreshDirHandle(struct DirHandle *dir)
     struct FSData *volume = dir->ioh.data;
     ULONG cursor = dir->cur_no, listed_bytes = dir->listed_bytes;
     UBYTE *listed_records = dir->listed_records;
+    struct ListedName *listed_names = dir->listed_names;
+    ULONG listed_name_count = dir->listed_name_count, listed_name_limit = dir->listed_name_limit;
     BOOL listing_reordered = dir->listing_reordered;
     LONG err;
 
     if (!dir->index_stale)
         return 0;
     dir->listed_records = NULL;
+    dir->listed_names = NULL;
     ReleaseDirHandle(dir);
     err = InitDirHandle(volume, dir, FALSE);
     dir->index_stale = err != 0;
     dir->cur_no = cursor;
     dir->listed_records = listed_records;
     dir->listed_bytes = listed_bytes;
+    dir->listed_names = listed_names;
+    dir->listed_name_count = listed_name_count;
+    dir->listed_name_limit = listed_name_limit;
     dir->listing_reordered = listing_reordered;
     return err;
 }
@@ -392,6 +403,67 @@ LONG GetDirEntry(struct DirHandle *dh, ULONG no, struct DirEntry *de)
     return ReadDirEntry(dh, no, de, NULL);
 }
 
+static struct ListedName *ListedNameSlot(struct ListedName *names, ULONG limit,
+                                          struct ListedName name)
+{
+    ULONG hash = (ULONG)name.reference ^ (ULONG)(name.reference >> 32) ^
+                 (ULONG)name.instance * 2654435761u ^ (ULONG)(name.instance >> 32);
+    ULONG slot = (hash ^ (hash >> 16)) & (limit - 1);
+
+    while (names[slot].reference &&
+           (names[slot].reference != name.reference || names[slot].instance != name.instance))
+        slot = (slot + 1) & (limit - 1);
+    return names + slot;
+}
+
+static LONG TrackListedName(struct DirHandle *dir, const struct DirEntry *entry, BOOL *seen)
+{
+    UQUAD record = entry->entry->mftrec_no;
+
+    *seen = FALSE;
+    if (!(entry->entrytype & ATTR_DIRECTORY) && NTFSGet16(entry->entry->buf + 18) > 1) {
+        struct ListedName name = { .reference = record | ((UQUAD)entry->entry->indexed_sequence << 48) };
+        struct ListedName *slot;
+
+        if (!name.reference || !GetIndexNameInstance(dir, entry, &name.instance))
+            return 0;
+        if (dir->listed_name_limit) {
+            slot = ListedNameSlot(dir->listed_names, dir->listed_name_limit, name);
+            if (slot->reference) {
+                *seen = TRUE;
+                return 0;
+            }
+        }
+        if (dir->listed_name_count >= dir->listed_name_limit / 2) {
+            ULONG limit = dir->listed_name_limit ? 2 * dir->listed_name_limit : 8, i;
+            struct ListedName *names;
+
+            if (limit <= dir->listed_name_limit || limit > UINT32_MAX / sizeof(*names))
+                return ERROR_NO_FREE_STORE;
+            names = AllocVec(limit * sizeof(*names), MEMF_CLEAR);
+            if (!names)
+                return ERROR_NO_FREE_STORE;
+            for (i = 0; i < dir->listed_name_limit; ++i) {
+                struct ListedName previous = dir->listed_names[i];
+
+                if (previous.reference)
+                    *ListedNameSlot(names, limit, previous) = previous;
+            }
+            FreeVec(dir->listed_names);
+            dir->listed_names = names;
+            dir->listed_name_limit = limit;
+        }
+        *ListedNameSlot(dir->listed_names, dir->listed_name_limit, name) = name;
+        ++dir->listed_name_count;
+    } else if (record / 8 < dir->listed_bytes) {
+        UBYTE bit = 1u << (record % 8);
+
+        *seen = (dir->listed_records[record / 8] & bit) != 0;
+        dir->listed_records[record / 8] |= bit;
+    }
+    return 0;
+}
+
 LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
 {
     LONG err;
@@ -458,15 +530,13 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
         D(bug("[NTFS] %s: returning entry #%u\n", __func__, dh->cur_no));
 
         if (skipsys && dh->listed_records) {
-            UQUAD record = de->entry->mftrec_no;
-            UQUAD byte = record / 8;
-            UBYTE bit = 1u << (record % 8);
+            BOOL seen;
 
-            if (byte < dh->listed_bytes) {
-                if (dh->listing_reordered && (dh->listed_records[byte] & bit))
-                    continue;
-                dh->listed_records[byte] |= bit;
-            }
+            err = TrackListedName(dh, de, &seen);
+            if (err)
+                return err;
+            if (dh->listing_reordered && seen)
+                continue;
         }
         return 0;
     }
