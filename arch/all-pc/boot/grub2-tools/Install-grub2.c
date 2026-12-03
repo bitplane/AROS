@@ -432,36 +432,33 @@ BOOL isvalidFileSystem(struct Volume * volume, CONST_STRPTR device,
 
     D(bug("[install] isvalidFileSystem(0x%p, %s, %d)\n", volume, device, unit));
 
+    if (owned_ntfs && volume->SizeBlock != 128)
+        return FALSE;
     if (readBlock(volume, 0, volume->blockbuffer, 512))
     {
         Printf("Read Error\n");
         return FALSE;
     }
 
-    if (owned_ntfs && !memcmp((UBYTE *)volume->blockbuffer + 3, "NTFS    ", 8))
+    if (owned_ntfs) {
+        if (memcmp((UBYTE *)volume->blockbuffer + 3, "NTFS    ", 8))
+            return FALSE;
         dos_id = ID_AROS_NTFS_DISK;
-    else
+    } else {
         dos_id = AROS_BE2LONG(volume->blockbuffer[0]);
-
-    if (dos_id != ID_AROS_NTFS_DISK && !isKnownFs(dos_id))
-    {
-        /* first block has no DOS\x so we don't have RDB for sure */
+        if (!isKnownFs(dos_id)) {
+            /* Some FFS disks carry their type identifier on the second block. */
             volume->flags &= ~VF_IS_RDB;
-            if (readBlock(volume, 1, volume->blockbuffer, 512))
-            {
+            if (readBlock(volume, 1, volume->blockbuffer, 512)) {
                 Printf("Read Error\n");
                 return FALSE;
             }
-
             dos_id = AROS_BE2LONG(volume->blockbuffer[0]);
-
             if (!isKnownFs(dos_id))
                 return FALSE;
-        else
-            volume->dos_id = dos_id;
+        }
     }
-    else
-        volume->dos_id = dos_id;
+    volume->dos_id = dos_id;
 
     volume->partnum = -1;
     volume->subpartnum = 0xff;
@@ -1470,11 +1467,18 @@ static ULONG EmbedCoreImage(CONST_STRPTR path, struct Volume *boot, const struct
     struct BlockNode *blocks;
     struct IOStdReq *io = &boot->iotd->iotd_Req;
 
-    if (core->unitnum != boot->unitnum || boot->startblock || boot->SizeBlock != 128 ||
-        boot->flags & VF_IS_TRACKDISK || first < 2 || last < first ||
-        last >= boot->countblock ||
+    if (core->unitnum != boot->unitnum || boot->startblock ||
+        boot->SizeBlock != 128 || (boot->flags & VF_IS_TRACKDISK)) {
+        Printf("Install the NTFS BIOS loader to the system disk with 512-byte sectors.\n");
+        return 0;
+    }
+    if (!first) {
+        Printf("The system disk has no GPT BIOS Boot Partition.\n");
+        return 0;
+    }
+    if (first < 2 || last < first || last >= boot->countblock ||
         (boot->writecmd == CMD_WRITE && last >= (1ULL << 23))) {
-        Printf("NTFS boot requires a GPT BIOS Boot Partition on the system disk.\n");
+        Printf("The GPT BIOS Boot Partition is outside the disk device's writable range.\n");
         return 0;
     }
 
@@ -1545,6 +1549,7 @@ BOOL installGrubFiles(struct Volume *coreimgvol,        /* core.img volume */
             !AddPart(bootimgpath, CORE_IMG_FILE_NAME, sizeof(bootimgpath)))
             return FALSE;
         block = EmbedCoreImage(bootimgpath, bootimgvol, coreimgvol);
+        bootimgpath[0] = '\0';
     }
     else {
         /* Flush GRUB volume's cache before using its physical block list. */
