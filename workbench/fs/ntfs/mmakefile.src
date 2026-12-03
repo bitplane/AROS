@@ -2,8 +2,6 @@ include $(SRCDIR)/config/aros.cfg
 
 #MM- workbench-fs-complete : workbench-fs-ntfs workbench-fs-ntfs-volume
 
-#MM workbench-fs-ntfs : workbench-libs-uuid-includes
-
 USER_LDFLAGS := -static
 
 FILES := startup main disk cache packet ntfs ntfs_record ntfs_format journal ops lock direntry charset names timer notify support
