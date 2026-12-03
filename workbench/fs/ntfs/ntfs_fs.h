@@ -225,6 +225,15 @@ struct DataRun {
     UQUAD clusters;
 };
 
+struct NTFSCompressionCache {
+    UQUAD record;
+    UQUAD vcn;
+    UWORD sequence;
+    UWORD instance;
+    BOOL valid;
+    UBYTE data[];
+};
+
 struct FSData {
     struct Node			node;
     struct DosList		*doslist;
@@ -279,6 +288,7 @@ struct FSData {
 
     UQUAD			total_sectors;
     UQUAD			used_sectors;
+    struct NTFSCompressionCache *compressed;
 };
 
 struct Globals {

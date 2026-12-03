@@ -5012,8 +5012,10 @@ static LONG ReadCompressedAttribute(struct NTFSMFTAttr *at, const struct MFTAttr
 {
     struct FSData *volume = at->mft->data;
     ULONG bytes = NTFS_COMPRESSION_CLUSTERS * volume->clustersize;
-    UQUAD initial_vcn = run->next_vcn;
-    UBYTE *storage, *unit;
+    UQUAD initial_vcn = run->next_vcn, record = at->mft->mftrec_no;
+    UWORD sequence = 0, instance = AROS_LE2WORD(attr->instance);
+    struct NTFSCompressionCache *cache = NULL;
+    UBYTE *storage = NULL, *unit;
     LONG err = 0;
 
     if (AROS_LE2LONG(attr->type) != AT_DATA ||
@@ -5021,10 +5023,20 @@ static LONG ReadCompressedAttribute(struct NTFSMFTAttr *at, const struct MFTAttr
         volume->clustersize > LZNT1_CHUNK_BYTES || bytes < LZNT1_CHUNK_BYTES ||
         (at->flags & AF_GPOS) || run->next_vcn % NTFS_COMPRESSION_CLUSTERS)
         return ERROR_NOT_IMPLEMENTED;
-    storage = AllocVec(2 * bytes, MEMF_ANY);
-    if (!storage)
-        return ERROR_NO_FREE_STORE;
-    unit = storage + bytes;
+    if (!(at->flags & AF_ALST) && at->mft->buf) {
+        sequence = NTFSGet16(at->mft->buf + 16);
+        if (!volume->compressed)
+            volume->compressed = AllocVec(sizeof(*cache) + bytes, MEMF_CLEAR);
+        cache = volume->compressed;
+    }
+    if (cache) {
+        unit = cache->data;
+    } else {
+        storage = AllocVec(2 * bytes, MEMF_ANY);
+        if (!storage)
+            return ERROR_NO_FREE_STORE;
+        unit = storage + bytes;
+    }
     while (len) {
         ULONG offset = ofs % bytes, copy = bytes - offset;
         UQUAD vcn = (ofs / bytes) * NTFS_COMPRESSION_CLUSTERS;
@@ -5035,9 +5047,28 @@ static LONG ReadCompressedAttribute(struct NTFSMFTAttr *at, const struct MFTAttr
             err = ERROR_OBJECT_WRONG_TYPE;
             break;
         }
-        err = ReadCompressedUnit(volume, run, vcn, storage, unit);
-        if (err)
-            break;
+        if (!cache || !cache->valid || cache->record != record || cache->vcn != vcn ||
+            cache->sequence != sequence || cache->instance != instance) {
+            if (!storage) {
+                storage = AllocVec(bytes, MEMF_ANY);
+                if (!storage) {
+                    err = ERROR_NO_FREE_STORE;
+                    break;
+                }
+            }
+            if (cache)
+                cache->valid = FALSE;
+            err = ReadCompressedUnit(volume, run, vcn, storage, unit);
+            if (err)
+                break;
+            if (cache) {
+                cache->record = record;
+                cache->vcn = vcn;
+                cache->sequence = sequence;
+                cache->instance = instance;
+                cache->valid = TRUE;
+            }
+        }
         memcpy(dest, unit + offset, copy);
         dest += copy;
         len -= copy;
@@ -6096,6 +6127,8 @@ void FreeBootSector(struct FSData *fs_data)
 
     D(bug("[NTFS] %s: removing NTFSBootsector from memory\n", __func__));
 
+    FreeVec(fs_data->compressed);
+    fs_data->compressed = NULL;
     FreeVec(fs_data->journal_mft_runs);
     fs_data->journal_mft_runs = NULL;
     fs_data->journal_mft_run_count = 0;
