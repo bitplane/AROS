@@ -255,6 +255,29 @@ void ProcessPackets(void)
             break;
         }
 
+        case ACTION_FH_FROM_LOCK: {
+            struct FileHandle *fh = BADDR(pkt->dp_Arg1);
+            struct ExtFileLock *lock = BADDR(pkt->dp_Arg2);
+
+            if (!fh || !lock) {
+                err = ERROR_REQUIRED_ARG_MISSING;
+                break;
+            }
+            if ((err = TestLock(lock)))
+                break;
+            if (lock->gl->attr & ATTR_DIRECTORY) {
+                err = ERROR_OBJECT_WRONG_TYPE;
+                break;
+            }
+
+            lock->can_overwrite = (lock->data->timestamps && lock->data->journal_units == NTFS_JOURNAL_UNITS) ||
+                (lock->data->overwrite && lock->fl_Access == EXCLUSIVE_LOCK);
+            fh->fh_Arg1 = pkt->dp_Arg2;
+            fh->fh_Port = DOSFALSE;
+            res = DOSTRUE;
+            break;
+        }
+
         case ACTION_FINDINPUT:
         case ACTION_FINDOUTPUT:
         case ACTION_FINDUPDATE: {
