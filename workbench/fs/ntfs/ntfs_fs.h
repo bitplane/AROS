@@ -221,6 +221,8 @@ struct FSData {
     UQUAD                       journal_serial;
     UQUAD                       journal_home[JOURNAL_PAGES];
     UQUAD                       journal_limit[JOURNAL_PAGES];  /* Exclusive sector limits in v5 */
+    UQUAD                       journal_data_first;
+    UQUAD                       journal_mirror;
     ULONG                       journal_units;
     BOOL                        timestamps;
     BOOL                        journal_failed;

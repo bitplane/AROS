@@ -571,6 +571,29 @@ ULONG AccessJournalBlock(struct FSData *volume, BOOL write, UQUAD sector, UBYTE 
     return TransferDisk(volume, write, sector, NTFS_JOURNAL_SECTORS, data);
 }
 
+BOOL JournalDataCluster(const struct FSData *volume, UQUAD lcn)
+{
+    return volume->journal_data_first && lcn >= volume->journal_data_first &&
+        lcn < volume->total_sectors / NTFS_JOURNAL_SECTORS && lcn != volume->journal_mirror;
+}
+
+ULONG WriteJournalDataCluster(struct FSData *volume, UQUAD lcn, UBYTE *data)
+{
+    UQUAD sector;
+    ULONG error;
+
+    if (volume != glob->data || !volume->timestamps ||
+        volume->journal_units != NTFS_JOURNAL_UNITS || !SameWriteMedia(volume))
+        return TDERR_DiskChanged;
+    if (!JournalDataCluster(volume, lcn))
+        return IOERR_BADADDRESS;
+    sector = lcn * NTFS_JOURNAL_SECTORS;
+    error = TransferDisk(volume, TRUE, sector, NTFS_JOURNAL_SECTORS, data);
+    if (!error)
+        Cache_RefreshSectors(volume->cache, sector, NTFS_JOURNAL_SECTORS, data);
+    return error;
+}
+
 BOOL FlushJournalDevice(struct FSData *volume)
 {
     struct IOStdReq *io = &glob->diskioreq->iotd_Req;
