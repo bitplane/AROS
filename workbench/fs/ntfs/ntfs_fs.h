@@ -263,6 +263,7 @@ struct FSData {
     ULONG			idx_size;
     ULONG			mft_size;
     UQUAD			mft_start;
+    UQUAD                       mft_mirror_sector;
 
     UQUAD                       serial;
 

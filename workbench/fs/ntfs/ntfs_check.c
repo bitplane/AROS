@@ -410,7 +410,8 @@ static int LoadMetadata(struct Image *image)
     if (!FindAttr(record, AT_BITMAP, "", &a) || a.size < BitmapBytes(image->records))
         return 0;
     if (image->journal_units >= NTFS_JOURNAL_V4_UNITS &&
-        (!a.nonresident || !WalkRuns(image, &a, 0, NULL, &stream) || stream.clusters != 1))
+        (!a.nonresident || !WalkRuns(image, &a, 0, NULL, &stream) ||
+         (image->journal_units == NTFS_JOURNAL_V4_UNITS && stream.clusters != 1)))
         return 0;
     image->files = LoadStream(image, &a, BitmapBytes(IMAGE_MAX_RECORDS));
     if (!image->files)

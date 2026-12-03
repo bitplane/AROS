@@ -393,14 +393,20 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
 
     D(bug("[NTFS] %s: looking for next entry after #%ld\n", __func__, dh->cur_no));
 
-    if (skipsys && !dh->listed_records && volume->timestamps &&
-        volume->journal_units == NTFS_JOURNAL_UNITS) {
-        UQUAD records = volume->journal_mft_records;
+    if (skipsys && volume->timestamps && volume->journal_units == NTFS_JOURNAL_UNITS) {
+        ULONG bytes = (volume->journal_mft_records + 7) / 8;
 
-        dh->listed_bytes = (records + 7) / 8;
-        dh->listed_records = AllocVec(dh->listed_bytes, MEMF_CLEAR);
-        if (!dh->listed_records)
-            return ERROR_NO_FREE_STORE;
+        if (bytes > dh->listed_bytes) {
+            UBYTE *listed = AllocVec(bytes, MEMF_CLEAR);
+
+            if (!listed)
+                return ERROR_NO_FREE_STORE;
+            if (dh->listed_records)
+                memcpy(listed, dh->listed_records, dh->listed_bytes);
+            FreeVec(dh->listed_records);
+            dh->listed_records = listed;
+            dh->listed_bytes = bytes;
+        }
     }
 
     while ((err = GetDirEntry(dh, dh->cur_no + 1, de)) == 0) {

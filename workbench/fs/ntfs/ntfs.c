@@ -558,7 +558,8 @@ static struct DataRun *LoadJournalMFT(struct FSData *volume, struct JournalRun *
     clusters = bytes / NTFS_JOURNAL_BYTES;
     offset = AROS_LE2WORD(data->data.non_resident.mapping_pairs_offset);
     length = AROS_LE2LONG(data->length);
-    if (clusters > limit || AROS_LE2QUAD(data->data.non_resident.highest_vcn) != clusters - 1 ||
+    if ((bytes >> 10) > NTFS_PROFILE_MAX_MFT_RECORDS ||
+        clusters > limit || AROS_LE2QUAD(data->data.non_resident.highest_vcn) != clusters - 1 ||
         offset >= length)
         return NULL;
 
@@ -640,7 +641,12 @@ BOOL JournalMFTPage(const struct FSData *volume, UQUAD sector, UQUAD *number)
 /* The first run is already excluded by journal_data_first. */
 BOOL JournalMFTExtentOverlap(const struct FSData *volume, UQUAD lcn, UQUAD clusters)
 {
+    UQUAD first = volume->journal_home[JOURNAL_MFT_BITMAP] / NTFS_JOURNAL_SECTORS;
+    UQUAD end = volume->journal_limit[JOURNAL_MFT_BITMAP] / NTFS_JOURNAL_SECTORS;
     ULONG i;
+
+    if (lcn < end && first < lcn + clusters)
+        return TRUE;
 
     for (i = 1; i < volume->journal_mft_run_count; ++i) {
         const struct DataRun *part = &volume->journal_mft_runs[i];
@@ -734,7 +740,8 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
         return FALSE;
     }
     if (!JournalRun(&volume->mft, AT_BITMAP, "", &mft_bitmap) ||
-        mft_bitmap.size < ((mft.size >> 10) + 7) / 8 || mft_bitmap.sectors != NTFS_JOURNAL_SECTORS ||
+        mft_bitmap.size < ((mft.size >> 10) + 7) / 8 ||
+        (volume->journal_units == NTFS_JOURNAL_V4_UNITS && mft_bitmap.sectors != NTFS_JOURNAL_SECTORS) ||
         !JournalRecordRun(volume, MFT_REC_MFTMIRR, AT_DATA, "", &mirror) ||
         mirror.size != NTFS_JOURNAL_BYTES ||
         !JournalRecordRun(volume, MFT_REC_BITMAP, AT_DATA, "", &volume_bitmap) ||
@@ -816,14 +823,13 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
         }
         if (mft.sector + mft.sectors > end)
             end = mft.sector + mft.sectors;
-        if (mft_bitmap.sector + mft_bitmap.sectors > end)
-            end = mft_bitmap.sector + mft_bitmap.sectors;
         for (i = 1; i < mft_run_count; ++i) {
             UQUAD start = mft_runs[i].lcn * NTFS_JOURNAL_SECTORS;
             UQUAD stop = start + mft_runs[i].clusters * NTFS_JOURNAL_SECTORS;
 
             if (start < end || (mirror.sector >= start && mirror.sector < stop) ||
-                (index.sector >= start && index.sector < stop))
+                (index.sector >= start && index.sector < stop) ||
+                (start < mft_bitmap.sector + mft_bitmap.sectors && mft_bitmap.sector < stop))
                 goto fail;
         }
         volume->journal_data_first = end / NTFS_JOURNAL_SECTORS;
@@ -2983,6 +2989,333 @@ static LONG ReadSplitLeafInsertion(const struct DirectoryGrowth *growth, ULONG d
     return 0;
 }
 
+#define MFT_BITMAP_RECORDS (NTFS_JOURNAL_BYTES * 8u)
+
+static LONG ReadMountMFT(struct FSData *, UQUAD sector);
+
+static LONG RefreshJournalMFT(struct FSData *volume)
+{
+    struct NTFSMFTEntry old = volume->mft;
+    ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT;
+    UBYTE *buffer = AllocMem(bytes, MEMF_ANY);
+    LONG err;
+
+    if (!buffer)
+        return ERROR_NO_FREE_STORE;
+    memset(&volume->mft, 0, sizeof(volume->mft));
+    volume->mft.buf = buffer;
+    err = ReadMountMFT(volume, volume->mft_start);
+    if (!err && !JournalHomePages(volume, volume->journal_home[JOURNAL_MFT]))
+        err = ERROR_OBJECT_WRONG_TYPE;
+    if (err) {
+        FreeMFTAttrib(&volume->mft.attr);
+        FreeMem(buffer, bytes);
+        volume->mft = old;
+    } else {
+        FreeMFTAttrib(&old.attr);
+        FreeMem(old.buf, bytes);
+    }
+    return err;
+}
+
+static UQUAD MFTBitmapSector(const struct FSData *volume, ULONG record)
+{
+    return volume->journal_home[JOURNAL_MFT_BITMAP] +
+        (UQUAD)(record / MFT_BITMAP_RECORDS) * NTFS_JOURNAL_SECTORS;
+}
+
+static LONG FindMFTRecord(struct FSData *volume, struct JournalImages *bitmap, ULONG *number)
+{
+    ULONG id = (volume->journal_home[JOURNAL_MFT] - volume->mft_start) / volume->mft_size;
+
+    while (id < volume->journal_mft_records) {
+        ULONG page_end = (id / MFT_BITMAP_RECORDS + 1) * MFT_BITMAP_RECORDS;
+
+        if (page_end > volume->journal_mft_records)
+            page_end = volume->journal_mft_records;
+        bitmap->sector = MFTBitmapSector(volume, id);
+        if (AccessJournalBlock(volume, FALSE, bitmap->sector, bitmap->before))
+            return ERROR_UNKNOWN;
+        while (id < page_end) {
+            ULONG bit = id % MFT_BITMAP_RECORDS;
+
+            if (!(bit % 8) && bitmap->before[bit / 8] == 0xff) {
+                id += 8;
+                continue;
+            }
+            if (!ClusterAllocated(bitmap->before, bit)) {
+                *number = id;
+                return 0;
+            }
+            ++id;
+        }
+    }
+    return ERROR_DISK_FULL;
+}
+
+static LONG ReserveMFTRun(struct VolumeBitmap *bitmap, UQUAD cursor, ULONG wanted,
+                          BOOL contiguous, struct DataRun *run)
+{
+    struct FSData *volume = bitmap->volume;
+    LONG err;
+
+    for (;;) {
+        ULONG length, i;
+
+        err = FindFreeVolumeCluster(bitmap, &cursor, &run->lcn);
+        if (err)
+            return err;
+        for (length = 1; length < wanted && JournalDataCluster(volume, cursor); ++length, ++cursor) {
+            BOOL used;
+
+            err = VolumeClusterUsed(bitmap, cursor, &used);
+            if (err)
+                return err;
+            if (used)
+                break;
+        }
+        if (contiguous && length < wanted)
+            continue;
+        for (i = 0; i < length; ++i) {
+            err = ChangeVolumeCluster(bitmap, run->lcn + i, TRUE);
+            if (err)
+                return err;
+        }
+        run->clusters = length;
+        return 0;
+    }
+}
+
+static void InitWritableMFTRecord(UBYTE *record, ULONG bytes, ULONG number)
+{
+    memset(record, 0, bytes);
+    memcpy(record, "FILE", 4);
+    NTFSPut16(record + 4, 48);
+    NTFSPut16(record + 6, 3);
+    NTFSPut16(record + 20, 56);
+    NTFSPut32(record + 24, 64);
+    NTFSPut32(record + 28, bytes);
+    NTFSPut32(record + 44, number);
+    NTFSPut32(record + 56, 0xffffffffUL);
+}
+
+static LONG StoreMFTStream(struct NTFSMFTEntry *mft, ULONG type, const struct DataPlan *plan,
+                           UQUAD clusters, UQUAD bytes, UBYTE *scratch)
+{
+    UBYTE *record = mft->buf, *attr = (UBYTE *)JournalAttribute(mft, type, "");
+    ULONG used = NTFSGet32(record + 24);
+    ULONG record_bytes = mft->data->mft_size << SECTORSIZE_SHIFT;
+    ULONG old_length, offset, capacity, pairs, length, tail;
+
+    if (!attr || attr[8] != ATTR_NONRESIDENT_FORM || !clusters)
+        return ERROR_OBJECT_WRONG_TYPE;
+    old_length = NTFSGet32(attr + 4);
+    offset = NTFSGet16(attr + 32);
+    capacity = (record_bytes - used + old_length) & ~7u;
+    if (offset >= capacity)
+        return ERROR_OBJECT_WRONG_TYPE;
+    pairs = StoreDataRuns(scratch, capacity - offset, plan);
+    if (!pairs)
+        return ERROR_OBJECT_TOO_LARGE;
+    length = (offset + pairs + 7u) & ~7u;
+    tail = used - (attr - record) - old_length;
+    memmove(attr + length, attr + old_length, tail);
+    memset(attr + offset, 0, length - offset);
+    memcpy(attr + offset, scratch, pairs);
+    NTFSPut32(record + 24, used - old_length + length);
+    NTFSPut32(attr + 4, length);
+    NTFSPut64(attr + 24, clusters - 1);
+    NTFSPut64(attr + 40, clusters * NTFS_JOURNAL_BYTES);
+    NTFSPut64(attr + 48, bytes);
+    NTFSPut64(attr + 56, bytes);
+    return 0;
+}
+
+static void ClearUnusedMFTBits(UBYTE *block, ULONG page, ULONG records)
+{
+    ULONG first = page * MFT_BITMAP_RECORDS, used;
+
+    if (records >= first + MFT_BITMAP_RECORDS)
+        return;
+    used = records > first ? records - first : 0;
+    if (used % 8)
+        block[used / 8] &= (1u << (used % 8)) - 1;
+    used = (used + 7) / 8;
+    memset(block + used, 0, NTFS_JOURNAL_BYTES - used);
+}
+
+/* Publish the additional records before attempting the create that needs
+ * them. Until commit, every new page still belongs to free space.
+ */
+static LONG GrowJournalMFT(struct FSData *volume)
+{
+    const ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT;
+    const ULONG per_cluster = NTFS_JOURNAL_BYTES / bytes;
+    const ULONG old_records = volume->journal_mft_records;
+    const ULONG old_pages = (volume->journal_limit[JOURNAL_MFT_BITMAP] - MFTBitmapSector(volume, 0)) /
+        NTFS_JOURNAL_SECTORS;
+    struct JournalImages images[NTFS_JOURNAL_SLOTS] = {0};
+    struct VolumeBitmap bitmap = { .volume = volume, .images = images };
+    struct NTFSMFTEntry mft = { .data = volume };
+    struct DataRun extent, bitmap_run;
+    struct DataPlan data = {0}, bitmap_data = { .next = &bitmap_run, .next_count = 1 };
+    UBYTE *storage, *scratch, *record, *filename;
+    UQUAD preferred, free_clusters;
+    ULONG i, j, wanted, records, bitmap_bytes, pages, mask = 3;
+    LONG err;
+
+    if (old_records >= NTFS_PROFILE_MAX_MFT_RECORDS)
+        return ERROR_OBJECT_TOO_LARGE;
+    if (!JournalPageFits(volume, JOURNAL_MFT_HEADER, volume->mft_start))
+        return ERROR_NOT_IMPLEMENTED;
+    storage = AllocVec(9 * NTFS_JOURNAL_BYTES + bytes, MEMF_ANY);
+    if (!storage)
+        return ERROR_NO_FREE_STORE;
+    scratch = storage + 8 * NTFS_JOURNAL_BYTES;
+    record = scratch + NTFS_JOURNAL_BYTES;
+    mft.buf = record;
+    for (i = 0; i < 4; ++i) {
+        images[i].before = storage + 2 * i * NTFS_JOURNAL_BYTES;
+        images[i].after = images[i].before + NTFS_JOURNAL_BYTES;
+    }
+    images[0].kind = JOURNAL_MFT_HEADER;
+    images[0].sector = volume->mft_start;
+    images[1].kind = JOURNAL_MFT_MIRROR;
+    images[1].sector = volume->mft_mirror_sector;
+
+    wanted = (NTFS_PROFILE_MAX_MFT_RECORDS - old_records) / per_cluster;
+    if (wanted > 32)
+        wanted = 32;
+    free_clusters = volume->used_sectors < volume->total_sectors ?
+        (volume->total_sectors - volume->used_sectors) / NTFS_JOURNAL_SECTORS : 0;
+    /* Keep room for the index edit that follows the table extension. */
+    if (wanted > 1 && free_clusters / 4 < wanted)
+        wanted = free_clusters < 4 ? 1 : free_clusters / 4;
+    i = volume->journal_mft_run_count - 1;
+    preferred = volume->journal_mft_runs[i].lcn + volume->journal_mft_runs[i].clusters;
+    err = ReserveMFTRun(&bitmap, preferred, wanted, FALSE, &extent);
+    if (err == ERROR_DISK_FULL)
+        err = ReserveMFTRun(&bitmap, volume->journal_data_first, wanted, FALSE, &extent);
+    if (err)
+        goto done;
+    records = old_records + extent.clusters * per_cluster;
+    bitmap_bytes = (((records + 7) / 8) + 7u) & ~7u;
+    pages = (bitmap_bytes + NTFS_JOURNAL_BYTES - 1) / NTFS_JOURNAL_BYTES;
+    bitmap_run.lcn = MFTBitmapSector(volume, 0) / NTFS_JOURNAL_SECTORS;
+    bitmap_run.clusters = old_pages;
+    if (pages > old_pages) {
+        err = ReserveMFTRun(&bitmap, volume->journal_data_first, pages, TRUE, &bitmap_run);
+        if (err)
+            goto done;
+        for (i = 0; i < old_pages; ++i) {
+            err = ChangeVolumeCluster(&bitmap, MFTBitmapSector(volume, 0) / NTFS_JOURNAL_SECTORS + i, FALSE);
+            if (err)
+                goto done;
+        }
+    }
+
+    data.next_count = volume->journal_mft_run_count;
+    data.next_limit = data.next_count + 1;
+    data.next = AllocVec(data.next_limit * sizeof(*data.next), MEMF_ANY);
+    if (!data.next) {
+        err = ERROR_NO_FREE_STORE;
+        goto done;
+    }
+    memcpy(data.next, volume->journal_mft_runs, data.next_count * sizeof(*data.next));
+    if (!AppendDataRun(&data, extent.lcn, extent.clusters)) {
+        err = ERROR_OBJECT_TOO_LARGE;
+        goto done;
+    }
+
+    err = ERROR_UNKNOWN;
+    if (AccessDisk(volume, FALSE, images[0].sector, NTFS_JOURNAL_SECTORS, images[0].before) ||
+        AccessDisk(volume, FALSE, images[1].sector, NTFS_JOURNAL_SECTORS, images[1].before))
+        goto done;
+    memcpy(record, images[0].before, bytes);
+    if (NTFSRestoreRecord(record, bytes, "FILE") || memcmp(record, volume->mft.buf, bytes)) {
+        err = ERROR_OBJECT_WRONG_TYPE;
+        goto done;
+    }
+    err = StoreMFTStream(&mft, AT_DATA, &data, records / per_cluster, (UQUAD)records * bytes, scratch);
+    if (!err)
+        err = StoreMFTStream(&mft, AT_BITMAP, &bitmap_data, bitmap_run.clusters, bitmap_bytes, scratch);
+    if (err)
+        goto done;
+    filename = (UBYTE *)JournalAttribute(&mft, AT_FILENAME, "");
+    if (!filename || filename[8] != ATTR_RESIDENT_FORM || NTFSGet32(filename + 16) < NTFS_FILE_NAME_FIXED) {
+        err = ERROR_OBJECT_WRONG_TYPE;
+        goto done;
+    }
+    filename += NTFSGet16(filename + 20);
+    NTFSPut64(filename + 40, (UQUAD)records * bytes);
+    NTFSPut64(filename + 48, (UQUAD)records * bytes);
+    for (i = 0; i < 2; ++i)
+        memcpy(images[i].after, images[i].before, NTFS_JOURNAL_BYTES);
+    err = NTFSProtectRecord(record, images[0].after, bytes, "FILE");
+    if (err)
+        goto done;
+    memcpy(images[1].after, images[0].after, bytes);
+
+    err = ERROR_UNKNOWN;
+    if (pages > old_pages) {
+        for (i = 0; i < pages; ++i) {
+            if (i < old_pages) {
+                if (AccessJournalBlock(volume, FALSE, MFTBitmapSector(volume, i * MFT_BITMAP_RECORDS), scratch))
+                    goto done;
+            } else {
+                memset(scratch, 0, NTFS_JOURNAL_BYTES);
+            }
+            ClearUnusedMFTBits(scratch, i, old_records);
+            if (WriteJournalDataCluster(volume, bitmap_run.lcn + i, scratch))
+                goto done;
+        }
+    } else {
+        for (i = old_records / MFT_BITMAP_RECORDS, j = 2; i < pages; ++i, ++j) {
+            struct JournalImages *image = &images[j];
+
+            image->sector = MFTBitmapSector(volume, i * MFT_BITMAP_RECORDS);
+            image->kind = JOURNAL_MFT_BITMAP;
+            if (AccessJournalBlock(volume, FALSE, image->sector, image->before))
+                goto done;
+            memcpy(image->after, image->before, NTFS_JOURNAL_BYTES);
+            ClearUnusedMFTBits(image->after, i, old_records);
+            if (memcmp(image->before, image->after, NTFS_JOURNAL_BYTES))
+                mask |= 1u << j;
+        }
+    }
+
+    for (i = 0; i < extent.clusters; ++i) {
+        for (j = 0; j < per_cluster; ++j) {
+            InitWritableMFTRecord(record, bytes, old_records + i * per_cluster + j);
+            err = NTFSProtectRecord(record, scratch + j * bytes, bytes, "FILE");
+            if (err)
+                goto done;
+        }
+        err = ERROR_UNKNOWN;
+        if (WriteJournalDataCluster(volume, extent.lcn + i, scratch))
+            goto done;
+    }
+    if (!FlushJournalDevice(volume))
+        goto done;
+    StageVolumeBitmap(&bitmap, &mask);
+    err = CommitJournal(volume, images, mask);
+    if (!err) {
+        err = RefreshJournalMFT(volume);
+        if (err) {
+            volume->journal_failed = TRUE;
+            volume->timestamps = FALSE;
+        } else {
+            volume->used_sectors += (extent.clusters + bitmap_run.clusters - old_pages) * NTFS_JOURNAL_SECTORS;
+        }
+    }
+
+done:
+    ReleaseVolumeBitmap(&bitmap);
+    FreeVec(data.next);
+    FreeVec(storage);
+    return err;
+}
+
 LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
                         BOOL is_directory, struct ExtFileLock **result)
 {
@@ -2997,10 +3330,11 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     UQUAD now, home, directory, index_vcn;
     UBYTE filename[256], *storage, *record, *scratch, *index_header, *next, *key, *info;
     UBYTE *leaf_buffer = NULL;
-    ULONG bytes, key_size, position, ordinal, used, index_length, id, end, j;
+    ULONG bytes, key_size, position, ordinal, used, index_length, id, j;
     ULONG mask = (1u << JOURNAL_MFT) | (1u << JOURNAL_MFT_BITMAP);
     ULONG attributes = is_directory ? ATTR_DIRECTORY : ATTR_ARCHIVE;
     UWORD sequence, update;
+    BOOL grew_mft = FALSE;
     LONG err;
 
     if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS)
@@ -3035,6 +3369,7 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
 
     key_size = NTFS_FILE_NAME_FIXED + 2 * length;
     index_length = (16 + key_size + 7u) & ~7u;
+prepare_index:
     err = ReadWriteIndex(volume, directory, scratch, &index, &images[JOURNAL_ROOT_INDEX]);
     if (!err) {
         index_header = index.header;
@@ -3069,21 +3404,21 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     if (err)
         goto done;
 
-    err = ERROR_UNKNOWN;
-    if (AccessJournalBlock(volume, FALSE, images[JOURNAL_MFT_BITMAP].sector, images[JOURNAL_MFT_BITMAP].before))
-        goto done;
-    end = volume->journal_mft_records;
-    if (end > NTFS_JOURNAL_BYTES * 8)
-        end = NTFS_JOURNAL_BYTES * 8;
-    id = (images[JOURNAL_MFT].sector - volume->mft_start) / volume->mft_size;
-    for (; id < end; ++id)
-        if (!(images[JOURNAL_MFT_BITMAP].before[id / 8] & (1u << (id % 8))))
-            break;
-    if (id >= end) {
-        err = ERROR_DISK_FULL;
-        goto done;
+    err = FindMFTRecord(volume, &images[JOURNAL_MFT_BITMAP], &id);
+    if (err == ERROR_DISK_FULL && !grew_mft) {
+        err = GrowJournalMFT(volume);
+        if (!err) {
+            FreeVec(leaf_buffer);
+            leaf_buffer = NULL;
+            ReleaseDirectoryGrowth(growth);
+            growth = NULL;
+            index_vcn = directory == MFT_REC_ROOT ? 0 : ~(UQUAD)0;
+            grew_mft = TRUE;
+            goto prepare_index;
+        }
     }
-
+    if (err)
+        goto done;
     home = JournalMFTRecordSector(volume, id);
     images[JOURNAL_MFT].sector = home & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
     err = ERROR_UNKNOWN;
@@ -3099,18 +3434,12 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     update = NTFSGet16(record + NTFSGet16(record + 4));
     if (!sequence)
         sequence = 1;
-    memset(record, 0, bytes);
-    memcpy(record, "FILE", 4);
-    NTFSPut16(record + 4, 48);
-    NTFSPut16(record + 6, 3);
+    InitWritableMFTRecord(record, bytes, id);
     NTFSPut16(record + 16, sequence);
     NTFSPut16(record + 18, 1);
-    NTFSPut16(record + 20, 56);
     NTFSPut16(record + 22, FILERECORD_SEGMENT_IN_USE |
         (is_directory ? FILERECORD_NAME_INDEX_PRESENT : 0));
-    NTFSPut32(record + 28, bytes);
     NTFSPut16(record + 40, 4);
-    NTFSPut32(record + 44, id);
     NTFSPut16(record + 48, update);
     {
         UBYTE *attr = record + 56;
@@ -3179,7 +3508,7 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     if (err)
         goto done;
     memcpy(images[JOURNAL_MFT_BITMAP].after, images[JOURNAL_MFT_BITMAP].before, NTFS_JOURNAL_BYTES);
-    images[JOURNAL_MFT_BITMAP].after[id / 8] |= 1u << (id % 8);
+    SetClusterUsed(images[JOURNAL_MFT_BITMAP].after, id % MFT_BITMAP_RECORDS, TRUE);
 
     /* Reserve the open handle before publishing the directory entry. */
     err = ERROR_NO_FREE_STORE;
@@ -3334,7 +3663,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         return ERROR_DELETE_PROTECTED;
     parent_id = lock->gl->dir_cluster / volume->mft_size;
     id = entry->mftrec_no;
-    if (id == parent_id || id >= NTFS_JOURNAL_BYTES * 8)
+    if (id == parent_id || id >= volume->journal_mft_records)
         return ERROR_NOT_IMPLEMENTED;
     sector = JournalMFTRecordSector(volume, id);
     file_page->kind = JOURNAL_MFT;
@@ -3353,7 +3682,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     file_page->before = storage;
     file_page->after = storage + NTFS_JOURNAL_BYTES;
     mft_bitmap->kind = JOURNAL_MFT_BITMAP;
-    mft_bitmap->sector = volume->journal_home[JOURNAL_MFT_BITMAP];
+    mft_bitmap->sector = MFTBitmapSector(volume, id);
     mft_bitmap->before = storage + 2 * JOURNAL_MFT_BITMAP * NTFS_JOURNAL_BYTES;
     mft_bitmap->after = mft_bitmap->before + NTFS_JOURNAL_BYTES;
     images[JOURNAL_ROOT_INDEX].before = storage + 2 * JOURNAL_ROOT_INDEX * NTFS_JOURNAL_BYTES;
@@ -3413,7 +3742,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     err = ERROR_UNKNOWN;
     if (AccessJournalBlock(volume, FALSE, file_page->sector, file_page->before) ||
         AccessJournalBlock(volume, FALSE, mft_bitmap->sector, mft_bitmap->before) ||
-        !ClusterAllocated(mft_bitmap->before, id))
+        !ClusterAllocated(mft_bitmap->before, id % MFT_BITMAP_RECORDS))
         goto done;
     memcpy(file_page->after, file_page->before, NTFS_JOURNAL_BYTES);
     target = file_page->after + ((sector - file_page->sector) << SECTORSIZE_SHIFT);
@@ -3455,7 +3784,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         goto done;
     }
     memcpy(mft_bitmap->after, mft_bitmap->before, NTFS_JOURNAL_BYTES);
-    SetClusterUsed(mft_bitmap->after, id, FALSE);
+    SetClusterUsed(mft_bitmap->after, id % MFT_BITMAP_RECORDS, FALSE);
     StageVolumeBitmap(&bitmap, &mask);
     err = CommitJournal(volume, images, mask);
     if (!err) {
@@ -4739,14 +5068,34 @@ LONG NTFSPartitionRange(struct FSData *fs_data, UQUAD *count)
     return 0;
 }
 
+static LONG ReadMountMFT(struct FSData *volume, UQUAD sector)
+{
+    ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT;
+    LONG err;
+
+    FreeMFTAttrib(&volume->mft.attr);
+    memset(&volume->mft.attr, 0, sizeof(volume->mft.attr));
+    err = AccessDisk(volume, FALSE, sector, volume->mft_size, volume->mft.buf);
+    if (!err)
+        err = NTFSRestoreRecord(volume->mft.buf, bytes, "FILE");
+    if (err)
+        return err;
+    if (!ValidateMFTRecord((struct MFTRecordEntry *)volume->mft.buf, bytes))
+        return ERROR_OBJECT_WRONG_TYPE;
+    volume->mft.data = volume;
+    if (!MapMFTAttrib(&volume->mft.attr, &volume->mft, AT_DATA))
+        return ERROR_OBJECT_WRONG_TYPE;
+    return 0;
+}
+
 LONG ReadBootSector(struct FSData *fs_data )
 {
     LONG err;
     ULONG bsize = 1UL << SECTORSIZE_SHIFT;
-    UQUAD partition_sectors;
+    UQUAD partition_sectors, mirror_lcn;
     struct NTFSBootSector *boot;
     UQUAD volserial;
-    BOOL invalid = FALSE;
+    BOOL invalid = FALSE, using_mirror = FALSE;
     BOOL clean_volume = FALSE, hibernation_file = FALSE;
     struct JournalReplay replay = {0};
     int i;
@@ -4851,6 +5200,11 @@ LONG ReadBootSector(struct FSData *fs_data )
 
     D(bug("[NTFS] %s:\tMFTStart = %ld\n", __func__, fs_data->mft_start));
 
+    mirror_lcn = AROS_LE2QUAD(boot->mftmirr_lcn);
+    if (mirror_lcn && mirror_lcn != AROS_LE2QUAD(boot->mft_lcn) &&
+        mirror_lcn < fs_data->total_sectors / fs_data->cluster_sectors)
+        fs_data->mft_mirror_sector = mirror_lcn * fs_data->cluster_sectors;
+
     volserial = AROS_LE2QUAD(boot->volume_serial_number);
     fs_data->cache = Cache_CreateCache(fs_data, 64, 64);
     if (fs_data->cache == NULL) {
@@ -4869,69 +5223,23 @@ LONG ReadBootSector(struct FSData *fs_data )
 
     fs_data->serial = volserial;
 
-    for (i = 0; i < fs_data->mft_size; i++) {
-        if ((fs_data->mft.cblock = Cache_GetBlock(fs_data->cache, fs_data->mft_start + i, &fs_data->mft.cbuf)) == NULL) {
-            err = IoErr();
-            D(bug("[NTFS] %s: failed to read MFT (error:%ld)\n", __func__, err));
-            goto cleanup;
-        }
-        CopyMem(fs_data->mft.cbuf, fs_data->mft.buf + (i * fs_data->sectorsize), fs_data->sectorsize);
-        Cache_FreeBlock(fs_data->cache, fs_data->mft.cblock);
-        fs_data->mft.cblock = NULL;
+    err = ReadMountMFT(fs_data, fs_data->mft_start);
+    if (err && fs_data->timestamps && fs_data->mft_mirror_sector &&
+        fs_data->mft_size == 2 && fs_data->cluster_sectors == NTFS_JOURNAL_SECTORS) {
+        err = ReadMountMFT(fs_data, fs_data->mft_mirror_sector);
+        using_mirror = !err;
     }
-
-#if defined(DEBUG_MFT)
-    D(
-        int dumpx;
-
-        bug("[NTFS] %s: MFTRecord Dump -:\n", __func__);
-        bug("[NTFS] %s: MFTRecord buf @ 0x%p, size %d x %d", __func__, fs_data->mft.buf, fs_data->mft_size, fs_data->sectorsize);
-
-    for (dumpx = 0; dumpx < (fs_data->mft_size * fs_data->sectorsize) ; dumpx ++) {
-    if ((dumpx%16) == 0) {
-            bug("\n[NTFS] %s:\t%03x:", __func__, dumpx);
-        }
-        bug(" %02x", ((UBYTE*)fs_data->mft.buf)[dumpx]);
-    }
-    bug("\n");
-    )
-#endif
-
-    fs_data->mft.data = fs_data;
-    if ((err = NTFSRestoreRecord(fs_data->mft.buf, fs_data->mft_size << SECTORSIZE_SHIFT, "FILE")) != 0) {
+    if (err)
         goto cleanup;
-    }
-
-#if defined(DEBUG_MFT)
-    D(
-        bug("[NTFS] %s: MFTRecord Dump (Post Processing) -:\n", __func__);
-        bug("[NTFS] %s: MFTRecord buf @ 0x%p, size %d x %d", __func__, fs_data->mft.buf, fs_data->mft_size, fs_data->sectorsize);
-
-    for (dumpx = 0; dumpx < (fs_data->mft_size * fs_data->sectorsize) ; dumpx ++) {
-    if ((dumpx%16) == 0) {
-            bug("\n[NTFS] %s:\t%03x:", __func__, dumpx);
-        }
-        bug(" %02x", ((UBYTE*)fs_data->mft.buf)[dumpx]);
-    }
-    bug("\n");
-    )
-#endif
-
-    if (!ValidateMFTRecord((struct MFTRecordEntry *)fs_data->mft.buf,
-        fs_data->mft_size << SECTORSIZE_SHIFT)) {
-        err = ERROR_OBJECT_WRONG_TYPE;
-        goto cleanup;
-    }
-    if (!MapMFTAttrib(&fs_data->mft.attr, &fs_data->mft, AT_DATA)) {
-        D(bug("[NTFS] %s: no $DATA in MFT\n", __func__));
-        err = ERROR_NO_FREE_STORE;
-        goto cleanup;
-    }
 
     if (fs_data->timestamps) {
         err = StartJournal(fs_data, partition_sectors, volserial, &replay);
         if (err)
             goto cleanup;
+        if (using_mirror && !replay.grows_mft) {
+            err = ERROR_NOT_A_DOS_DISK;
+            goto cleanup;
+        }
     }
 
     struct DirHandle dh;
@@ -5023,6 +5331,11 @@ LONG ReadBootSector(struct FSData *fs_data )
         err = fs_data->timestamps ? ReplayJournal(fs_data, &replay) : ERROR_DISK_WRITE_PROTECTED;
         if (err)
             goto cleanup;
+        if (replay.grows_mft) {
+            err = RefreshJournalMFT(fs_data);
+            if (err)
+                goto cleanup;
+        }
         ReleaseJournalReplay(fs_data, &replay);
     }
     ReadVolumeUsage(fs_data);
