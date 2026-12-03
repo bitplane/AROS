@@ -58,7 +58,6 @@ struct Globals *NTFSGlobals(void);
 
 #define SECTORSIZE_SHIFT 	9
 
-#define RLEFLAG_COMPR		(1 << 0)
 #define RLEFLAG_SPARSE		(1 << 1)
 
 struct NTFSMFTAttr
@@ -69,8 +68,6 @@ struct NTFSMFTAttr
     struct MFTAttr 		*attr_nxt;
     struct MFTAttr 		*attr_end;
     struct NTFSMFTEntry 	*mft;
-    struct MFTAttr 		*sbuf;
-    ULONG 			save_pos;
     UBYTE 			flags;
 };
 
@@ -346,7 +343,7 @@ struct Globals {
         tmpattr->mft = (mftentry);   \
         tmpattr->flags = (tmpattr->mft == &tmpattr->mft->data->mft) ? AF_MMFT : 0;   \
         tmpattr->attr_nxt = (struct MFTAttr *)(tmpattr->mft->buf + AROS_LE2WORD(*((UWORD *)(tmpattr->mft->buf + MFT_RECORD_ATTRS_OFFSET))));   \
-        tmpattr->attr_end = tmpattr->emft_buf = tmpattr->edat_buf = tmpattr->sbuf = NULL; \
+        tmpattr->attr_end = tmpattr->emft_buf = tmpattr->edat_buf = NULL; \
     } while(0)
 
 #endif /* NTFS_FS_H */
