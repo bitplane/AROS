@@ -15,6 +15,9 @@
 #include "volume_image.h"
 #include "ntfs_journal_disk.h"
 
+#define COMPRESSION_CLUSTERS 16u
+#define FILE_NAME_TYPE_FLAGS 0x30000400u
+
 struct Attribute {
     const uint8_t *raw;
     const uint8_t *name;
@@ -207,6 +210,7 @@ static int WalkStream(const struct Image *image, const struct Attribute *a, int 
     uint64_t lcn = 0, vcn = 0, mapped = 0;
     uint64_t limit = sparse_ok && !a->name_length ? NTFS_FORMAT_MAX_BYTES / IMAGE_CLUSTER : image->clusters;
     unsigned runs = 0;
+    int compressed = sparse_ok && a->flags == 1, previous_hole = 0;
 
     while (p < end && *p) {
         unsigned sizes = *p++;
@@ -223,7 +227,11 @@ static int WalkStream(const struct Image *image, const struct Attribute *a, int 
         if (!offset_bytes) {
             if (!sparse_ok || single || map)
                 return 0;
+            previous_hole = 1;
         } else {
+            if (compressed && previous_hole && vcn % COMPRESSION_CLUSTERS)
+                return 0;
+            previous_hole = 0;
             delta = RunValue(p, offset_bytes);
             if (p[offset_bytes - 1] & 0x80) {
                 if (offset_bytes < 8)
@@ -266,6 +274,9 @@ static int WalkStream(const struct Image *image, const struct Attribute *a, int 
         (a->value - a->raw < 72 || NTFSGet64(a->raw + 40) != vcn * IMAGE_CLUSTER ||
          (NTFSGet16(a->raw + 34) != 0 && NTFSGet16(a->raw + 34) != 4) ||
          NTFSGet64(a->raw + 64) != mapped * IMAGE_CLUSTER))
+        return 0;
+    if (compressed && (NTFSGet16(a->raw + 34) != 4 || vcn % COMPRESSION_CLUSTERS ||
+        (vcn - COMPRESSION_CLUSTERS) * IMAGE_CLUSTER >= a->size))
         return 0;
     if (single) {
         single->size = a->size;
@@ -646,10 +657,11 @@ static int CheckFile(struct Image *image, uint32_t id)
         }
         if (a.nonresident) {
             int bad = id == 8 && a.type == AT_DATA && AttrName(&a, "$Bad");
-            int sparse = a.type == AT_DATA && a.flags == 0x8000 &&
+            int optional_allocation = a.type == AT_DATA && (a.flags == 0x8000 || a.flags == 1) &&
                 id >= RESERVED_RECORDS && !a.name_length && !(state->flags & RECORD_DIRECTORY);
 
-            if ((!bad && !sparse && a.flags) || !WalkRuns(image, &a, bad || sparse, image->used, NULL))
+            if ((!bad && !optional_allocation && a.flags) ||
+                !WalkRuns(image, &a, bad || optional_allocation, image->used, NULL))
                 break;
         }
         pos += a.length;
@@ -690,8 +702,10 @@ static int CheckNameRecord(struct Image *image, uint64_t reference, uint32_t par
     offset = NTFSGet16(record + 20);
     used = NTFSGet32(record + 24);
     while (offset < used && AttributeAt(record + offset, used - offset, &a) && a.type != AT_END) {
+        /* Writers can update attributes in the index before refreshing the name copy. */
         if (a.type == AT_FILE_NAME && !a.nonresident && a.size == key_size &&
-            NTFSGet64(a.value) == p && NTFSGet32(a.value + 56) == NTFSGet32(key + 56) &&
+            NTFSGet64(a.value) == p &&
+            !((NTFSGet32(a.value + 56) ^ NTFSGet32(key + 56)) & FILE_NAME_TYPE_FLAGS) &&
             !memcmp(a.value + FILE_NAME_FIXED - 2, key + FILE_NAME_FIXED - 2,
                     key_size - (FILE_NAME_FIXED - 2))) {
             if (image->state[id].references)
