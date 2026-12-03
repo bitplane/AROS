@@ -575,7 +575,7 @@ static BOOL JournalRecordRun(struct FSData *volume, ULONG number, ULONG type,
 
 BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
 {
-    struct JournalRun mft, mirror, index, mft_bitmap, volume_bitmap;
+    struct JournalRun mft, mirror, index = {0}, mft_bitmap, volume_bitmap;
     UQUAD homes[JOURNAL_PAGES];
     ULONG i, j;
 
@@ -591,17 +591,24 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
         mft_bitmap.size < ((mft.size >> 10) + 7) / 8 || mft_bitmap.sectors != NTFS_JOURNAL_SECTORS ||
         !JournalRecordRun(volume, MFT_REC_MFTMIRR, AT_DATA, "", &mirror) ||
         mirror.size != NTFS_JOURNAL_BYTES ||
-        !JournalRecordRun(volume, MFT_REC_ROOT, AT_INDEX_ALLOCATION, "$I30", &index) ||
-        index.size != NTFS_JOURNAL_BYTES || index.sectors != NTFS_JOURNAL_SECTORS ||
         !JournalRecordRun(volume, MFT_REC_BITMAP, AT_DATA, "", &volume_bitmap) ||
         volume_bitmap.size < (volume->total_sectors / volume->cluster_sectors + 7) / 8)
         return FALSE;
+
+    if (!JournalRecordRun(volume, MFT_REC_ROOT, AT_INDEX_ALLOCATION, "$I30", &index) ||
+        index.size != NTFS_JOURNAL_BYTES || index.sectors != NTFS_JOURNAL_SECTORS) {
+        if (volume->journal_units != NTFS_JOURNAL_UNITS)
+            return FALSE;
+        memset(&index, 0, sizeof(index));
+    }
 
     /* The fixed streams must be distinct, and beyond the boot file. */
     {
         const struct JournalRun runs[] = {mft, mirror, index, mft_bitmap, volume_bitmap};
 
         for (i = 0; i < sizeof(runs) / sizeof(runs[0]); ++i) {
+            if (!runs[i].sectors)
+                continue;
             if (runs[i].sector < 2 * NTFS_JOURNAL_SECTORS)
                 return FALSE;
             for (j = 0; j < i; ++j)
@@ -622,19 +629,36 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
             { MFT_REC_LOGFILE, "" }, { MFT_REC_ATTRDEF, "" },
             { MFT_REC_SECURE, "$SDS" }, { MFT_REC_UPCASE, "" }
         };
-        struct JournalRun stream;
+        struct JournalRun streams[sizeof(system) / sizeof(system[0])];
         UQUAD end = volume_bitmap.sector + volume_bitmap.sectors;
+        UQUAD reserved = 0;
 
         for (i = 0; i < sizeof(system) / sizeof(system[0]); ++i) {
-            if (!JournalRecordRun(volume, system[i].number, AT_DATA, system[i].name, &stream))
+            struct JournalRun *stream = &streams[i];
+
+            if (!JournalRecordRun(volume, system[i].number, AT_DATA, system[i].name, stream))
                 return FALSE;
-            if (stream.sector + stream.sectors > end)
-                end = stream.sector + stream.sectors;
+            if (stream->sector + stream->sectors > end)
+                end = stream->sector + stream->sectors;
+            if (system[i].number == MFT_REC_ATTRDEF)
+                reserved = stream->sector + stream->sectors;
+        }
+        if (reserved && reserved < volume->total_sectors / NTFS_JOURNAL_SECTORS * NTFS_JOURNAL_SECTORS) {
+            const struct JournalRun fixed[] = {mft, mirror, mft_bitmap, volume_bitmap};
+
+            for (i = 0; i < sizeof(fixed) / sizeof(fixed[0]); ++i)
+                if (reserved >= fixed[i].sector && reserved < fixed[i].sector + fixed[i].sectors)
+                    break;
+            if (i == sizeof(fixed) / sizeof(fixed[0])) {
+                for (i = 0; i < sizeof(streams) / sizeof(streams[0]); ++i)
+                    if (reserved >= streams[i].sector && reserved < streams[i].sector + streams[i].sectors)
+                        break;
+                if (i == sizeof(streams) / sizeof(streams[0]))
+                    volume->journal_root_reserved = reserved;
+            }
         }
         if (mft.sector + mft.sectors > end)
             end = mft.sector + mft.sectors;
-        if (index.sector + index.sectors > end)
-            end = index.sector + index.sectors;
         if (mft_bitmap.sector + mft_bitmap.sectors > end)
             end = mft_bitmap.sector + mft_bitmap.sectors;
         volume->journal_data_first = end / NTFS_JOURNAL_SECTORS;
@@ -649,6 +673,86 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
     }
     memcpy(volume->journal_home, homes, sizeof(homes));
     return TRUE;
+}
+
+/* Resolve the VCN against the directory that owns the index block. The
+ * stream and its bitmap must already be live in that directory record.
+ */
+BOOL JournalIndexSector(struct FSData *volume, ULONG directory, UQUAD vcn,
+                         UQUAD *sector, UQUAD *reference)
+{
+    struct NTFSMFTEntry record = { .data = volume, .mftrec_no = directory };
+    struct MFTAttr *allocation, *bitmap;
+    struct NTFSRunLstEntry run = {0};
+    struct NTFSMFTAttr at = {0};
+    const UBYTE *value;
+    UQUAD limit, blocks, bitmap_size;
+    UBYTE bit = 0;
+    BOOL ok = FALSE;
+
+    if (directory != MFT_REC_ROOT && directory < MFT_FIRST_USER_RECORD)
+        return FALSE;
+    if (directory >= (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size ||
+        InitMFTEntry(&record, directory))
+        goto done;
+    if (!NTFSGet16(record.buf + 16) ||
+        NTFSGet16(record.buf + 22) != (FILERECORD_SEGMENT_IN_USE | FILERECORD_NAME_INDEX_PRESENT))
+        goto done;
+    allocation = JournalAttribute(&record, AT_INDEX_ALLOCATION, "$I30");
+    bitmap = JournalAttribute(&record, AT_BITMAP, "$I30");
+    if (!allocation || allocation->residentflag != ATTR_NONRESIDENT_FORM ||
+        allocation->data.non_resident.lowest_vcn || !bitmap)
+        goto done;
+    blocks = AROS_LE2QUAD(allocation->data.non_resident.valid_size);
+    limit = volume->total_sectors / NTFS_JOURNAL_SECTORS;
+    if ((blocks & (NTFS_JOURNAL_BYTES - 1)) || blocks != AROS_LE2QUAD(allocation->data.non_resident.data_size))
+        goto done;
+    blocks /= NTFS_JOURNAL_BYTES;
+    if (blocks > limit || vcn >= blocks)
+        goto done;
+    if (bitmap->residentflag == ATTR_RESIDENT_FORM) {
+        bitmap_size = AROS_LE2LONG(bitmap->data.resident.value_length);
+        if (vcn / 8 >= bitmap_size)
+            goto done;
+        value = (const UBYTE *)bitmap + AROS_LE2WORD(bitmap->data.resident.value_offset);
+        bit = value[vcn / 8];
+    } else {
+        bitmap_size = AROS_LE2QUAD(bitmap->data.non_resident.valid_size);
+        if (vcn / 8 >= bitmap_size)
+            goto done;
+        INIT_MFTATTRIB(&at, &record);
+        if (ReadMFTAttribData(&at, bitmap, &bit, vcn / 8, 1, 0))
+            goto done;
+    }
+    if (!(bit & (1u << (vcn % 8))))
+        goto done;
+
+    run.mappingpair = (UBYTE *)allocation + AROS_LE2WORD(allocation->data.non_resident.mapping_pairs_offset);
+    run.mappingend = (UBYTE *)allocation + AROS_LE2LONG(allocation->length);
+    while (run.mappingpair < run.mappingend && *run.mappingpair) {
+        UQUAD lcn;
+
+        if (ReadNTFSRunList(&run) || (run.flags & RLEFLAG_SPARSE) ||
+            run.curr_lcn >= limit || run.next_vcn - run.curr_vcn > limit - run.curr_lcn)
+            goto done;
+        if (vcn >= run.next_vcn)
+            continue;
+        lcn = run.curr_lcn + vcn - run.curr_vcn;
+        *sector = lcn * NTFS_JOURNAL_SECTORS;
+        if (*sector == volume->journal_root_reserved && directory != MFT_REC_ROOT)
+            goto done;
+        if (reference)
+            *reference = ((UQUAD)NTFSGet16(record.buf + 16) << 48) | directory;
+        ok = JournalPageFits(volume, JOURNAL_INDEX_BLOCK, *sector);
+        break;
+    }
+
+done:
+    FreeMFTAttrib(&at);
+    FreeMFTAttrib(&record.attr);
+    if (record.buf)
+        FreeMem(record.buf, volume->mft_size << SECTORSIZE_SHIFT);
+    return ok;
 }
 
 #define NTFS_FILE_NAME_FIXED 66u
@@ -725,31 +829,33 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct Timestamp
     return ERROR_NOT_IMPLEMENTED;
 }
 
-static BOOL ValidIndexLeaf(const UBYTE *header, ULONG available, ULONG minimum)
+static BOOL ValidIndexNode(const UBYTE *header, ULONG available, ULONG minimum)
 {
     ULONG first = NTFSGet32(header), used = NTFSGet32(header + 4);
     ULONG allocated = NTFSGet32(header + 8);
 
-    return !header[12] && first >= minimum && !(first & 7) &&
+    return header[12] <= 1 && first >= minimum && !(first & 7) &&
         first < used && used <= allocated && allocated <= available;
 }
 
-/* Match a live leaf entry by full file reference and the FILE_NAME key. */
+/* Match a live entry by full file reference and the FILE_NAME key. */
 static UBYTE *IndexFileName(UBYTE *header, const UBYTE *name, ULONG name_size, UQUAD reference)
 {
     UBYTE *found = NULL;
     ULONG pos = NTFSGet32(header), used = NTFSGet32(header + 4);
+    ULONG child_bytes = header[12] ? 8 : 0, minimum = 16 + child_bytes;
 
-    while (used - pos >= 16) {
+    while (used - pos >= minimum) {
         UBYTE *entry = header + pos, *key = entry + 16;
         ULONG length = NTFSGet16(entry + 8), key_size = NTFSGet16(entry + 10);
         ULONG flags = NTFSGet16(entry + 12);
 
-        if (length < 16 || (length & 7) || length > used - pos)
+        if (length < minimum || (length & 7) || length > used - pos ||
+            (flags & ~3u) || (flags & INDEX_ENTRY_NODE) != header[12])
             return NULL;
-        if (flags == INDEX_ENTRY_END)
-            return length == 16 && !key_size && length == used - pos ? found : NULL;
-        if (flags || key_size < NTFS_FILE_NAME_FIXED || key_size > length - 16 ||
+        if (flags & INDEX_ENTRY_END)
+            return length == minimum && !key_size && length == used - pos ? found : NULL;
+        if (key_size < NTFS_FILE_NAME_FIXED || key_size > length - minimum ||
             key_size != NTFS_FILE_NAME_FIXED + 2u * key[64])
             return NULL;
         if (NTFSGet64(entry) == reference) {
@@ -763,12 +869,12 @@ static UBYTE *IndexFileName(UBYTE *header, const UBYTE *name, ULONG name_size, U
     return NULL;
 }
 
-static BOOL ValidRootIndexLeaf(const UBYTE *index)
+static BOOL ValidIndexBlock(const UBYTE *index, UQUAD vcn)
 {
     ULONG fixup_end = NTFSGet16(index + 4) + 2 * NTFSGet16(index + 6);
     ULONG minimum = fixup_end > 40 ? fixup_end - 24 : 16;
 
-    return !NTFSGet64(index + 16) && ValidIndexLeaf(index + 24, NTFS_JOURNAL_BYTES - 24, minimum);
+    return NTFSGet64(index + 16) == vcn && ValidIndexNode(index + 24, NTFS_JOURNAL_BYTES - 24, minimum);
 }
 
 static void RefreshTimestampLocks(struct NTFSMFTEntry *mft, const UBYTE *record, ULONG bytes)
@@ -796,13 +902,11 @@ struct WriteIndex {
     UQUAD reference;
     ULONG offset;
     ULONG bytes;
+    BOOL resize;
 };
 
-/* A directory can store its entire index inside its MFT record. In that
- * case the record and its index share the same journal image.
- */
-static LONG ReadWriteIndex(struct FSData *volume, UQUAD directory, UBYTE *scratch,
-                           struct WriteIndex *index, struct JournalImages *image)
+static LONG ReadResidentWriteIndex(struct FSData *volume, UQUAD directory, UBYTE *scratch,
+                                   struct WriteIndex *index, struct JournalImages *image, BOOL resize)
 {
     struct NTFSMFTEntry entry = { .data = volume, .mftrec_no = directory, .buf = scratch };
     const struct MFTAttr *attribute;
@@ -813,33 +917,12 @@ static LONG ReadWriteIndex(struct FSData *volume, UQUAD directory, UBYTE *scratc
     index->record = scratch;
     index->image = image;
     index->bytes = volume->mft_size << SECTORSIZE_SHIFT;
-    if (directory == MFT_REC_ROOT) {
-        struct NTFSMFTEntry root = { .data = volume, .mftrec_no = MFT_REC_ROOT };
-        LONG err = InitMFTEntry(&root, MFT_REC_ROOT);
-
-        if (!err)
-            index->reference = ((UQUAD)NTFSGet16(root.buf + 16) << 48) | MFT_REC_ROOT;
-        FreeMFTAttrib(&root.attr);
-        if (root.buf)
-            FreeMem(root.buf, index->bytes);
-        if (err)
-            return err;
-        image->kind = JOURNAL_ROOT_INDEX;
-        image->sector = volume->journal_home[JOURNAL_ROOT_INDEX];
-        if (AccessJournalBlock(volume, FALSE, image->sector, image->before))
-            return ERROR_UNKNOWN;
-        memcpy(scratch, image->before, NTFS_JOURNAL_BYTES);
-        if (NTFSRestoreRecord(scratch, NTFS_JOURNAL_BYTES, "INDX") || !ValidRootIndexLeaf(scratch))
-            return ERROR_OBJECT_WRONG_TYPE;
-        index->header = scratch + 24;
-        return 0;
-    }
-
+    index->resize = resize;
     if (directory >= (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size)
         return ERROR_NOT_IMPLEMENTED;
     sector = volume->mft_start + directory * volume->mft_size;
     image->sector = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
-    image->kind = JOURNAL_MFT;
+    image->kind = directory == MFT_REC_ROOT ? JOURNAL_ROOT_RECORD : JOURNAL_MFT;
     if (!JournalPageFits(volume, image->kind, image->sector) ||
         sector - image->sector > NTFS_JOURNAL_SECTORS - volume->mft_size)
         return ERROR_NOT_IMPLEMENTED;
@@ -862,14 +945,76 @@ static LONG ReadWriteIndex(struct FSData *volume, UQUAD directory, UBYTE *scratc
     value_offset = AROS_LE2WORD(attribute->data.resident.value_offset);
     value = (UBYTE *)attribute + value_offset;
     if (value_offset != 32 || length < 48 || (length & 7) ||
-        (UBYTE *)attribute + AROS_LE2LONG(attribute->length) + 8 != scratch + used ||
-        NTFSGet32(scratch + used - 8) != 0xffffffffUL ||
         NTFSGet32(value) != AT_FILENAME || NTFSGet32(value + 4) != 1 ||
         NTFSGet32(value + 8) != NTFS_JOURNAL_BYTES || value[12] != 1 ||
-        !ValidIndexLeaf(value + 16, length - 16, 16))
+        !ValidIndexNode(value + 16, length - 16, 16))
+        return ERROR_NOT_IMPLEMENTED;
+    if (resize && (value[28] || (UBYTE *)attribute + AROS_LE2LONG(attribute->length) + 8 != scratch + used ||
+                   NTFSGet32(scratch + used - 8) != 0xffffffffUL))
         return ERROR_NOT_IMPLEMENTED;
     index->reference = ((UQUAD)NTFSGet16(scratch + 16) << 48) | directory;
     index->header = value + 16;
+    return 0;
+}
+
+static LONG ReadWriteIndex(struct FSData *volume, UQUAD directory, UBYTE *scratch,
+                           struct WriteIndex *index, struct JournalImages *image)
+{
+    struct NTFSMFTEntry root = { .data = volume, .mftrec_no = MFT_REC_ROOT };
+    LONG err;
+
+    if (directory != MFT_REC_ROOT)
+        return ReadResidentWriteIndex(volume, directory, scratch, index, image, TRUE);
+    image->kind = JOURNAL_ROOT_INDEX;
+    image->sector = volume->journal_home[JOURNAL_ROOT_INDEX];
+    if (!image->sector)
+        return ERROR_NOT_IMPLEMENTED;
+
+    err = InitMFTEntry(&root, MFT_REC_ROOT);
+    if (!err)
+        index->reference = ((UQUAD)NTFSGet16(root.buf + 16) << 48) | MFT_REC_ROOT;
+    FreeMFTAttrib(&root.attr);
+    if (root.buf)
+        FreeMem(root.buf, volume->mft_size << SECTORSIZE_SHIFT);
+    if (err)
+        return err;
+
+    index->record = scratch;
+    index->image = image;
+    if (AccessJournalBlock(volume, FALSE, image->sector, image->before))
+        return ERROR_UNKNOWN;
+    memcpy(scratch, image->before, NTFS_JOURNAL_BYTES);
+    if (NTFSRestoreRecord(scratch, NTFS_JOURNAL_BYTES, "INDX") ||
+        !ValidIndexBlock(scratch, 0) || scratch[24 + 12])
+        return ERROR_OBJECT_WRONG_TYPE;
+    index->header = scratch + 24;
+    return 0;
+}
+
+static LONG ReadWriteIndexKey(struct ExtFileLock *lock, struct NTFSMFTEntry *entry,
+                              UBYTE *scratch, struct WriteIndex *index, struct JournalImages *image)
+{
+    struct FSData *volume = lock->data;
+    ULONG directory = lock->gl->dir_cluster / volume->mft_size;
+    UQUAD vcn = entry->index_vcn;
+
+    if (volume->journal_units != NTFS_JOURNAL_UNITS ||
+        (directory == MFT_REC_ROOT && vcn == 0 && volume->journal_home[JOURNAL_ROOT_INDEX]))
+        return ReadWriteIndex(volume, directory, scratch, index, image);
+    if (vcn == ~(UQUAD)0)
+        return ReadResidentWriteIndex(volume, directory, scratch, index, image, FALSE);
+    if (!JournalIndexSector(volume, directory, vcn, &image->sector, &index->reference))
+        return ERROR_NOT_IMPLEMENTED;
+    image->kind = JOURNAL_INDEX_BLOCK;
+    image->directory = directory;
+    index->record = scratch;
+    index->image = image;
+    if (AccessDisk(volume, FALSE, image->sector, NTFS_JOURNAL_SECTORS, image->before))
+        return ERROR_UNKNOWN;
+    memcpy(scratch, image->before, NTFS_JOURNAL_BYTES);
+    if (NTFSRestoreRecord(scratch, NTFS_JOURNAL_BYTES, "INDX") || !ValidIndexBlock(scratch, vcn))
+        return ERROR_OBJECT_WRONG_TYPE;
+    index->header = scratch + 24;
     return 0;
 }
 
@@ -889,20 +1034,23 @@ static LONG StoreWriteIndex(struct WriteIndex *index, struct JournalImages *imag
     UBYTE *target;
     LONG err;
 
-    if (image->kind == JOURNAL_ROOT_INDEX)
+    if (image->kind == JOURNAL_ROOT_INDEX || image->kind == JOURNAL_INDEX_BLOCK)
         err = NTFSProtectRecord(index->record, image->after, NTFS_JOURNAL_BYTES, "INDX");
     else {
-        UBYTE *attribute = index->header - 48, *end = index->header + used;
-        ULONG previous_end = NTFSGet32(index->record + 24);
-        ULONG next_end = end + 8 - index->record;
         ULONG earlier;
 
-        NTFSPut32(index->header + 8, used);
-        NTFSPut32(attribute + 4, end - attribute);
-        NTFSPut32(attribute + 16, 16 + used);
-        NTFSPut32(index->record + 24, next_end);
-        memset(end, 0, previous_end > next_end ? previous_end - (end - index->record) : 8);
-        NTFSPut32(end, 0xffffffffUL);
+        if (index->resize) {
+            UBYTE *attribute = index->header - 48, *end = index->header + used;
+            ULONG previous_end = NTFSGet32(index->record + 24);
+            ULONG next_end = end + 8 - index->record;
+
+            NTFSPut32(index->header + 8, used);
+            NTFSPut32(attribute + 4, end - attribute);
+            NTFSPut32(attribute + 16, 16 + used);
+            NTFSPut32(index->record + 24, next_end);
+            memset(end, 0, previous_end > next_end ? previous_end - (end - index->record) : 8);
+            NTFSPut32(end, 0xffffffffUL);
+        }
         for (earlier = 0; earlier < slot; ++earlier)
             if ((earlier == JOURNAL_MFT || (*mask & (1u << earlier))) &&
                 images[earlier].sector == image->sector)
@@ -971,8 +1119,7 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
 
         images[JOURNAL_ROOT_INDEX].before = decoded + bytes;
         images[JOURNAL_ROOT_INDEX].after = decoded + bytes + NTFS_JOURNAL_BYTES;
-        err = ReadWriteIndex(volume, lock->gl->dir_cluster / volume->mft_size, index,
-                             &directory, &images[JOURNAL_ROOT_INDEX]);
+        err = ReadWriteIndexKey(lock, mft, index, &directory, &images[JOURNAL_ROOT_INDEX]);
         if (err)
             goto done;
         err = ERROR_UNKNOWN;
@@ -1169,7 +1316,7 @@ static LONG PlanFileClusters(struct FSData *volume, struct DataPlan *plan,
             continue;
         }
         if (!original || (first < last && vcn >= first && vcn < last)) {
-            while (cursor < limit && (cursor == volume->journal_mirror ||
+            while (cursor < limit && (!JournalDataCluster(volume, cursor) ||
                    ClusterAllocated(before, cursor) || ClusterAllocated(after, cursor)))
                 ++cursor;
             if (cursor == limit)
@@ -1431,8 +1578,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         err = ERROR_OBJECT_WRONG_TYPE;
         goto done;
     }
-    err = ReadWriteIndex(volume, lock->gl->dir_cluster / volume->mft_size, index,
-                         &directory, &images[JOURNAL_ROOT_INDEX]);
+    err = ReadWriteIndexKey(lock, mft, index, &directory, &images[JOURNAL_ROOT_INDEX]);
     if (err)
         goto done;
     err = ERROR_UNKNOWN;
@@ -1898,6 +2044,7 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     entry.entry->data = volume;
     entry.entry->mftrec_no = id;
     entry.entry->indexed_sequence = sequence;
+    entry.entry->index_vcn = directory == MFT_REC_ROOT ? 0 : ~(UQUAD)0;
     entry.entry->buf = AllocMem(bytes, MEMF_ANY);
     if (!entry.entry->buf)
         goto done;
@@ -2353,8 +2500,8 @@ LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
     images[JOURNAL_ROOT_INDEX].after = storage + 3 * NTFS_JOURNAL_BYTES;
     record = storage + 5 * NTFS_JOURNAL_BYTES;
 
-    err = ReadWriteIndex(volume, lock->gl->dir_cluster / volume->mft_size,
-                         storage + 4 * NTFS_JOURNAL_BYTES, &parent, &images[JOURNAL_ROOT_INDEX]);
+    err = ReadWriteIndexKey(lock, entry, storage + 4 * NTFS_JOURNAL_BYTES,
+                            &parent, &images[JOURNAL_ROOT_INDEX]);
     if (err)
         goto done;
     err = ERROR_OBJECT_WRONG_TYPE;
@@ -3196,6 +3343,8 @@ ProcessFSEntry(struct NTFSMFTEntry *diro, struct DirEntry *de, ULONG **countptr,
                 ULONG mftrec_tmp;
                 memcpy(&mftrec_tmp, de->key->pos, sizeof(ULONG));
                 de->entry->mftrec_no = AROS_LE2LONG(mftrec_tmp);
+                de->entry->index_vcn = de->key->indx == diro->buf ? ~(UQUAD)0 :
+                    NTFSGet64(de->key->indx + 16);
                 if (diro->data->timestamps) {
                     UWORD sequence;
                     memcpy(&sequence, de->key->pos + 6, sizeof(sequence));
