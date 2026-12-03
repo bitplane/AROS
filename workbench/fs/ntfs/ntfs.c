@@ -2095,10 +2095,10 @@ static LONG PrepareDirectoryGrowth(struct FSData *volume, ULONG directory, ULONG
     if (!growth->entries || !growth->locations)
         return ERROR_NO_FREE_STORE;
     entries = growth->entries;
+    memset(entries, 0, 16);
     NTFSPut32(entries, 16);
     NTFSPut32(entries + 4, 16);
     NTFSPut32(entries + 8, growth->capacity);
-    entries[12] = 0;
     err = CollectIndexKeys(growth, growth->root.header, root_bytes - 48, 0, 16);
     if (err)
         return err;
