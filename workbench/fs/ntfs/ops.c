@@ -206,7 +206,7 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
         }
 
         if (action == ACTION_FINDOUTPUT) {
-            err = UpdateResidentFile(lock, NULL, 0, 0);
+            err = UpdateJournalFile(lock, NULL, 0, 0);
             if (err) {
                 FreeLock(lock);
                 return err;
@@ -335,7 +335,7 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
         if (want > ~(UQUAD)0 - lock->pos)
             return ERROR_SEEK_ERROR;
         end = lock->pos + want;
-        err = UpdateResidentFile(lock, data, want, end > lock->gl->size ? end : lock->gl->size);
+        err = UpdateJournalFile(lock, data, want, end > lock->gl->size ? end : lock->gl->size);
         if (!err) {
             lock->pos = end;
             *written = want;
@@ -389,7 +389,7 @@ LONG OpSetFileSize(struct ExtFileLock *lock, QUAD offset, LONG offsetfrom, UQUAD
         size = base + offset;
     }
 
-    err = UpdateResidentFile(lock, NULL, 0, size);
+    err = UpdateJournalFile(lock, NULL, 0, size);
     if (!err)
         *newsize = size;
     return err;
