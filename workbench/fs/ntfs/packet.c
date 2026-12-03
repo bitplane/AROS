@@ -689,16 +689,11 @@ void ProcessPackets(void)
                   (fl != NULL && fl->dir != NULL) ? fl->dir->ioh.mft.mftrec_no : FILE_ROOT, (fl != NULL && fl->entry != NULL) ? fl->entry->no : -1);
               RawPutChars(AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name)); bug("'\n"));
 
-#if defined(NTFS_NO_METADATA_WRITES)
-            err = ERROR_DISK_WRITE_PROTECTED;
-            (void)fl; // unused
-            (void)name; // unused
-#else
             if ((err = TestLock(fl)))
                 break;
 
-            err = OpDeleteFile(fl, AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name));
-#endif
+            if ((err = OpDeleteFile(fl, AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name))) == 0)
+                res = DOSTRUE;
             break;
         }
 
