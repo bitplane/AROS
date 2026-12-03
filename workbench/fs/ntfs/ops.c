@@ -229,13 +229,8 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
         return ERROR_OBJECT_NOT_FOUND;
     }
 
-    D(bug("[NTFS] %s: trying to create '", __func__); RawPutChars(name, namelen); bug("'\n"));
-
-    if (err == 0) {
-        (*filelock)->do_notify = TRUE;
-        D(bug("[NTFS] %s: returning lock on new file\n", __func__));
-    }
-
+    if (glob->data->timestamps && glob->data->journal_units == NTFS_JOURNAL_UNITS)
+        return CreateRootFile(dirlock, name, namelen, filelock);
     return err;
 }
 

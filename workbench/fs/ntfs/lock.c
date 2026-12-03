@@ -165,14 +165,19 @@ LONG LockFile(struct DirEntry *de, LONG access, struct ExtFileLock **lock)
         return ERROR_NO_FREE_STORE;
 
     if ((fl->dir = _AllocVecPooled(glob->data->info->mem_pool,
-                                   sizeof(struct DirHandle))) == NULL)
+                                   sizeof(struct DirHandle))) == NULL) {
+        _FreeVecPooled(glob->data->info->mem_pool, fl);
         return ERROR_NO_FREE_STORE;
+    }
 
     memset(fl->dir, 0, sizeof(struct DirHandle));
 
     if ((fl->entry = _AllocVecPooled(glob->data->info->mem_pool,
-                                     sizeof(struct DirEntry))) == NULL)
+                                     sizeof(struct DirEntry))) == NULL) {
+        _FreeVecPooled(glob->data->info->mem_pool, fl->dir);
+        _FreeVecPooled(glob->data->info->mem_pool, fl);
         return ERROR_NO_FREE_STORE;
+    }
 
     memset(fl->entry, 0, sizeof(struct DirEntry));
 
@@ -189,6 +194,13 @@ LONG LockFile(struct DirEntry *de, LONG access, struct ExtFileLock **lock)
     fl->entry->data = de->data;		/* filesystem data */
     if (de->entryname) {
         fl->entry->entryname = AllocVec(strlen(de->entryname) + 1, MEMF_ANY|MEMF_CLEAR);
+        if (!fl->entry->entryname) {
+            FreeLockEntry(fl);
+            ReleaseDirHandle(fl->dir);
+            _FreeVecPooled(glob->data->info->mem_pool, fl->dir);
+            _FreeVecPooled(glob->data->info->mem_pool, fl);
+            return ERROR_NO_FREE_STORE;
+        }
         CopyMem(de->entryname, fl->entry->entryname, strlen(de->entryname));
     }
     fl->entry->entrytype = de->entrytype;
@@ -214,6 +226,9 @@ LONG LockFile(struct DirEntry *de, LONG access, struct ExtFileLock **lock)
     if (gl == NULL) {
         if ((gl = _AllocVecPooled(glob->data->info->mem_pool,
                                   sizeof(struct GlobalLock))) == NULL) {
+            FreeLockEntry(fl);
+            ReleaseDirHandle(fl->dir);
+            _FreeVecPooled(glob->data->info->mem_pool, fl->dir);
             _FreeVecPooled(glob->data->info->mem_pool, fl);
             return ERROR_NO_FREE_STORE;
         }
