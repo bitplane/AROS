@@ -565,13 +565,15 @@ static int WriteSystemStreams(FILE *out, const struct Layout *layout, uint8_t *b
     return WriteAt(out, layout->upcase * IMAGE_CLUSTER, buffer, UPCASE_BYTES);
 }
 
-static int WriteBoot(FILE *out, const struct Layout *layout, uint8_t *buffer)
+static int WriteBoot(FILE *out, const struct Layout *layout, uint8_t *buffer,
+                     uint64_t partition_start)
 {
     uint64_t sectors = layout->bytes / IMAGE_SECTOR - 1;
 
     memset(buffer, 0, IMAGE_CLUSTER);
     memcpy(buffer, NTFS_JOURNAL_OWNER, 8);
     NTFSPut64(buffer + NTFS_JOURNAL_SERIAL_OFFSET, layout->serial);
+    NTFSPut64(buffer + NTFS_JOURNAL_PARTITION_OFFSET, partition_start);
     NTFSPut64(buffer + NTFS_JOURNAL_SECTORS_OFFSET, sectors);
     NTFSPut64(buffer + NTFS_JOURNAL_HOME_OFFSET, (MFT_LCN * IMAGE_CLUSTER + MFT_HOME_RECORD * IMAGE_RECORD) / IMAGE_SECTOR);
     NTFSPut32(buffer + NTFS_JOURNAL_HEADER_CRC_OFFSET,
@@ -606,7 +608,7 @@ static int WriteBoot(FILE *out, const struct Layout *layout, uint8_t *buffer)
         fflush(out) == 0 && WriteAt(out, 0, buffer, IMAGE_SECTOR) && fflush(out) == 0;
 }
 
-int FormatVolumeImage(FILE *out, unsigned mib, const char *label)
+int FormatVolumeImage(FILE *out, unsigned mib, const char *label, uint64_t partition_start)
 {
     struct Layout layout;
     struct timeval now;
@@ -648,7 +650,7 @@ int FormatVolumeImage(FILE *out, unsigned mib, const char *label)
         left -= size;
     }
     ok = WriteRecords(out, &layout, label) && WriteSystemStreams(out, &layout, buffer) &&
-        WriteBoot(out, &layout, buffer);
+        WriteBoot(out, &layout, buffer, partition_start);
     free(buffer);
     return ok;
 }

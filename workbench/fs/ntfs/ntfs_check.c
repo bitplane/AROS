@@ -277,7 +277,8 @@ static int ImageEnvelope(struct Image *image, const uint8_t *boot, uint32_t leng
     if (length != volume_bytes + NTFS_JOURNAL_UNITS * IMAGE_CLUSTER ||
         !ReadAt(image->file, volume_bytes, block, sizeof(block)) ||
         memcmp(block, NTFS_JOURNAL_OWNER, 8) ||
-        NTFSGet64(block + NTFS_JOURNAL_SERIAL_OFFSET) != NTFSGet64(boot + 72) || NTFSGet64(block + NTFS_JOURNAL_PARTITION_OFFSET) ||
+        NTFSGet64(block + NTFS_JOURNAL_SERIAL_OFFSET) != NTFSGet64(boot + 72) ||
+        !JournalPartitionStartFits(NTFSGet64(block + NTFS_JOURNAL_PARTITION_OFFSET), length) ||
         NTFSGet64(block + NTFS_JOURNAL_SECTORS_OFFSET) != NTFSGet64(boot + 40) ||
         !Filled(block + NTFS_JOURNAL_BEFORE_CRC_OFFSET, 8, 0) ||
         NTFSGet32(block + NTFS_JOURNAL_HEADER_CRC_OFFSET) !=
