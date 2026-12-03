@@ -1077,13 +1077,16 @@ struct TimestampFields {
     ULONG alias_size;
 };
 
-static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct TimestampFields *fields)
+static LONG FindTimestamp(struct ExtFileLock *lock, BOOL multi, struct TimestampFields *fields)
 {
+    struct NTFSMFTEntry *mft = lock->entry->entry;
     struct MFTRecordEntry *record = (struct MFTRecordEntry *)mft->buf;
     struct NTFSMFTAttr at;
     UBYTE *end, *pos;
     UBYTE *info = NULL;
-    ULONG attributes, links;
+    UBYTE encoded[2 * NTFS_MAX_NAME_UNITS];
+    UQUAD parent = lock->gl->dir_cluster / mft->data->mft_size;
+    ULONG attributes, links, units = 0, names = 0, first_name = 0, first_size = 0;
 
     if (!ValidateMFTRecord(record, mft->data->mft_size << SECTORSIZE_SHIFT) ||
         AROS_LE2WORD(record->flags) != FILERECORD_SEGMENT_IN_USE ||
@@ -1094,8 +1097,11 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct Timestamp
         return ERROR_NOT_IMPLEMENTED;
 
     links = AROS_LE2WORD(record->link_count);
-    if (links != 1 && (!multi || links != 2))
+    if (!links || (!multi && links != 1))
         return ERROR_NOT_IMPLEMENTED;
+    if (links > 1 && lock->entry->entryname)
+        units = NTFSNameToDisk(mft->data, (const UBYTE *)lock->entry->entryname,
+                               strlen(lock->entry->entryname), encoded, FALSE);
 
     INIT_MFTATTRIB(&at, mft);
     pos = (UBYTE *)at.attr_nxt;
@@ -1112,8 +1118,16 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct Timestamp
                 ATTR_REPARSE | ATTR_OFFLINE | ATTR_ENCRYPTED))
                 return ERROR_NOT_IMPLEMENTED;
             fields->standard = info - mft->buf + STDINFO_MODIFIED_TIME;
-            if (multi && (!fields->name_size || links != 1u + !!fields->alias_size))
-                break;
+            if (multi) {
+                if (!names || links != names + !!fields->alias_size || (fields->alias_size && names != 1))
+                    break;
+                if (names == 1) {
+                    fields->name = first_name;
+                    fields->name_size = first_size;
+                }
+                if (!fields->name_size)
+                    break;
+            }
             if (fields->alias_size) {
                 const UBYTE *name = mft->buf + fields->name, *alias = mft->buf + fields->alias;
 
@@ -1149,10 +1163,18 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct Timestamp
                 fields->alias = value - mft->buf;
                 fields->alias_size = size;
             } else {
-                if (fields->name_size)
-                    break;
-                fields->name = value - mft->buf;
-                fields->name_size = size;
+                if (!names++) {
+                    first_name = value - mft->buf;
+                    first_size = size;
+                }
+                /* For a hard-linked file, update the name used to open the file. */
+                if (units == value[64] && (NTFSGet64(value) & MFTREF_MASK) == parent &&
+                    !memcmp(value + NTFS_FILE_NAME_FIXED, encoded, 2 * units)) {
+                    if (fields->name_size)
+                        break;
+                    fields->name = value - mft->buf;
+                    fields->name_size = size;
+                }
             }
         }
         pos += AROS_LE2LONG(entry->length);
@@ -1208,7 +1230,7 @@ static BOOL ValidIndexBlock(const UBYTE *index, UQUAD vcn)
     return NTFSGet64(index + 16) == vcn && ValidIndexNode(index + 24, NTFS_JOURNAL_BYTES - 24, minimum);
 }
 
-static void RefreshTimestampLocks(struct NTFSMFTEntry *mft, const UBYTE *record, ULONG bytes)
+static void RefreshTimestampLocks(struct NTFSMFTEntry *mft, const UBYTE *record, ULONG bytes, BOOL size_changed)
 {
     struct GlobalLock *global_lock;
 
@@ -1218,8 +1240,13 @@ static void RefreshTimestampLocks(struct NTFSMFTEntry *mft, const UBYTE *record,
             struct ExtFileLock *peer = LOCKFROMNODE(node);
             struct NTFSMFTEntry *entry = peer->entry ? peer->entry->entry : NULL;
             if (entry && entry->buf && entry->mftrec_no == mft->mftrec_no &&
-                entry->indexed_sequence == mft->indexed_sequence)
+                entry->indexed_sequence == mft->indexed_sequence) {
                 memcpy(entry->buf, record, bytes);
+                if (size_changed) {
+                    entry->size = mft->size;
+                    global_lock->size = mft->size;
+                }
+            }
             if (peer->dir->ioh.mft.mftrec_no == mft->mftrec_no)
                 peer->dir->index_stale = TRUE;
         }
@@ -1510,7 +1537,7 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
     if (mft->mftrec_no < MFT_FIRST_USER_RECORD || sector < home ||
         sector - home > NTFS_JOURNAL_SECTORS - volume->mft_size)
         return ERROR_NOT_IMPLEMENTED;
-    err = FindTimestamp(mft, multi, &fields);
+    err = FindTimestamp(lock, multi, &fields);
     if (err)
         return err;
 
@@ -1594,7 +1621,7 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
     if (!err && mask) {
         *changed = TRUE;
         if (mask & (1u << JOURNAL_MFT))
-            RefreshTimestampLocks(mft, decoded, bytes);
+            RefreshTimestampLocks(mft, decoded, bytes, FALSE);
     }
 
 done:
@@ -2533,7 +2560,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     if (!replace && lock->gl->protection & FIBF_WRITE)
         return ERROR_WRITE_PROTECTED;
 
-    err = FindTimestamp(mft, TRUE, &fields);
+    err = FindTimestamp(lock, TRUE, &fields);
     if (err)
         return err;
     data = FindJournalAttribute(mft, AT_DATA, "", FLAG_SPARSE | FLAG_COMPRESSED);
@@ -2737,9 +2764,9 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     StageVolumeBitmap(&bitmap, &mask);
     err = CommitJournal(volume, images, mask);
     if (!err) {
-        RefreshTimestampLocks(mft, record, bytes);
         mft->size = size;
         lock->gl->size = size;
+        RefreshTimestampLocks(mft, record, bytes, TRUE);
         if (replace) {
             lock->gl->attr &= ~ATTR_READ_ONLY;
             lock->gl->protection = protection_offset ? 0 : NTFSProtection(mft, lock->gl->attr);
@@ -4588,7 +4615,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         }
         lock->entry->cluster = lock->gl->dir_cluster;
         lock->entry->no = lock->gl->dir_entry;
-        RefreshTimestampLocks(entry, record, bytes);
+        RefreshTimestampLocks(entry, record, bytes, FALSE);
         {
             ULONG visible = NTFSNamePrefix(volume, (const char *)name, length, sizeof(lock->gl->name) - 1);
 
@@ -4725,7 +4752,7 @@ LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
     if (!err) {
         lock->gl->attr = (lock->gl->attr & ~ATTR_READ_ONLY) | attributes;
         lock->gl->protection = protection;
-        RefreshTimestampLocks(entry, record, bytes);
+        RefreshTimestampLocks(entry, record, bytes, FALSE);
         SendNotifyForDate(lock);
     }
 
@@ -4851,7 +4878,7 @@ LONG SetJournalMetadata(struct ExtFileLock *lock, const UBYTE *comment, ULONG le
         goto done;
     err = CommitJournal(volume, images, 1u << JOURNAL_MFT);
     if (!err) {
-        RefreshTimestampLocks(entry, record, bytes);
+        RefreshTimestampLocks(entry, record, bytes, FALSE);
         SendNotifyForDate(lock);
     }
 
