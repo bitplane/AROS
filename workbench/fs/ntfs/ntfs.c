@@ -1325,14 +1325,27 @@ static LONG PlanFileClusters(struct FSData *volume, struct DataPlan *plan,
             continue;
         }
         if (!original || (first < last && vcn >= first && vcn < last)) {
-            while (cursor < limit && (!JournalDataCluster(volume, cursor) ||
-                   ClusterAllocated(before, cursor) || ClusterAllocated(after, cursor)))
-                ++cursor;
-            if (cursor == limit)
-                return ERROR_DISK_FULL;
+            UQUAD replacement = 0;
+
+            if (!original && plan->next_count) {
+                const struct DataRun *tail = &plan->next[plan->next_count - 1];
+                UQUAD next = tail->lcn + tail->clusters;
+
+                if (JournalDataCluster(volume, next) &&
+                    !ClusterAllocated(before, next) && !ClusterAllocated(after, next))
+                    replacement = next;
+            }
+            if (!replacement) {
+                while (cursor < limit && (!JournalDataCluster(volume, cursor) ||
+                       ClusterAllocated(before, cursor) || ClusterAllocated(after, cursor)))
+                    ++cursor;
+                if (cursor == limit)
+                    return ERROR_DISK_FULL;
+                replacement = cursor++;
+            }
             if (original)
                 SetClusterUsed(after, original, FALSE);
-            original = cursor++;
+            original = replacement;
             SetClusterUsed(after, original, TRUE);
         }
         if (!AppendDataCluster(plan, original))
@@ -1341,9 +1354,10 @@ static LONG PlanFileClusters(struct FSData *volume, struct DataPlan *plan,
     return 0;
 }
 
-static LONG WriteNewFileClusters(struct FSData *volume, const struct DataPlan *plan,
+static LONG WriteFileClusters(struct FSData *volume, const struct DataPlan *plan,
                                  const UBYTE *resident, UBYTE *page, UQUAD old_size,
-                                 const UBYTE *source, UQUAD offset, ULONG count)
+                                 const UBYTE *source, UQUAD offset, ULONG count,
+                                 BOOL extend_tail)
 {
     UQUAD vcn = 0;
     ULONG i;
@@ -1358,7 +1372,8 @@ static LONG WriteNewFileClusters(struct FSData *volume, const struct DataPlan *p
             UQUAD original = DataCluster(plan->old, plan->old_count, vcn);
             ULONG keep = 0;
 
-            if (lcn == original)
+            if (lcn == original &&
+                (!extend_tail || vcn != old_size / NTFS_JOURNAL_BYTES))
                 continue;
             if (start < old_size) {
                 UQUAD bytes = old_size - start;
@@ -1403,6 +1418,8 @@ static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *da
     UQUAD first = source && offset < old_size ? offset : old_size;
     UQUAD last = source ? offset + count : old_size;
     BOOL was_resident = data->residentflag == ATTR_RESIDENT_FORM;
+    BOOL extend_tail = !was_resident && !resident && size > old_size &&
+        first == old_size && old_size % NTFS_JOURNAL_BYTES;
     ULONG bitmap_bytes, i;
     LONG err = ERROR_UNKNOWN;
 
@@ -1429,8 +1446,12 @@ static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *da
         if (AccessJournalBlock(volume, FALSE, sector + i * NTFS_JOURNAL_SECTORS, before + i * NTFS_JOURNAL_BYTES))
             return ERROR_UNKNOWN;
     memcpy(after, before, bitmap_bytes);
+    /* The tail can stay at its current location when its committed prefix
+     * stays byte-for-byte identical. Flush the new bytes before publishing EOF.
+     */
     err = PlanFileClusters(volume, plan, before, after, clusters,
-                           first / NTFS_JOURNAL_BYTES, ClustersForData(last));
+                           extend_tail ? ClustersForData(first) : first / NTFS_JOURNAL_BYTES,
+                           ClustersForData(last));
     if (err)
         return err;
 
@@ -1459,9 +1480,9 @@ static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *da
             return ERROR_NOT_IMPLEMENTED;
         *new_length = (64 + pair_bytes + 7u) & ~7u;
         *allocated = clusters * NTFS_JOURNAL_BYTES;
-        err = WriteNewFileClusters(volume, plan,
+        err = WriteFileClusters(volume, plan,
             was_resident ? (const UBYTE *)data + AROS_LE2WORD(data->data.resident.value_offset) : NULL,
-            page, old_size, source, offset, count);
+            page, old_size, source, offset, count, extend_tail);
         if (err)
             return err;
     }
