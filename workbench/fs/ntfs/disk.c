@@ -689,7 +689,7 @@ static int FlushFormatDevice(void *context)
 LONG FormatPartitionNTFS(const UBYTE *label, ULONG length)
 {
     const UQUAD tail = NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS;
-    const UQUAD max = NTFS_FORMAT_MAX_BYTES >> SECTORSIZE_SHIFT;
+    const UQUAD max = NTFS_FORMAT_MAX_PARTITION_BYTES >> SECTORSIZE_SHIFT;
     struct DeviceFormat format = { .error = ERROR_UNKNOWN };
     struct NTFSFormatOutput output = { .context = &format, .write = WriteFormatDevice, .flush = FlushFormatDevice };
     struct DateStamp date;
@@ -716,9 +716,9 @@ LONG FormatPartitionNTFS(const UBYTE *label, ULONG length)
         return ERROR_DISK_FULL;
     if ((format.volume.first_device_sector | total) & (NTFS_JOURNAL_SECTORS - 1))
         return ERROR_BAD_NUMBER;
-    region = total - tail;
-    if (region > max)
+    if (total > max)
         return ERROR_OBJECT_TOO_LARGE;
+    region = total - tail;
     if (!ProbeFixedWriteMedia(&format.volume, &device_sectors))
         return ERROR_DISK_WRITE_PROTECTED;
     end = format.volume.first_device_sector + total;

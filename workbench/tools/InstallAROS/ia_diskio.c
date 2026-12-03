@@ -297,10 +297,10 @@ struct FileSysStartupMsg *getDiskFSSM(CONST_STRPTR path)
 }
 
 /* Find the size of the partition behind DOS device devname ("DH0" or
-   "DH0:") and the largest partition its filesystem supports, both in MB.
-   *maxMB is 0 for a filesystem InstallAROS does not format. Returns FALSE
+   "DH0:") and the largest partition its filesystem supports, both in bytes.
+   *maxBytes is 0 for a filesystem InstallAROS does not format. Returns FALSE
    if devname is not a mounted disk device. */
-BOOL GetPartitionLimit(CONST_STRPTR devname, UQUAD *sizeMB, ULONG *maxMB,
+BOOL GetPartitionLimit(CONST_STRPTR devname, UQUAD *sizeBytes, UQUAD *maxBytes,
     CONST_STRPTR *fsname, ULONG *type)
 {
     struct DosList *dl;
@@ -325,27 +325,26 @@ BOOL GetPartitionLimit(CONST_STRPTR devname, UQUAD *sizeMB, ULONG *maxMB,
         ULONG dostype;
 
         de = BADDR(fssm->fssm_Environ);
-        *sizeMB = ((UQUAD)(de->de_HighCyl - de->de_LowCyl + 1)
-            * de->de_Surfaces * de->de_BlocksPerTrack * de->de_SizeBlock * 4)
-            >> 20;
+        *sizeBytes = ((UQUAD)de->de_HighCyl - de->de_LowCyl + 1)
+            * de->de_Surfaces * de->de_BlocksPerTrack * de->de_SizeBlock * 4;
         dostype = de->de_TableSize >= DE_DOSTYPE ? de->de_DosType : 0;
         if (type)
             *type = dostype;
-        *maxMB = 0;
+        *maxBytes = 0;
         *fsname = NULL;
         if ((dostype & 0xffffff00) == 0x444f5300 && (dostype & 0xff) <= 7)
         {
-            *maxMB = MAX_FFS_SIZE;
+            *maxBytes = (UQUAD)MAX_FFS_SIZE << 20;
             *fsname = "FFS";
         }
         else if (dostype == 0x53465300 || dostype == 0x53465302)
         {
-            *maxMB = MAX_SFS_SIZE;
+            *maxBytes = (UQUAD)MAX_SFS_SIZE << 20;
             *fsname = "SFS";
         }
         else if (dostype == ID_AROS_NTFS_DISK)
         {
-            *maxMB = NTFS_FORMAT_MAX_MIB;
+            *maxBytes = NTFS_FORMAT_MAX_PARTITION_BYTES;
             *fsname = "NTFS";
         }
         found = TRUE;
@@ -775,8 +774,8 @@ LONG CopyDirArray(Class * CLASS, Object * self, CONST_STRPTR sourcePath,
 BOOL FormatPartition(CONST_STRPTR device, CONST_STRPTR name, ULONG dostype)
 {
     BOOL success = FALSE;
-    UQUAD size;
-    ULONG type, maximum;
+    UQUAD size, maximum;
+    ULONG type;
     CONST_STRPTR filesystem;
 
     if (GetPartitionLimit(device, &size, &maximum, &filesystem, &type) &&
