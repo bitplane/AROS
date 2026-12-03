@@ -70,6 +70,7 @@ IPTR ReadMFTAttrib(struct NTFSMFTAttr *, UBYTE *, UQUAD, ULONG, int);
 LONG RecheckOverwriteMFT(struct NTFSMFTEntry *);
 LONG OverwriteMFTData(struct NTFSMFTEntry *, UQUAD, UBYTE *, ULONG, ULONG *);
 BOOL JournalHomePages(struct FSData *, UQUAD mft_home);
+LONG UpdateResidentFile(struct ExtFileLock *, const UBYTE *, ULONG, UQUAD size);
 LONG SetMFTDate(struct ExtFileLock *, const struct DateStamp *, BOOL *changed);
 struct MFTAttr *MapMFTAttrib (struct NTFSMFTAttr *, struct NTFSMFTEntry *, UBYTE);
 struct MFTAttr *FindMFTAttrib(struct NTFSMFTAttr *, UBYTE);
@@ -88,7 +89,7 @@ LONG OpRenameFile(struct ExtFileLock *, UBYTE *, ULONG, struct ExtFileLock *, UB
 LONG OpCreateDir(struct ExtFileLock *, UBYTE *, ULONG, struct ExtFileLock **);
 LONG OpRead(struct ExtFileLock *, UBYTE *, UQUAD, UQUAD *);
 LONG OpWrite(struct ExtFileLock *, UBYTE *, ULONG, ULONG *);
-LONG OpSetFileSize(struct ExtFileLock *, UQUAD, LONG, UQUAD *);
+LONG OpSetFileSize(struct ExtFileLock *, QUAD, LONG, UQUAD *);
 LONG OpSetProtect(struct ExtFileLock *, UBYTE *, ULONG, ULONG);
 LONG OpSetDate(struct ExtFileLock *, UBYTE *, ULONG, struct DateStamp *);
 LONG OpAddNotify(struct NotifyRequest *);
