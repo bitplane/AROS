@@ -165,10 +165,9 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
         return ERROR_REQUIRED_ARG_MISSING;
     }
 
-#if defined(NTFS_NO_METADATA_WRITES)
-    if (action == ACTION_FINDOUTPUT)
+    if (action == ACTION_FINDOUTPUT &&
+        (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS))
         return ERROR_DISK_WRITE_PROTECTED;
-#endif
 
     // no filename means they're trying to open whatever dirlock is (which
     // despite the name may not actually be a dir). since there's already an
@@ -206,38 +205,17 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
             return ERROR_OBJECT_WRONG_TYPE;
         }
 
-        // INPUT/UPDATE use the file as/is
-        if (action != ACTION_FINDOUTPUT) {
-            lock->can_overwrite = action == ACTION_FINDUPDATE && lock->data->overwrite;
-            D(bug("[NTFS] %s: returning the lock\n", __func__));
-            *filelock = lock;
-            return 0;
+        if (action == ACTION_FINDOUTPUT) {
+            err = UpdateResidentFile(lock, NULL, 0, 0);
+            if (err) {
+                FreeLock(lock);
+                return err;
+            }
         }
-
-        // whereas OUTPUT truncates it
-        D(bug("[NTFS] %s: handling FINDOUTPUT, so truncating the file\n", __func__));
-
-        if (lock->gl->attr & ATTR_READ_ONLY) {
-            D(bug("[NTFS] %s: file is write protected, doing nothing\n", __func__));
-            FreeLock(lock);
-            return ERROR_WRITE_PROTECTED;
-        }
-
-        // update the dir entry to make the file empty
-        UpdateDirEntry(lock->entry);
-
-        D(bug("[NTFS] %s: set first cluster and size to 0 in directory entry\n", __func__));
-
-        // free the clusters
-        lock->gl->first_cluster = lock->dir->ioh.first_cluster = 0xffffffff;
-        RESET_HANDLE(&lock->dir->ioh);
-        lock->gl->size = 0;
-
-        D(bug("[NTFS] %s: file truncated, returning the lock\n", __func__));
-
-        // file is empty, go
+        lock->can_overwrite = action != ACTION_FINDINPUT &&
+            (lock->data->overwrite ||
+             (lock->data->timestamps && lock->data->journal_units == NTFS_JOURNAL_UNITS));
         *filelock = lock;
-
         return 0;
     }
 
@@ -353,6 +331,22 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
     *written = 0;
     if (lock->data != glob->data)
         return ERROR_DEVICE_NOT_MOUNTED;
+    if (lock->can_overwrite && lock->data->timestamps &&
+        lock->data->journal_units == NTFS_JOURNAL_UNITS) {
+        UQUAD end;
+
+        if (!want)
+            return 0;
+        if (want > ~(UQUAD)0 - lock->pos)
+            return ERROR_SEEK_ERROR;
+        end = lock->pos + want;
+        err = UpdateResidentFile(lock, data, want, end > lock->gl->size ? end : lock->gl->size);
+        if (!err) {
+            lock->pos = end;
+            *written = want;
+        }
+        return err;
+    }
     if (!lock->data->overwrite || !lock->can_overwrite || lock->fl_Access != EXCLUSIVE_LOCK)
         return ERROR_DISK_WRITE_PROTECTED;
     if (want == 0)
@@ -373,16 +367,36 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
     return err;
 }
 
-LONG OpSetFileSize(struct ExtFileLock *lock, UQUAD offset, LONG offsetfrom, UQUAD *newsize)
+LONG OpSetFileSize(struct ExtFileLock *lock, QUAD offset, LONG offsetfrom, UQUAD *newsize)
 {
-    LONG err = 0;
+    UQUAD base, size;
+    LONG err;
 
-    D(bug("[NTFS]: %s()\n", __func__));
-#if defined(NTFS_NO_METADATA_WRITES)
-    err = ERROR_DISK_WRITE_PROTECTED;
-#else
+    if (!lock || !lock->can_overwrite || !lock->data->timestamps ||
+        lock->data->journal_units != NTFS_JOURNAL_UNITS)
+        return ERROR_DISK_WRITE_PROTECTED;
+    switch (offsetfrom) {
+    case OFFSET_BEGINNING: base = 0; break;
+    case OFFSET_CURRENT: base = lock->pos; break;
+    case OFFSET_END: base = lock->gl->size; break;
+    default: return ERROR_SEEK_ERROR;
+    }
 
-#endif
+    if (offset < 0) {
+        UQUAD distance = 0 - (UQUAD)offset;
+
+        if (distance > base)
+            return ERROR_SEEK_ERROR;
+        size = base - distance;
+    } else {
+        if ((UQUAD)offset > ~(UQUAD)0 - base)
+            return ERROR_SEEK_ERROR;
+        size = base + offset;
+    }
+
+    err = UpdateResidentFile(lock, NULL, 0, size);
+    if (!err)
+        *newsize = size;
     return err;
 }
 

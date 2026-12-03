@@ -355,34 +355,18 @@ void ProcessPackets(void)
 
         case ACTION_SET_FILE_SIZE: {
             struct ExtFileLock *fl = BADDR(pkt->dp_Arg1);
-            LONG offset = pkt->dp_Arg2;
-#if !defined(NTFS_NO_METADATA_WRITES)
-            LONG offsetfrom = pkt->dp_Arg3;
-            LONG newsize;
-#endif
-            D(bug("[NTFS] %s: ** SET_FILE_SIZE: lock 0x%08x (dir %ld/%ld pos %ld) offset %ld\n", __func__,
-                  pkt->dp_Arg1,
-                  (fl != NULL && fl->dir != NULL) ? fl->dir->ioh.mft.mftrec_no : FILE_ROOT, (fl != NULL && fl->entry != NULL) ? fl->entry->no : -1,
-                  fl->pos,
-                  offset));
+            UQUAD size;
 
-#if defined(NTFS_NO_METADATA_WRITES)
             res = -1;
-            err = ERROR_DISK_WRITE_PROTECTED;
-            (void)fl; // unused
-            (void)offset; // unused
-#else
-            if ((err = TestLock(fl))) {
-                res = -1;
+            if (!fl) {
+                err = ERROR_REQUIRED_ARG_MISSING;
                 break;
             }
-
-            if ((err = OpSetFileSize(fl, offset, offsetfrom, &newsize)) != 0)
-                res = -1;
-            else
-                res = newsize;
-#endif
-
+            if ((err = TestLock(fl)))
+                break;
+            err = OpSetFileSize(fl, (LONG)pkt->dp_Arg2, (LONG)pkt->dp_Arg3, &size);
+            if (!err)
+                res = size;
             break;
         }
 
