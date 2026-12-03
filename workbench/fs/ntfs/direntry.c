@@ -54,6 +54,7 @@ LONG InitDirHandle(struct FSData *fs_data, struct DirHandle *dh, BOOL reuse)
         dh->ioh.data = fs_data;
         dh->ioh.mft.cblock = NULL;
     }
+    dh->index_stale = FALSE;
     dh->idx_root_buf = NULL;
     dh->idx_root = NULL;
     dh->idx_root_len = 0;
@@ -245,6 +246,16 @@ LONG GetDirEntry(struct DirHandle *dh, ULONG no, struct DirEntry *de)
 
     D(bug("[NTFS]: %s(dh @ 0x%p, de @ 0x%p, no #%ld)\n", __func__, dh, de, no));
 
+    if (dh->index_stale) {
+        struct FSData *volume = dh->ioh.data;
+
+        ReleaseDirHandle(dh);
+        ret = InitDirHandle(volume, dh, FALSE);
+        if (ret) {
+            dh->index_stale = TRUE;
+            return ret;
+        }
+    }
     /* setup the return object */
     de->data = dh->ioh.data;
     de->no = no;

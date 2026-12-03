@@ -149,6 +149,31 @@ LONG OpLockParent(struct ExtFileLock *lock, struct ExtFileLock **parent)
  * routine for DOS Open() (ie FINDINPUT/FINDOUTPUT/FINDUPDATE) and as such may
  * only return a lock on a file, never on a dir.
  */
+static LONG CreateByPath(struct ExtFileLock *relative, UBYTE *path, ULONG length,
+                         BOOL is_directory, struct ExtFileLock **created)
+{
+    struct ExtFileLock *parent = relative;
+    ULONG component = length, prefix;
+    LONG err;
+
+    if (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS)
+        return ERROR_DISK_WRITE_PROTECTED;
+    while (component && path[component - 1] != '/' && path[component - 1] != ':')
+        --component;
+    if (component) {
+        prefix = component;
+        if (path[component - 1] == '/' && component > 1 && path[component - 2] != '/')
+            --prefix;
+        err = LockFileByName(relative, path, prefix, SHARED_LOCK, &parent);
+        if (err)
+            return err;
+    }
+    err = CreateJournalEntry(parent, path + component, length - component, is_directory, created);
+    if (component)
+        FreeLock(parent);
+    return err;
+}
+
 LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG action, struct ExtFileLock **filelock)
 {
     LONG err;
@@ -230,7 +255,7 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
     }
 
     if (glob->data->timestamps && glob->data->journal_units == NTFS_JOURNAL_UNITS)
-        return CreateRootFile(dirlock, name, namelen, filelock);
+        return CreateByPath(dirlock, name, namelen, FALSE, filelock);
     return err;
 }
 
@@ -268,17 +293,7 @@ LONG OpRenameFile(struct ExtFileLock *sdirlock, UBYTE *sname, ULONG snamelen, st
 
 LONG OpCreateDir(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, struct ExtFileLock **newdirlock)
 {
-    LONG err = 0;
-
-    D(bug("[NTFS]: %s('", __func__); RawPutChars(name, namelen); bug("')\n"));
-
-#if defined(NTFS_NO_METADATA_WRITES)
-    err = ERROR_DISK_WRITE_PROTECTED;
-#else
-
-#endif
-
-    return err;
+    return CreateByPath(dirlock, name, namelen, TRUE, newdirlock);
 }
 
 LONG OpRead(struct ExtFileLock *lock, UBYTE *data, UQUAD want, UQUAD *read)

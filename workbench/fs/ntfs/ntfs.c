@@ -653,18 +653,21 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct Timestamp
     return ERROR_NOT_IMPLEMENTED;
 }
 
-/* Match a live leaf entry by full file reference and the FILE_NAME key. */
-static UBYTE *IndexFileName(UBYTE *index, const UBYTE *name, ULONG name_size, UQUAD reference)
+static BOOL ValidIndexLeaf(const UBYTE *header, ULONG available, ULONG minimum)
 {
-    UBYTE *header = index + 24, *found = NULL;
-    ULONG pos = NTFSGet32(header), used = NTFSGet32(header + 4);
+    ULONG first = NTFSGet32(header), used = NTFSGet32(header + 4);
     ULONG allocated = NTFSGet32(header + 8);
-    ULONG usa_end = NTFSGet16(index + 4) + 2 * NTFSGet16(index + 6);
 
-    if (NTFSGet64(index + 16) || header[12] || pos < 16 || (pos & 7) ||
-        pos >= used || used > allocated || allocated > NTFS_JOURNAL_BYTES - 24 ||
-        pos + 24 < usa_end)
-        return NULL;
+    return !header[12] && first >= minimum && !(first & 7) &&
+        first < used && used <= allocated && allocated <= available;
+}
+
+/* Match a live leaf entry by full file reference and the FILE_NAME key. */
+static UBYTE *IndexFileName(UBYTE *header, const UBYTE *name, ULONG name_size, UQUAD reference)
+{
+    UBYTE *found = NULL;
+    ULONG pos = NTFSGet32(header), used = NTFSGet32(header + 4);
+
     while (used - pos >= 16) {
         UBYTE *entry = header + pos, *key = entry + 16;
         ULONG length = NTFSGet16(entry + 8), key_size = NTFSGet16(entry + 10);
@@ -688,6 +691,14 @@ static UBYTE *IndexFileName(UBYTE *index, const UBYTE *name, ULONG name_size, UQ
     return NULL;
 }
 
+static BOOL ValidRootIndexLeaf(const UBYTE *index)
+{
+    ULONG fixup_end = NTFSGet16(index + 4) + 2 * NTFSGet16(index + 6);
+    ULONG minimum = fixup_end > 40 ? fixup_end - 24 : 16;
+
+    return !NTFSGet64(index + 16) && ValidIndexLeaf(index + 24, NTFS_JOURNAL_BYTES - 24, minimum);
+}
+
 static void RefreshTimestampLocks(struct NTFSMFTEntry *mft, const UBYTE *record, ULONG bytes)
 {
     struct GlobalLock *global_lock;
@@ -704,13 +715,129 @@ static void RefreshTimestampLocks(struct NTFSMFTEntry *mft, const UBYTE *record,
     }
 }
 
-static BOOL JournalRootParent(const struct ExtFileLock *lock, const UBYTE *name)
-{
-    const struct NTFSMFTEntry *parent = lock->dir ? &lock->dir->ioh.mft : NULL;
-    const struct MFTRecordEntry *root = parent ? (const struct MFTRecordEntry *)parent->buf : NULL;
+struct WriteIndex {
+    struct JournalImages *image;
+    UBYTE *record;
+    UBYTE *header;
+    UQUAD reference;
+    ULONG offset;
+    ULONG bytes;
+};
 
-    return root && parent->mftrec_no == MFT_REC_ROOT &&
-        NTFSGet64(name) == (((UQUAD)AROS_LE2WORD(root->sequence_number) << 48) | MFT_REC_ROOT);
+/* A directory can store its entire index inside its MFT record. In that
+ * case the record and its index share the same journal image.
+ */
+static LONG ReadWriteIndex(struct FSData *volume, UQUAD directory, UBYTE *scratch,
+                           struct WriteIndex *index, struct JournalImages *image)
+{
+    struct NTFSMFTEntry entry = { .data = volume, .mftrec_no = directory, .buf = scratch };
+    const struct MFTAttr *attribute;
+    UBYTE *value;
+    ULONG used, length, value_offset;
+    UQUAD sector;
+
+    index->record = scratch;
+    index->image = image;
+    index->bytes = volume->mft_size << SECTORSIZE_SHIFT;
+    if (directory == MFT_REC_ROOT) {
+        struct NTFSMFTEntry root = { .data = volume, .mftrec_no = MFT_REC_ROOT };
+        LONG err = InitMFTEntry(&root, MFT_REC_ROOT);
+
+        if (!err)
+            index->reference = ((UQUAD)NTFSGet16(root.buf + 16) << 48) | MFT_REC_ROOT;
+        FreeMFTAttrib(&root.attr);
+        if (root.buf)
+            FreeMem(root.buf, index->bytes);
+        if (err)
+            return err;
+        image->kind = JOURNAL_ROOT_INDEX;
+        image->sector = volume->journal_home[JOURNAL_ROOT_INDEX];
+        if (AccessJournalBlock(volume, FALSE, image->sector, image->before))
+            return ERROR_UNKNOWN;
+        memcpy(scratch, image->before, NTFS_JOURNAL_BYTES);
+        if (NTFSRestoreRecord(scratch, NTFS_JOURNAL_BYTES, "INDX") || !ValidRootIndexLeaf(scratch))
+            return ERROR_OBJECT_WRONG_TYPE;
+        index->header = scratch + 24;
+        return 0;
+    }
+
+    if (directory >= (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size)
+        return ERROR_NOT_IMPLEMENTED;
+    sector = volume->mft_start + directory * volume->mft_size;
+    image->sector = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
+    image->kind = JOURNAL_MFT;
+    if (!JournalPageFits(volume, image->kind, image->sector) ||
+        sector - image->sector > NTFS_JOURNAL_SECTORS - volume->mft_size)
+        return ERROR_NOT_IMPLEMENTED;
+    index->offset = (sector - image->sector) << SECTORSIZE_SHIFT;
+    if (AccessJournalBlock(volume, FALSE, image->sector, image->before))
+        return ERROR_UNKNOWN;
+    memcpy(scratch, image->before + index->offset, index->bytes);
+    if (NTFSRestoreRecord(scratch, index->bytes, "FILE") ||
+        !ValidateMFTRecord((struct MFTRecordEntry *)scratch, index->bytes) ||
+        NTFSGet16(scratch + 22) != (FILERECORD_SEGMENT_IN_USE | FILERECORD_NAME_INDEX_PRESENT) ||
+        !NTFSGet16(scratch + 16) || NTFSGet16(scratch + 18) != 1 || NTFSGet64(scratch + 32) ||
+        NTFSGet32(scratch + 44) != directory)
+        return ERROR_OBJECT_WRONG_TYPE;
+
+    attribute = JournalAttribute(&entry, AT_INDEX_ROOT, "$I30");
+    if (!attribute || attribute->residentflag != ATTR_RESIDENT_FORM)
+        return ERROR_NOT_IMPLEMENTED;
+    used = NTFSGet32(scratch + 24);
+    length = AROS_LE2LONG(attribute->data.resident.value_length);
+    value_offset = AROS_LE2WORD(attribute->data.resident.value_offset);
+    value = (UBYTE *)attribute + value_offset;
+    if (value_offset != 32 || length < 48 || (length & 7) ||
+        (UBYTE *)attribute + AROS_LE2LONG(attribute->length) + 8 != scratch + used ||
+        NTFSGet32(scratch + used - 8) != 0xffffffffUL ||
+        NTFSGet32(value) != AT_FILENAME || NTFSGet32(value + 4) != 1 ||
+        NTFSGet32(value + 8) != NTFS_JOURNAL_BYTES || value[12] != 1 ||
+        !ValidIndexLeaf(value + 16, length - 16, 16))
+        return ERROR_NOT_IMPLEMENTED;
+    index->reference = ((UQUAD)NTFSGet16(scratch + 16) << 48) | directory;
+    index->header = value + 16;
+    return 0;
+}
+
+static ULONG WriteIndexCapacity(const struct WriteIndex *index)
+{
+    if (index->image->kind == JOURNAL_ROOT_INDEX)
+        return NTFSGet32(index->header + 8);
+    return ((index->record + index->bytes - 8) - index->header) & ~7u;
+}
+
+/* Merge two records on the same home page into one journal image. */
+static LONG StoreWriteIndex(struct WriteIndex *index, struct JournalImages *file_page,
+                            ULONG used, ULONG *mask)
+{
+    struct JournalImages *image = index->image;
+    UBYTE *target;
+    LONG err;
+
+    if (image->kind == JOURNAL_ROOT_INDEX)
+        err = NTFSProtectRecord(index->record, image->after, NTFS_JOURNAL_BYTES, "INDX");
+    else {
+        UBYTE *attribute = index->header - 48, *end = index->header + used;
+        ULONG previous_end = NTFSGet32(index->record + 24);
+        ULONG next_end = end + 8 - index->record;
+
+        NTFSPut32(index->header + 8, used);
+        NTFSPut32(attribute + 4, end - attribute);
+        NTFSPut32(attribute + 16, 16 + used);
+        NTFSPut32(index->record + 24, next_end);
+        memset(end, 0, previous_end > next_end ? previous_end - (end - index->record) : 8);
+        NTFSPut32(end, 0xffffffffUL);
+        if (image->sector == file_page->sector)
+            target = file_page->after + index->offset;
+        else {
+            memcpy(image->after, image->before, NTFS_JOURNAL_BYTES);
+            target = image->after + index->offset;
+        }
+        err = NTFSProtectRecord(index->record, target, index->bytes, "FILE");
+    }
+    if (!err)
+        *mask |= 1u << (image->sector == file_page->sector ? JOURNAL_MFT : JOURNAL_ROOT_INDEX);
+    return err;
 }
 
 LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *changed)
@@ -719,6 +846,7 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
     struct FSData *volume = mft->data;
     struct JournalImages images[JOURNAL_PAGES] = {0};
     struct TimestampFields fields = {0};
+    struct WriteIndex directory;
     BOOL multi = volume->journal_units >= NTFS_JOURNAL_V4_UNITS;
     UQUAD sector = volume->mft_start + (UQUAD)mft->mftrec_no * volume->mft_size;
     UQUAD home = volume->journal_home[JOURNAL_MFT], time;
@@ -739,8 +867,6 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
     err = FindTimestamp(mft, multi, &fields);
     if (err)
         return err;
-    if (multi && !JournalRootParent(lock, mft->buf + fields.name))
-        return ERROR_NOT_IMPLEMENTED;
 
     storage = AllocVec((multi ? 5 : 2) * NTFS_JOURNAL_BYTES + bytes, MEMF_ANY);
     if (!storage)
@@ -765,25 +891,25 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
         UBYTE *field;
         UQUAD reference = (UQUAD)mft->indexed_sequence << 48 | mft->mftrec_no;
 
-        images[JOURNAL_ROOT_INDEX].sector = volume->journal_home[JOURNAL_ROOT_INDEX];
-        images[JOURNAL_ROOT_INDEX].kind = JOURNAL_ROOT_INDEX;
         images[JOURNAL_ROOT_INDEX].before = decoded + bytes;
         images[JOURNAL_ROOT_INDEX].after = decoded + bytes + NTFS_JOURNAL_BYTES;
-        if (AccessJournalBlock(volume, FALSE, volume->journal_home[JOURNAL_ROOT_INDEX],
-                               images[JOURNAL_ROOT_INDEX].before))
+        err = ReadWriteIndex(volume, lock->gl->dir_cluster / volume->mft_size, index,
+                             &directory, &images[JOURNAL_ROOT_INDEX]);
+        if (err)
             goto done;
-        memcpy(index, images[JOURNAL_ROOT_INDEX].before, NTFS_JOURNAL_BYTES);
-        if (NTFSRestoreRecord(index, NTFS_JOURNAL_BYTES, "INDX"))
+        err = ERROR_UNKNOWN;
+        if (directory.reference != NTFSGet64(decoded + fields.name))
             goto done;
-        field = IndexFileName(index, decoded + fields.name, fields.name_size, reference);
+        field = IndexFileName(directory.header, decoded + fields.name, fields.name_size, reference);
         if (!field)
             goto done;
         field += NTFS_FILE_NAME_MODIFIED;
         if (memcmp(field, &time, sizeof(time))) {
             memcpy(field, &time, sizeof(time));
-            if (NTFSProtectRecord(index, images[JOURNAL_ROOT_INDEX].after, NTFS_JOURNAL_BYTES, "INDX"))
+            ULONG used = NTFSGet32(directory.header + 4);
+
+            if (StoreWriteIndex(&directory, &images[JOURNAL_MFT], used, &mask))
                 goto done;
-            mask |= 1u << JOURNAL_ROOT_INDEX;
         }
     }
 
@@ -1129,6 +1255,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     const struct MFTAttr *data;
     struct JournalImages images[NTFS_JOURNAL_SLOTS] = {0};
     struct DateStamp date;
+    struct WriteIndex directory;
     UQUAD when, sector, home, reference, old_size, allocated, old_sectors, new_sectors;
     ULONG bytes, used, attr_at, available, new_length, mask = 1u << JOURNAL_MFT;
     UBYTE *storage, *bitmap_storage = NULL, *record, *target, *index, *key, *attr;
@@ -1147,8 +1274,6 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     err = FindTimestamp(mft, TRUE, &fields);
     if (err)
         return err;
-    if (!JournalRootParent(lock, mft->buf + fields.name))
-        return ERROR_NOT_IMPLEMENTED;
     data = JournalAttribute(mft, AT_DATA, "");
     if (!data)
         return ERROR_NOT_IMPLEMENTED;
@@ -1192,25 +1317,30 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     images[JOURNAL_MFT].sector = home;
     images[JOURNAL_ROOT_INDEX].before = storage + 2 * NTFS_JOURNAL_BYTES;
     images[JOURNAL_ROOT_INDEX].after = storage + 3 * NTFS_JOURNAL_BYTES;
-    images[JOURNAL_ROOT_INDEX].kind = JOURNAL_ROOT_INDEX;
-    images[JOURNAL_ROOT_INDEX].sector = volume->journal_home[JOURNAL_ROOT_INDEX];
     index = storage + 4 * NTFS_JOURNAL_BYTES;
     record = index + NTFS_JOURNAL_BYTES;
     target = images[JOURNAL_MFT].after + ((sector - home) << SECTORSIZE_SHIFT);
     err = ERROR_UNKNOWN;
 
-    if (AccessJournalBlock(volume, FALSE, home, storage) ||
-        AccessJournalBlock(volume, FALSE, images[JOURNAL_ROOT_INDEX].sector,
-                           images[JOURNAL_ROOT_INDEX].before))
+    if (AccessJournalBlock(volume, FALSE, home, storage))
         goto done;
     memcpy(images[JOURNAL_MFT].after, storage, NTFS_JOURNAL_BYTES);
     memcpy(record, target, bytes);
-    memcpy(index, images[JOURNAL_ROOT_INDEX].before, NTFS_JOURNAL_BYTES);
-    if (NTFSRestoreRecord(record, bytes, "FILE") || memcmp(record, mft->buf, bytes) ||
-        NTFSRestoreRecord(index, NTFS_JOURNAL_BYTES, "INDX"))
+    if (NTFSRestoreRecord(record, bytes, "FILE") || memcmp(record, mft->buf, bytes))
+        goto done;
+    if (lock->gl->dir_cluster == lock->gl->first_cluster) {
+        err = ERROR_OBJECT_WRONG_TYPE;
+        goto done;
+    }
+    err = ReadWriteIndex(volume, lock->gl->dir_cluster / volume->mft_size, index,
+                         &directory, &images[JOURNAL_ROOT_INDEX]);
+    if (err)
+        goto done;
+    err = ERROR_UNKNOWN;
+    if (directory.reference != NTFSGet64(record + fields.name))
         goto done;
     reference = (UQUAD)mft->indexed_sequence << 48 | mft->mftrec_no;
-    key = IndexFileName(index, record + fields.name, fields.name_size, reference);
+    key = IndexFileName(directory.header, record + fields.name, fields.name_size, reference);
     if (!key)
         goto done;
 
@@ -1259,9 +1389,8 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         memcpy(key + NTFS_FILE_NAME_MODIFIED, &when, sizeof(when));
         NTFSPut64(key + 40, allocated);
         NTFSPut64(key + 48, size);
-        if (NTFSProtectRecord(index, images[JOURNAL_ROOT_INDEX].after, NTFS_JOURNAL_BYTES, "INDX"))
+        if (StoreWriteIndex(&directory, &images[JOURNAL_MFT], NTFSGet32(directory.header + 4), &mask))
             goto done;
-        mask |= 1u << JOURNAL_ROOT_INDEX;
     }
     if (NTFSProtectRecord(record, target, bytes, "FILE"))
         goto done;
@@ -1293,22 +1422,15 @@ static UWORD FoldASCII(UWORD ch)
     return ch >= 'a' && ch <= 'z' ? ch - ('a' - 'A') : ch;
 }
 
-/* The first create path uses a single root leaf and the formatter's ASCII
- * ordering. Reject unknown collation and DOS aliases before editing the leaf.
- */
-static LONG FindRootInsertion(UBYTE *index, const UBYTE *name, ULONG length,
+/* Reject unknown collation and DOS aliases before editing a leaf. */
+static LONG FindLeafInsertion(UBYTE *header, const UBYTE *name, ULONG length,
                               ULONG *position, ULONG *ordinal, ULONG *used)
 {
-    UBYTE *header = index + 24;
-    ULONG first = NTFSGet32(header), allocated = NTFSGet32(header + 8);
+    ULONG first = NTFSGet32(header);
     ULONG pos, number = 0;
     BOOL found = FALSE;
 
     *used = NTFSGet32(header + 4);
-    if (NTFSGet64(index + 16) || header[12] || first < 16 || (first & 7) ||
-        first >= *used || *used > allocated || allocated > NTFS_JOURNAL_BYTES - 24 ||
-        first + 24 < NTFSGet16(index + 4) + 2u * NTFSGet16(index + 6))
-        return ERROR_OBJECT_WRONG_TYPE;
 
     for (pos = first; *used - pos >= 16;) {
         UBYTE *entry = header + pos, *key = entry + 16;
@@ -1374,53 +1496,67 @@ static UBYTE *CreateResidentAttribute(UBYTE **next, ULONG type, ULONG length, UW
     return attr + 24;
 }
 
-/* Root index keys are addressed by ordinal in existing locks. Keep those
- * ordinals in sync after insertion commits, before releasing the packet.
+static void UpdateIndexCursor(struct DirHandle *dir, UQUAD parent, ULONG ordinal, BOOL inserted)
+{
+    if (dir->ioh.first_cluster != parent)
+        return;
+    dir->index_stale = TRUE;
+    if (dir->cur_no != ~(ULONG)0 && dir->cur_no >= ordinal)
+        dir->cur_no += inserted ? 1 : -1;
+}
+
+/* A leaf edit changes disk ordinals. Update cached lock positions and
+ * enumeration cursors before replying to the DOS packet.
  */
-static void PublishRootOrdinal(struct ExtFileLock *created, ULONG ordinal)
+static void PublishIndexEdit(struct ExtFileLock *edited, ULONG ordinal, BOOL inserted)
 {
     struct GlobalLock *global_lock;
-    struct FSData *volume = created->data;
+    struct MinNode *node;
+    struct FSData *volume = edited->data;
+    UQUAD parent = edited->gl->dir_cluster;
 
+    ForeachNode(&volume->info->root_lock.locks, node)
+        UpdateIndexCursor(LOCKFROMNODE(node)->dir, parent, ordinal, inserted);
     ForeachNode(&volume->info->locks, global_lock) {
-        struct MinNode *node;
+        BOOL sibling = global_lock->dir_cluster == parent && global_lock->dir_entry != ~(ULONG)0;
 
-        if (global_lock->dir_cluster != created->gl->dir_cluster ||
-            global_lock->dir_entry == ~(ULONG)0)
-            continue;
-        if (global_lock == created->gl)
-            global_lock->dir_entry = ordinal;
-        else if (global_lock->dir_entry >= ordinal)
-            ++global_lock->dir_entry;
-        else
-            continue;
+        if (global_lock == edited->gl)
+            global_lock->dir_entry = inserted ? ordinal : ~(ULONG)0;
+        else if (sibling && global_lock->dir_entry >= ordinal)
+            global_lock->dir_entry += inserted ? 1 : -1;
+
         ForeachNode(&global_lock->locks, node) {
             struct ExtFileLock *peer = LOCKFROMNODE(node);
 
-            if (peer->entry)
+            if (sibling && peer->entry)
                 peer->entry->no = global_lock->dir_entry;
+            UpdateIndexCursor(peer->dir, parent, ordinal, inserted);
         }
     }
 }
 
-LONG CreateRootFile(struct ExtFileLock *relative, UBYTE *name, ULONG length, struct ExtFileLock **result)
+LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
+                        BOOL is_directory, struct ExtFileLock **result)
 {
     struct FSData *volume = glob->data;
-    struct NTFSMFTEntry root = { .data = volume, .mftrec_no = MFT_REC_ROOT };
-    struct DirEntry entry = { .data = volume, .no = 0xfffffffeUL, .entrytype = ATTR_ARCHIVE };
+    struct DirEntry entry = { .data = volume, .no = 0xfffffffeUL };
+    struct WriteIndex index;
     struct JournalImages images[JOURNAL_PAGES] = {0};
     struct ExtFileLock *created = NULL;
     struct DateStamp date;
-    UQUAD now, home;
-    UBYTE filename[256], *storage, *record, *index, *index_header, *next, *key, *info;
+    UQUAD now, home, directory;
+    UBYTE filename[256], *storage, *record, *scratch, *index_header, *next, *key, *info;
     ULONG bytes, key_size, position, ordinal, used, index_length, id, end, j;
+    ULONG mask = (1u << JOURNAL_MFT) | (1u << JOURNAL_MFT_BITMAP);
+    ULONG attributes = is_directory ? ATTR_DIRECTORY : ATTR_ARCHIVE;
     UWORD sequence, update;
     LONG err;
 
     if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS)
         return ERROR_DISK_WRITE_PROTECTED;
-    if (relative && relative->gl != &volume->info->root_lock)
-        return ERROR_NOT_IMPLEMENTED;
+    if (relative && !(relative->gl->attr & ATTR_DIRECTORY))
+        return ERROR_OBJECT_WRONG_TYPE;
+    directory = relative ? relative->gl->first_cluster / volume->mft_size : MFT_REC_ROOT;
     if (!length || length >= sizeof(filename) || name[length - 1] == ' ' || name[length - 1] == '.')
         return ERROR_INVALID_COMPONENT_NAME;
     for (j = 0; j < length; ++j)
@@ -1429,7 +1565,8 @@ LONG CreateRootFile(struct ExtFileLock *relative, UBYTE *name, ULONG length, str
     memcpy(filename, name, length);
     filename[length] = 0;
     entry.entryname = (char *)filename;
-    entry.cluster = MFT_REC_ROOT * volume->mft_size;
+    entry.cluster = directory * volume->mft_size;
+    entry.entrytype = attributes;
 
     DateStamp(&date);
     if (!DateStampToNTFS(&date, &now))
@@ -1444,28 +1581,26 @@ LONG CreateRootFile(struct ExtFileLock *relative, UBYTE *name, ULONG length, str
         images[j].kind = j;
         images[j].sector = volume->journal_home[j];
     }
-    index = storage + 2 * JOURNAL_PAGES * NTFS_JOURNAL_BYTES;
-    index_header = index + 24;
-    record = index + NTFS_JOURNAL_BYTES;
+    scratch = storage + 2 * JOURNAL_PAGES * NTFS_JOURNAL_BYTES;
+    record = scratch + NTFS_JOURNAL_BYTES;
 
-    err = ERROR_UNKNOWN;
-    if (InitMFTEntry(&root, MFT_REC_ROOT) ||
-        AccessJournalBlock(volume, FALSE, images[JOURNAL_ROOT_INDEX].sector, images[JOURNAL_ROOT_INDEX].before) ||
-        AccessJournalBlock(volume, FALSE, images[JOURNAL_MFT_BITMAP].sector, images[JOURNAL_MFT_BITMAP].before))
+    err = ReadWriteIndex(volume, directory, scratch, &index, &images[JOURNAL_ROOT_INDEX]);
+    if (err)
         goto done;
-    memcpy(index, images[JOURNAL_ROOT_INDEX].before, NTFS_JOURNAL_BYTES);
-    if (NTFSRestoreRecord(index, NTFS_JOURNAL_BYTES, "INDX"))
-        goto done;
-    err = FindRootInsertion(index, name, length, &position, &ordinal, &used);
+    index_header = index.header;
+    err = FindLeafInsertion(index_header, name, length, &position, &ordinal, &used);
     if (err)
         goto done;
     key_size = NTFS_FILE_NAME_FIXED + 2 * length;
     index_length = (16 + key_size + 7u) & ~7u;
-    if (index_length > NTFSGet32(index_header + 8) - used) {
+    if (index_length > WriteIndexCapacity(&index) - used) {
         err = ERROR_DISK_FULL;
         goto done;
     }
 
+    err = ERROR_UNKNOWN;
+    if (AccessJournalBlock(volume, FALSE, images[JOURNAL_MFT_BITMAP].sector, images[JOURNAL_MFT_BITMAP].before))
+        goto done;
     end = (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size;
     if (end > NTFS_JOURNAL_BYTES * 8)
         end = NTFS_JOURNAL_BYTES * 8;
@@ -1500,7 +1635,8 @@ LONG CreateRootFile(struct ExtFileLock *relative, UBYTE *name, ULONG length, str
     NTFSPut16(record + 16, sequence);
     NTFSPut16(record + 18, 1);
     NTFSPut16(record + 20, 56);
-    NTFSPut16(record + 22, FILERECORD_SEGMENT_IN_USE);
+    NTFSPut16(record + 22, FILERECORD_SEGMENT_IN_USE |
+        (is_directory ? FILERECORD_NAME_INDEX_PRESENT : 0));
     NTFSPut32(record + 28, bytes);
     NTFSPut16(record + 40, 3);
     NTFSPut32(record + 44, id);
@@ -1509,21 +1645,41 @@ LONG CreateRootFile(struct ExtFileLock *relative, UBYTE *name, ULONG length, str
         UBYTE *attr = record + 56;
 
         info = CreateResidentAttribute(&attr, AT_STANDARD_INFORMATION, 72, 0);
-        NTFSPut32(info + 32, ATTR_ARCHIVE);
+        NTFSPut32(info + 32, is_directory ? 0 : ATTR_ARCHIVE);
         /* The volume formatter assigns this descriptor to ordinary files. */
         NTFSPut32(info + 52, 256);
         key = CreateResidentAttribute(&attr, AT_FILENAME, key_size, 1);
-        NTFSPut64(key, ((UQUAD)NTFSGet16(root.buf + 16) << 48) | MFT_REC_ROOT);
+        NTFSPut64(key, index.reference);
         for (j = 0; j < 4; ++j) {
             memcpy(info + 8 * j, &now, sizeof(now));
             memcpy(key + 8 + 8 * j, &now, sizeof(now));
         }
-        NTFSPut32(key + 56, ATTR_ARCHIVE);
+        NTFSPut32(key + 56, is_directory ? ATTR_DIRECTORY : ATTR_ARCHIVE);
         key[64] = length;
         key[65] = 1; /* One Win32 name, with no separate DOS alias. */
         for (j = 0; j < length; ++j)
             NTFSPut16(key + NTFS_FILE_NAME_FIXED + 2 * j, name[j]);
-        CreateResidentAttribute(&attr, AT_DATA, 0, 2);
+        if (is_directory) {
+            UBYTE *header = attr;
+            UBYTE *value = CreateResidentAttribute(&attr, AT_INDEX_ROOT, 56, 2) + 8;
+
+            header[9] = 4;
+            NTFSPut16(header + 10, 24);
+            NTFSPut32(header + 16, 48);
+            NTFSPut16(header + 20, 32);
+            NTFSPut64(header + 24, 0x0030003300490024ULL); /* $I30 */
+            NTFSPut32(value, AT_FILENAME);
+            NTFSPut32(value + 4, 1); /* File-name collation. */
+            NTFSPut32(value + 8, NTFS_JOURNAL_BYTES);
+            value[12] = 1;
+            NTFSPut32(value + 16, 16);
+            NTFSPut32(value + 20, 32);
+            NTFSPut32(value + 24, 32);
+            NTFSPut16(value + 40, 16);
+            NTFSPut16(value + 44, INDEX_ENTRY_END);
+        } else {
+            CreateResidentAttribute(&attr, AT_DATA, 0, 2);
+        }
         NTFSPut32(attr, 0xffffffffUL);
         NTFSPut32(record + 24, attr + 8 - record);
     }
@@ -1540,7 +1696,7 @@ LONG CreateRootFile(struct ExtFileLock *relative, UBYTE *name, ULONG length, str
         NTFSPut32(index_header + 4, used + index_length);
     }
     if (NTFSProtectRecord(record, next, bytes, "FILE") ||
-        NTFSProtectRecord(index, images[JOURNAL_ROOT_INDEX].after, NTFS_JOURNAL_BYTES, "INDX"))
+        StoreWriteIndex(&index, &images[JOURNAL_MFT], used + index_length, &mask))
         goto done;
     memcpy(images[JOURNAL_MFT_BITMAP].after, images[JOURNAL_MFT_BITMAP].before, NTFS_JOURNAL_BYTES);
     images[JOURNAL_MFT_BITMAP].after[id / 8] |= 1u << (id % 8);
@@ -1560,18 +1716,17 @@ LONG CreateRootFile(struct ExtFileLock *relative, UBYTE *name, ULONG length, str
     err = NTFSRestoreRecord(entry.entry->buf, bytes, "FILE");
     if (err)
         goto done;
-    err = LockFile(&entry, EXCLUSIVE_LOCK, &created);
+    err = LockFile(&entry, is_directory ? SHARED_LOCK : EXCLUSIVE_LOCK, &created);
     if (err)
         goto done;
 
-    err = CommitJournal(volume, images, (1u << JOURNAL_MFT) |
-        (1u << JOURNAL_ROOT_INDEX) | (1u << JOURNAL_MFT_BITMAP));
+    err = CommitJournal(volume, images, mask);
     if (err) {
         FreeLock(created);
         goto done;
     }
-    PublishRootOrdinal(created, ordinal);
-    created->can_overwrite = TRUE;
+    PublishIndexEdit(created, ordinal, TRUE);
+    created->can_overwrite = !is_directory;
     SendNotifyForDate(created);
     *result = created;
 
@@ -1581,9 +1736,6 @@ done:
             FreeMem(entry.entry->buf, bytes);
         FreeMem(entry.entry, sizeof(*entry.entry));
     }
-    FreeMFTAttrib(&root.attr);
-    if (root.buf)
-        FreeMem(root.buf, bytes);
     FreeVec(storage);
     return err;
 }
