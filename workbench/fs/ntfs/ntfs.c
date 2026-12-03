@@ -206,7 +206,8 @@ retry:
                     return ~0;
                 }
 
-                if (!NTFSAttributeFits(rle->attr, mappos))
+                if (!NTFSAttributeFits(rle->attr, mappos) ||
+                    AROS_LE2QUAD(mappos->data.non_resident.lowest_vcn) != rle->next_vcn)
                     return ~0;
                 rle->mappingend = (UBYTE *)mappos + AROS_LE2LONG(mappos->length);
                 mappos = (struct MFTAttr *)((UBYTE *)mappos + AROS_LE2WORD(mappos->data.non_resident.mapping_pairs_offset));
@@ -4279,10 +4280,151 @@ void FreeMFTAttrib(struct NTFSMFTAttr *at)
         FreeMem(at->emft_buf, at->mft->data->mft_size << SECTORSIZE_SHIFT);
         at->emft_buf = NULL;
     }
-    if (at->sbuf) {
-        FreeMem(at->sbuf, COM_LEN);
-        at->sbuf = NULL;
+}
+
+/* MS-XCA 2.5. Each 4 KiB chunk resets the range for its back references. */
+static BOOL DecodeLZNT1(const UBYTE *input, ULONG size, UBYTE *output, ULONG bytes)
+{
+    ULONG produced;
+
+    for (produced = 0; produced < bytes; produced += LZNT1_CHUNK_BYTES) {
+        UBYTE *chunk = output + produced;
+        ULONG header, length, used = 0;
+        const UBYTE *end;
+
+        /* A packed unit can end at an odd offset in its final cluster. */
+        if (size < 2)
+            break;
+        header = NTFSGet16(input);
+        if (!header)
+            break;
+        length = (header & 0xfff) + 1;
+        if ((header & 0x7000) != 0x3000 || length > size - 2)
+            return FALSE;
+        input += 2;
+        size -= length + 2;
+        end = input + length;
+        if (header & 0x8000) {
+            while (input < end) {
+                ULONG flags = *input++, bit;
+
+                for (bit = 1; bit != 0x100 && input < end; bit <<= 1) {
+                    if (used == LZNT1_CHUNK_BYTES)
+                        return FALSE;
+                    if (flags & bit) {
+                        ULONG match, offset, count, bound, length_bits = 12;
+
+                        if (end - input < 2)
+                            return FALSE;
+                        match = NTFSGet16(input);
+                        input += 2;
+                        for (bound = 16; used > bound; bound <<= 1)
+                            --length_bits;
+                        offset = (match >> length_bits) + 1;
+                        count = (match & ((1u << length_bits) - 1)) + 3;
+                        if (offset > used || count > LZNT1_CHUNK_BYTES - used)
+                            return FALSE;
+                        while (count--) {
+                            chunk[used] = chunk[used - offset];
+                            ++used;
+                        }
+                    } else {
+                        chunk[used++] = *input++;
+                    }
+                }
+            }
+        } else {
+            memcpy(chunk, input, length);
+            input = end;
+            used = length;
+        }
+        memset(chunk + used, 0, LZNT1_CHUNK_BYTES - used);
     }
+    memset(output + produced, 0, bytes - produced);
+    return TRUE;
+}
+
+/* A compression unit is entirely sparse, entirely raw, or a packed prefix
+ * followed by a sparse run. Runs can cross unit boundaries.
+ */
+static LONG ReadCompressedUnit(struct FSData *volume, struct NTFSRunLstEntry *run,
+                               UQUAD vcn, UBYTE *packed, UBYTE *output)
+{
+    UQUAD end = vcn + NTFS_COMPRESSION_CLUSTERS;
+    ULONG used = 0, bytes = NTFS_COMPRESSION_CLUSTERS * volume->clustersize;
+    BOOL sparse = FALSE;
+
+    while (vcn < end) {
+        ULONG count;
+        while (vcn >= run->next_vcn)
+            if (ReadNTFSRunList(run))
+                return ERROR_OBJECT_WRONG_TYPE;
+        if (vcn < run->curr_vcn)
+            return ERROR_OBJECT_WRONG_TYPE;
+        count = (run->next_vcn < end ? run->next_vcn : end) - vcn;
+        if (run->flags & RLEFLAG_SPARSE) {
+            sparse = TRUE;
+        } else {
+            UQUAD limit = volume->total_sectors / volume->cluster_sectors;
+            UQUAD lcn = run->curr_lcn, delta = vcn - run->curr_vcn;
+            LONG err;
+
+            if (sparse || lcn >= limit || delta >= limit - lcn || count > limit - lcn - delta)
+                return ERROR_OBJECT_WRONG_TYPE;
+            err = AccessDisk(volume, FALSE, (lcn + delta) * volume->cluster_sectors,
+                             count * volume->cluster_sectors, packed + used);
+            if (err)
+                return err;
+            used += count * volume->clustersize;
+        }
+        vcn += count;
+    }
+    if (used == bytes) {
+        memcpy(output, packed, bytes);
+    } else if (!DecodeLZNT1(packed, used, output, bytes)) {
+        return ERROR_OBJECT_WRONG_TYPE;
+    }
+    return 0;
+}
+
+static LONG ReadCompressedAttribute(struct NTFSMFTAttr *at, const struct MFTAttr *attr,
+                                    struct NTFSRunLstEntry *run, UBYTE *dest, UQUAD ofs, ULONG len)
+{
+    struct FSData *volume = at->mft->data;
+    ULONG bytes = NTFS_COMPRESSION_CLUSTERS * volume->clustersize;
+    UQUAD initial_vcn = run->next_vcn;
+    UBYTE *storage, *unit;
+    LONG err = 0;
+
+    if (AROS_LE2LONG(attr->type) != AT_DATA ||
+        (!initial_vcn && attr->data.non_resident.compression_unit != 4) ||
+        volume->clustersize > LZNT1_CHUNK_BYTES || bytes < LZNT1_CHUNK_BYTES ||
+        (at->flags & AF_GPOS) || run->next_vcn % NTFS_COMPRESSION_CLUSTERS)
+        return ERROR_NOT_IMPLEMENTED;
+    storage = AllocVec(2 * bytes, MEMF_ANY);
+    if (!storage)
+        return ERROR_NO_FREE_STORE;
+    unit = storage + bytes;
+    while (len) {
+        ULONG offset = ofs % bytes, copy = bytes - offset;
+        UQUAD vcn = (ofs / bytes) * NTFS_COMPRESSION_CLUSTERS;
+
+        if (copy > len)
+            copy = len;
+        if (vcn < initial_vcn) {
+            err = ERROR_OBJECT_WRONG_TYPE;
+            break;
+        }
+        err = ReadCompressedUnit(volume, run, vcn, storage, unit);
+        if (err)
+            break;
+        memcpy(dest, unit + offset, copy);
+        dest += copy;
+        len -= copy;
+        ofs += copy;
+    }
+    FreeVec(storage);
+    return err;
 }
 
 IPTR ReadMFTAttribData(struct NTFSMFTAttr *at, struct MFTAttr *attrentry, UBYTE *dest, UQUAD ofs, ULONG len, int cached)
@@ -4335,56 +4477,15 @@ IPTR ReadMFTAttribData(struct NTFSMFTAttr *at, struct MFTAttr *attrentry, UBYTE 
         return 0;
     }
 
-    if (AROS_LE2WORD(attrentry->attrflags) & FLAG_COMPRESSED) {
-        rle->flags |= RLEFLAG_COMPR;
-    } else {
-        rle->flags &= ~RLEFLAG_COMPR;
-    }
+    (void)cached;
     rle->mappingpair = (UBYTE *)attrentry + AROS_LE2WORD(attrentry->data.non_resident.mapping_pairs_offset);
     rle->mappingend = (UBYTE *)attrentry + AROS_LE2LONG(attrentry->length);
-
-    D(bug("[NTFS] %s: mappingpair @ 0x%p\n", __func__, rle->mappingpair));
-
-    if (rle->flags & RLEFLAG_COMPR) {
-        D(bug("[NTFS] %s: ## Compressed\n", __func__));
-        if (!cached) {
-            D(bug("[NTFS] %s: error - attribute cannot be compressed\n", __func__));
-            return ~0;
-        }
-
-        if (at->sbuf) {
-            if ((ofs & (~(COM_LEN - 1))) == at->save_pos) {
-                UQUAD n;
-
-                n = COM_LEN - (ofs - at->save_pos);
-                if (n > len)
-                    n = len;
-
-                CopyMem(at->sbuf + ofs - at->save_pos, dest, n);
-                if (n == len)
-                    return 0;
-
-                dest += n;
-                len -= n;
-                ofs += n;
-            }
-        } else {
-            at->sbuf = AllocMem(COM_LEN, MEMF_ANY);
-            if (at->sbuf == NULL) {
-                D(bug("[NTFS] %s: error - failed to allocate sbuf\n", __func__));
-                return ERROR_NO_FREE_STORE;
-            }
-            at->save_pos = 1;
-        }
-
-        D(vcn =) rle->target_vcn = (ofs >> COM_LOG_LEN) * (COM_SEC / at->mft->data->cluster_sectors);
-        rle->target_vcn &= ~0xF;
-    } else {
-        rle->target_vcn = (ofs >> SECTORSIZE_SHIFT) / at->mft->data->cluster_sectors;
-        D(vcn = rle->target_vcn);
-    }
-
     rle->next_vcn = AROS_LE2QUAD(attrentry->data.non_resident.lowest_vcn);
+    if (AROS_LE2WORD(attrentry->attrflags) & FLAG_COMPRESSED)
+        return ReadCompressedAttribute(at, attrentry, rle, dest, ofs, len);
+    rle->target_vcn = (ofs >> SECTORSIZE_SHIFT) / at->mft->data->cluster_sectors;
+    D(vcn = rle->target_vcn);
+
     if (rle->target_vcn < rle->next_vcn)
         return ERROR_OBJECT_WRONG_TYPE;
     rle->curr_lcn = 0;
@@ -4425,45 +4526,39 @@ IPTR ReadMFTAttribData(struct NTFSMFTAttr *at, struct MFTAttr *attrentry, UBYTE 
         return 0;
     }
 
-    if (!(rle->flags & RLEFLAG_COMPR)) {
-        ULONG remaining = len;
-        while (remaining != 0) {
-            UQUAD sector = ofs >> SECTORSIZE_SHIFT;
-            UQUAD vcn = sector / at->mft->data->cluster_sectors;
-            ULONG offset = ofs & (at->mft->data->sectorsize - 1);
-            ULONG copy = at->mft->data->sectorsize - offset;
-            if (copy > remaining)
-                copy = remaining;
-            while (vcn >= rle->next_vcn)
-                if (ReadNTFSRunList(rle))
-                    return ERROR_OBJECT_WRONG_TYPE;
-            if (rle->flags & RLEFLAG_SPARSE) {
-                memset(dest, 0, copy);
-            } else {
-                UQUAD cluster = vcn - rle->curr_vcn + rle->curr_lcn;
-                UQUAD block = cluster * at->mft->data->cluster_sectors +
-                    sector % at->mft->data->cluster_sectors;
-                if (cluster >= at->mft->data->total_sectors / at->mft->data->cluster_sectors ||
-                    block >= at->mft->data->total_sectors)
-                    return ERROR_OBJECT_WRONG_TYPE;
-                at->mft->cblock = Cache_GetBlock(at->mft->data->cache,
-                    block, &at->mft->cbuf);
-                if (at->mft->cblock == NULL)
-                    return IoErr() ? IoErr() : ERROR_UNKNOWN;
-                CopyMem(at->mft->cbuf + offset, dest, copy);
-                Cache_FreeBlock(at->mft->data->cache, at->mft->cblock);
-                at->mft->cblock = NULL;
-            }
-            dest += copy;
-            ofs += copy;
-            remaining -= copy;
+    ULONG remaining = len;
+    while (remaining != 0) {
+        UQUAD sector = ofs >> SECTORSIZE_SHIFT;
+        UQUAD vcn = sector / at->mft->data->cluster_sectors;
+        ULONG offset = ofs & (at->mft->data->sectorsize - 1);
+        ULONG copy = at->mft->data->sectorsize - offset;
+        if (copy > remaining)
+            copy = remaining;
+        while (vcn >= rle->next_vcn)
+            if (ReadNTFSRunList(rle))
+                return ERROR_OBJECT_WRONG_TYPE;
+        if (rle->flags & RLEFLAG_SPARSE) {
+            memset(dest, 0, copy);
+        } else {
+            UQUAD cluster = vcn - rle->curr_vcn + rle->curr_lcn;
+            UQUAD block = cluster * at->mft->data->cluster_sectors +
+                sector % at->mft->data->cluster_sectors;
+            if (cluster >= at->mft->data->total_sectors / at->mft->data->cluster_sectors ||
+                block >= at->mft->data->total_sectors)
+                return ERROR_OBJECT_WRONG_TYPE;
+            at->mft->cblock = Cache_GetBlock(at->mft->data->cache,
+                block, &at->mft->cbuf);
+            if (at->mft->cblock == NULL)
+                return IoErr() ? IoErr() : ERROR_UNKNOWN;
+            CopyMem(at->mft->cbuf + offset, dest, copy);
+            Cache_FreeBlock(at->mft->data->cache, at->mft->cblock);
+            at->mft->cblock = NULL;
         }
-        return 0;
+        dest += copy;
+        ofs += copy;
+        remaining -= copy;
     }
-
-    /* Warning : TODO - decompress block */
-    D(bug("[NTFS] %s: cannot decompress\n", __func__));
-    return ~0;
+    return 0;
 }
 
 IPTR ReadMFTAttrib(struct NTFSMFTAttr *at, UBYTE *dest, UQUAD ofs, ULONG len, int cached)
