@@ -29,6 +29,7 @@
 
 #include "ntfs_struct.h"
 #include "ntfs_constants.h"
+#include "ntfs_journal_disk.h"
 #include "cache.h"
 
 /* General metadata writes are still disabled. */
@@ -218,7 +219,8 @@ struct FSData {
 
     UQUAD                       journal_sector;
     UQUAD                       journal_serial;
-    UQUAD                       journal_home;
+    UQUAD                       journal_home[JOURNAL_PAGES];
+    ULONG                       journal_units;
     BOOL                        timestamps;
     BOOL                        journal_failed;
 

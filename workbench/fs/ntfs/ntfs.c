@@ -345,7 +345,7 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
 /* Match the entire home page against the initialized first $MFT run.
  * The reserved records used for pre-replay mount checks lie before it.
  */
-BOOL TimestampMFTPage(struct FSData *volume, UQUAD sector)
+static BOOL TimestampMFTPage(struct FSData *volume, UQUAD sector)
 {
     struct NTFSMFTAttr *at = &volume->mft.attr;
     struct MFTAttr *data = at->attr_cur;
@@ -376,7 +376,187 @@ BOOL TimestampMFTPage(struct FSData *volume, UQUAD sector)
     return position < length && NTFS_JOURNAL_BYTES <= length - position;
 }
 
-static LONG FindTimestamp(struct NTFSMFTEntry *mft, ULONG *offset)
+struct JournalRun {
+    UQUAD sector;
+    UQUAD sectors;
+    UQUAD size;
+};
+
+/* Journal targets must resolve entirely within a stable base record. */
+static struct MFTAttr *JournalAttribute(struct NTFSMFTEntry *mft, ULONG type, const char *name)
+{
+    const struct MFTRecordEntry *record = (const struct MFTRecordEntry *)mft->buf;
+    struct NTFSMFTAttr at;
+    struct MFTAttr *selected = NULL;
+    UBYTE *pos, *end;
+    ULONG chars = strlen(name);
+
+    INIT_MFTATTRIB(&at, mft);
+    pos = (UBYTE *)at.attr_nxt;
+    end = mft->buf + AROS_LE2LONG(record->bytes_in_use);
+    while (pos < end && end - pos >= sizeof(ULONG)) {
+        struct MFTAttr *attr = (struct MFTAttr *)pos;
+        ULONG attr_type = AROS_LE2LONG(attr->type), i;
+
+        if (attr_type == 0xffffffffUL)
+            break;
+        if (!NTFSAttributeFits(&at, attr) || attr_type == AT_ATTRIBUTE_LIST)
+            return NULL;
+
+        if (attr_type == type && attr->attrname_length == chars) {
+            for (i = 0; i < chars; ++i)
+                if (NTFSGet16(pos + AROS_LE2WORD(attr->attrname_offset) + 2 * i) != (UBYTE)name[i])
+                    break;
+            if (i == chars) {
+                if (selected)
+                    return NULL;
+                selected = attr;
+            }
+        }
+        pos += AROS_LE2LONG(attr->length);
+    }
+    return pos < end && end - pos >= sizeof(ULONG) && selected && !selected->attrflags
+        ? selected : NULL;
+}
+
+/* Resolve an initialized, contiguous base stream from a stable MFT record. */
+static BOOL JournalRun(struct NTFSMFTEntry *mft, ULONG type, const char *name,
+                       struct JournalRun *result)
+{
+    struct FSData *volume = mft->data;
+    struct MFTAttr *selected = JournalAttribute(mft, type, name);
+    struct NTFSRunLstEntry run = {0};
+
+    if (!selected || selected->residentflag != ATTR_NONRESIDENT_FORM ||
+        selected->data.non_resident.lowest_vcn)
+        return FALSE;
+    run.mappingpair = (UBYTE *)selected + AROS_LE2WORD(selected->data.non_resident.mapping_pairs_offset);
+    run.mappingend = (UBYTE *)selected + AROS_LE2LONG(selected->length);
+    if (ReadNTFSRunList(&run) || (run.flags & RLEFLAG_SPARSE) ||
+        run.mappingpair >= run.mappingend || *run.mappingpair ||
+        run.curr_lcn >= volume->total_sectors / volume->cluster_sectors ||
+        run.next_vcn > volume->total_sectors / volume->cluster_sectors - run.curr_lcn ||
+        run.next_vcn - 1 != AROS_LE2QUAD(selected->data.non_resident.highest_vcn) ||
+        run.next_vcn * volume->clustersize != AROS_LE2QUAD(selected->data.non_resident.allocated_size))
+        return FALSE;
+    result->size = AROS_LE2QUAD(selected->data.non_resident.valid_size);
+    result->sector = run.curr_lcn * volume->cluster_sectors;
+    result->sectors = run.next_vcn * volume->cluster_sectors;
+    return result->size && result->size == AROS_LE2QUAD(selected->data.non_resident.data_size) &&
+        result->size <= result->sectors << SECTORSIZE_SHIFT;
+}
+
+/* The formatter publishes exactly one live leaf at VCN zero. */
+static BOOL JournalRootIndex(struct NTFSMFTEntry *mft)
+{
+    struct MFTAttr *root = JournalAttribute(mft, AT_INDEX_ROOT, "$I30");
+    struct MFTAttr *bitmap = JournalAttribute(mft, AT_BITMAP, "$I30");
+    const UBYTE *value, *header, *entry;
+    ULONG size, first, used, allocated, i;
+
+    if (!root || root->residentflag != ATTR_RESIDENT_FORM ||
+        !bitmap || bitmap->residentflag != ATTR_RESIDENT_FORM)
+        return FALSE;
+
+    value = (const UBYTE *)root + AROS_LE2WORD(root->data.resident.value_offset);
+    size = AROS_LE2LONG(root->data.resident.value_length);
+    if (size < 56 || NTFSGet32(value) != AT_FILENAME || NTFSGet32(value + 4) != 1 ||
+        NTFSGet32(value + 8) != NTFS_JOURNAL_BYTES || value[12] != 1)
+        return FALSE;
+    header = value + 16;
+    first = NTFSGet32(header);
+    used = NTFSGet32(header + 4);
+    allocated = NTFSGet32(header + 8);
+    if (header[12] != 1 || first < 16 || (first & 7) || first > used ||
+        used - first != 24 || used > allocated || allocated > size - 16)
+        return FALSE;
+    entry = header + first;
+    if (NTFSGet16(entry + 8) != 24 || NTFSGet16(entry + 10) ||
+        NTFSGet16(entry + 12) != (INDEX_ENTRY_NODE | INDEX_ENTRY_END) ||
+        NTFSGet64(entry + 16))
+        return FALSE;
+
+    value = (const UBYTE *)bitmap + AROS_LE2WORD(bitmap->data.resident.value_offset);
+    size = AROS_LE2LONG(bitmap->data.resident.value_length);
+    if (!size || value[0] != 1)
+        return FALSE;
+    for (i = 1; i < size; ++i)
+        if (value[i])
+            return FALSE;
+    return TRUE;
+}
+
+static BOOL JournalRecordRun(struct FSData *volume, ULONG number, ULONG type,
+                             const char *name, struct JournalRun *result)
+{
+    struct NTFSMFTEntry entry = { .data = volume, .mftrec_no = number };
+    BOOL ok = FALSE;
+
+    if (!InitMFTEntry(&entry, number))
+        ok = (number != MFT_REC_ROOT || JournalRootIndex(&entry)) &&
+            JournalRun(&entry, type, name, result);
+    FreeMFTAttrib(&entry.attr);
+    if (entry.buf)
+        FreeMem(entry.buf, volume->mft_size << SECTORSIZE_SHIFT);
+    return ok;
+}
+
+BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
+{
+    struct JournalRun mft, mirror, index, mft_bitmap, volume_bitmap;
+    UQUAD homes[JOURNAL_PAGES];
+    ULONG i, j;
+
+    if (!TimestampMFTPage(volume, mft_home))
+        return FALSE;
+    if (volume->journal_units == NTFS_JOURNAL_V3_UNITS) {
+        volume->journal_home[JOURNAL_MFT] = mft_home;
+        return TRUE;
+    }
+    if (volume->idx_size != NTFS_JOURNAL_SECTORS ||
+        !JournalRun(&volume->mft, AT_DATA, "", &mft) || mft.sector != volume->mft_start ||
+        !JournalRun(&volume->mft, AT_BITMAP, "", &mft_bitmap) ||
+        mft_bitmap.size < ((mft.size >> 10) + 7) / 8 || mft_bitmap.sectors != NTFS_JOURNAL_SECTORS ||
+        !JournalRecordRun(volume, MFT_REC_MFTMIRR, AT_DATA, "", &mirror) ||
+        mirror.size != NTFS_JOURNAL_BYTES ||
+        !JournalRecordRun(volume, MFT_REC_ROOT, AT_INDEX_ALLOCATION, "$I30", &index) ||
+        index.size != NTFS_JOURNAL_BYTES || index.sectors != NTFS_JOURNAL_SECTORS ||
+        !JournalRecordRun(volume, MFT_REC_BITMAP, AT_DATA, "", &volume_bitmap) ||
+        volume_bitmap.size < (volume->total_sectors / volume->cluster_sectors + 7) / 8)
+        return FALSE;
+
+    /* The fixed streams must be distinct, and beyond the boot file. */
+    {
+        const struct JournalRun runs[] = {mft, mirror, index, mft_bitmap, volume_bitmap};
+
+        for (i = 0; i < sizeof(runs) / sizeof(runs[0]); ++i) {
+            if (runs[i].sector < 2 * NTFS_JOURNAL_SECTORS)
+                return FALSE;
+            for (j = 0; j < i; ++j)
+                if (runs[i].sector < runs[j].sector + runs[j].sectors &&
+                    runs[j].sector < runs[i].sector + runs[i].sectors)
+                    return FALSE;
+        }
+    }
+    homes[JOURNAL_MFT] = mft_home;
+    homes[JOURNAL_ROOT_INDEX] = index.sector;
+    homes[JOURNAL_MFT_BITMAP] = mft_bitmap.sector;
+    /* This profile can only journal the first 4 KiB of the volume bitmap. */
+    homes[JOURNAL_VOLUME_BITMAP] = volume_bitmap.sector;
+    memcpy(volume->journal_home, homes, sizeof(homes));
+    return TRUE;
+}
+
+#define NTFS_FILE_NAME_FIXED 66u
+#define NTFS_FILE_NAME_MODIFIED 16u
+
+struct TimestampFields {
+    ULONG standard;
+    ULONG name;
+    ULONG name_size;
+};
+
+static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct TimestampFields *fields)
 {
     struct MFTRecordEntry *record = (struct MFTRecordEntry *)mft->buf;
     struct NTFSMFTAttr at;
@@ -407,8 +587,9 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, ULONG *offset)
             if (attributes & (ATTR_SYSTEM | ATTR_DOSDIRECTORY | ATTR_DEVICE |
                 ATTR_SPARSE | ATTR_REPARSE | ATTR_COMPRESSED | ATTR_OFFLINE | ATTR_ENCRYPTED))
                 return ERROR_NOT_IMPLEMENTED;
-            *offset = info - mft->buf + STDINFO_MODIFIED_TIME;
-            if (*offset + sizeof(UQUAD) <= AROS_LE2LONG(record->bytes_in_use))
+            fields->standard = info - mft->buf + STDINFO_MODIFIED_TIME;
+            if ((!multi || fields->name_size) &&
+                fields->standard + sizeof(UQUAD) <= AROS_LE2LONG(record->bytes_in_use))
                 return 0;
             break;
         }
@@ -421,20 +602,89 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, ULONG *offset)
                 AROS_LE2LONG(entry->data.resident.value_length) < STDINFO_FILE_ATTRIBUTES + sizeof(ULONG))
                 break;
             info = pos + AROS_LE2WORD(entry->data.resident.value_offset);
+        } else if (multi && type == AT_FILENAME) {
+            ULONG size = AROS_LE2LONG(entry->data.resident.value_length);
+            const UBYTE *value;
+
+            if (fields->name_size || entry->residentflag != ATTR_RESIDENT_FORM ||
+                entry->attrname_length || entry->attrflags || size < NTFS_FILE_NAME_FIXED)
+                break;
+            value = pos + AROS_LE2WORD(entry->data.resident.value_offset);
+            if (!value[64] || size != NTFS_FILE_NAME_FIXED + 2u * value[64] ||
+                value[65] == 2 || value[65] > 3)
+                break;
+            fields->name = value - mft->buf;
+            fields->name_size = size;
         }
         pos += AROS_LE2LONG(entry->length);
     }
     return ERROR_NOT_IMPLEMENTED;
 }
 
+/* The first multi-page operation updates a single linked file in the root.
+ * Match the leaf entry by full file reference and the FILE_NAME key.
+ */
+static UBYTE *IndexTimestamp(UBYTE *index, const UBYTE *name, ULONG name_size, UQUAD reference)
+{
+    UBYTE *header = index + 24, *found = NULL;
+    ULONG pos = NTFSGet32(header), used = NTFSGet32(header + 4);
+    ULONG allocated = NTFSGet32(header + 8);
+    ULONG usa_end = NTFSGet16(index + 4) + 2 * NTFSGet16(index + 6);
+
+    if (NTFSGet64(index + 16) || header[12] || pos < 16 || (pos & 7) ||
+        pos >= used || used > allocated || allocated > NTFS_JOURNAL_BYTES - 24 ||
+        pos + 24 < usa_end)
+        return NULL;
+    while (used - pos >= 16) {
+        UBYTE *entry = header + pos, *key = entry + 16;
+        ULONG length = NTFSGet16(entry + 8), key_size = NTFSGet16(entry + 10);
+        ULONG flags = NTFSGet16(entry + 12);
+
+        if (length < 16 || (length & 7) || length > used - pos)
+            return NULL;
+        if (flags == INDEX_ENTRY_END)
+            return length == 16 && !key_size && length == used - pos ? found : NULL;
+        if (flags || key_size < NTFS_FILE_NAME_FIXED || key_size > length - 16 ||
+            key_size != NTFS_FILE_NAME_FIXED + 2u * key[64])
+            return NULL;
+        if (NTFSGet64(entry) == reference) {
+            if (found || key_size != name_size || memcmp(key, name, sizeof(UQUAD)) ||
+                memcmp(key + 64, name + 64, name_size - 64))
+                return NULL;
+            found = key + NTFS_FILE_NAME_MODIFIED;
+        }
+        pos += length;
+    }
+    return NULL;
+}
+
+static void RefreshTimestampLocks(struct NTFSMFTEntry *mft, const UBYTE *record, ULONG bytes)
+{
+    struct GlobalLock *global_lock;
+
+    ForeachNode(&mft->data->info->locks, global_lock) {
+        struct MinNode *node;
+        ForeachNode(&global_lock->locks, node) {
+            struct ExtFileLock *peer = LOCKFROMNODE(node);
+            struct NTFSMFTEntry *entry = peer->entry ? peer->entry->entry : NULL;
+            if (entry && entry->buf && entry->mftrec_no == mft->mftrec_no &&
+                entry->indexed_sequence == mft->indexed_sequence)
+                memcpy(entry->buf, record, bytes);
+        }
+    }
+}
+
 LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *changed)
 {
     struct NTFSMFTEntry *mft = lock->entry->entry;
     struct FSData *volume = mft->data;
+    struct JournalImages images[JOURNAL_PAGES] = {0};
+    struct TimestampFields fields = {0};
+    BOOL multi = volume->journal_units == NTFS_JOURNAL_UNITS;
     UQUAD sector = volume->mft_start + (UQUAD)mft->mftrec_no * volume->mft_size;
-    UQUAD home = volume->journal_home, time;
-    ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT, field;
-    UBYTE *before, *after, *decoded, *record;
+    UQUAD home = volume->journal_home[JOURNAL_MFT], time;
+    ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT, mask = 0;
+    UBYTE *storage, *decoded, *record;
     LONG err;
 
     if (!DateStampToNTFS(date, &time))
@@ -442,50 +692,81 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
     if (mft->mftrec_no < MFT_FIRST_USER_RECORD || sector < home ||
         sector - home > NTFS_JOURNAL_SECTORS - volume->mft_size)
         return ERROR_NOT_IMPLEMENTED;
-    if ((err = FindTimestamp(mft, &field)) != 0)
+    err = FindTimestamp(mft, multi, &fields);
+    if (err)
         return err;
+    if (multi) {
+        const struct NTFSMFTEntry *parent = lock->dir ? &lock->dir->ioh.mft : NULL;
+        const struct MFTRecordEntry *root = parent ? (const struct MFTRecordEntry *)parent->buf : NULL;
+        UQUAD file_parent = NTFSGet64(mft->buf + fields.name);
 
-    before = AllocVec(2 * NTFS_JOURNAL_BYTES + bytes, MEMF_ANY);
-    if (!before)
+        if (!root || parent->mftrec_no != MFT_REC_ROOT ||
+            file_parent != (((UQUAD)AROS_LE2WORD(root->sequence_number) << 48) | MFT_REC_ROOT))
+            return ERROR_NOT_IMPLEMENTED;
+    }
+
+    storage = AllocVec((multi ? 5 : 2) * NTFS_JOURNAL_BYTES + bytes, MEMF_ANY);
+    if (!storage)
         return ERROR_NO_FREE_STORE;
-    after = before + NTFS_JOURNAL_BYTES;
-    decoded = after + NTFS_JOURNAL_BYTES;
-    record = after + ((sector - home) << SECTORSIZE_SHIFT);
+    images[JOURNAL_MFT].before = storage;
+    images[JOURNAL_MFT].after = storage + NTFS_JOURNAL_BYTES;
+    decoded = storage + 2 * NTFS_JOURNAL_BYTES;
+    record = images[JOURNAL_MFT].after + ((sector - home) << SECTORSIZE_SHIFT);
     err = ERROR_UNKNOWN;
-    if (AccessJournalBlock(volume, FALSE, home, before) == 0) {
-        memcpy(after, before, NTFS_JOURNAL_BYTES);
-        memcpy(decoded, record, bytes);
-        if (!NTFSRestoreRecord(decoded, bytes, "FILE") && !memcmp(decoded, mft->buf, bytes)) {
-            if (memcmp(decoded + field, &time, sizeof(time)) == 0)
-                err = 0;
-            else {
-                memcpy(decoded + field, &time, sizeof(time));
-                err = NTFSProtectRecord(decoded, record, bytes, "FILE");
-                if (!err) {
-                    memcpy(decoded, record, bytes);
-                    err = NTFSRestoreRecord(decoded, bytes, "FILE");
-                }
-                if (!err)
-                    err = CommitTimestampJournal(volume, before, after);
-                if (!err) {
-                    struct GlobalLock *global_lock;
-                    *changed = TRUE;
-                    Cache_RefreshSectors(volume->cache, home, NTFS_JOURNAL_SECTORS, after);
-                    ForeachNode(&volume->info->locks, global_lock) {
-                        struct MinNode *node;
-                        ForeachNode(&global_lock->locks, node) {
-                            struct ExtFileLock *peer = LOCKFROMNODE(node);
-                            struct NTFSMFTEntry *entry = peer->entry ? peer->entry->entry : NULL;
-                            if (entry && entry->buf && entry->mftrec_no == mft->mftrec_no &&
-                                entry->indexed_sequence == mft->indexed_sequence)
-                                memcpy(entry->buf, decoded, bytes);
-                        }
-                    }
-                }
-            }
+
+    if (AccessJournalBlock(volume, FALSE, home, images[JOURNAL_MFT].before))
+        goto done;
+    memcpy(images[JOURNAL_MFT].after, storage, NTFS_JOURNAL_BYTES);
+    memcpy(decoded, record, bytes);
+    if (NTFSRestoreRecord(decoded, bytes, "FILE") || memcmp(decoded, mft->buf, bytes))
+        goto done;
+
+    if (multi) {
+        UBYTE *index = decoded + bytes + 2 * NTFS_JOURNAL_BYTES;
+        UBYTE *field;
+        UQUAD reference = (UQUAD)mft->indexed_sequence << 48 | mft->mftrec_no;
+
+        images[JOURNAL_ROOT_INDEX].before = decoded + bytes;
+        images[JOURNAL_ROOT_INDEX].after = decoded + bytes + NTFS_JOURNAL_BYTES;
+        if (AccessJournalBlock(volume, FALSE, volume->journal_home[JOURNAL_ROOT_INDEX],
+                               images[JOURNAL_ROOT_INDEX].before))
+            goto done;
+        memcpy(index, images[JOURNAL_ROOT_INDEX].before, NTFS_JOURNAL_BYTES);
+        if (NTFSRestoreRecord(index, NTFS_JOURNAL_BYTES, "INDX"))
+            goto done;
+        field = IndexTimestamp(index, decoded + fields.name, fields.name_size, reference);
+        if (!field)
+            goto done;
+        if (memcmp(field, &time, sizeof(time))) {
+            memcpy(field, &time, sizeof(time));
+            if (NTFSProtectRecord(index, images[JOURNAL_ROOT_INDEX].after, NTFS_JOURNAL_BYTES, "INDX"))
+                goto done;
+            mask |= 1u << JOURNAL_ROOT_INDEX;
         }
     }
-    FreeVec(before);
+
+    if (memcmp(decoded + fields.standard, &time, sizeof(time)) ||
+        (multi && memcmp(decoded + fields.name + NTFS_FILE_NAME_MODIFIED, &time, sizeof(time)))) {
+        memcpy(decoded + fields.standard, &time, sizeof(time));
+        if (multi)
+            memcpy(decoded + fields.name + NTFS_FILE_NAME_MODIFIED, &time, sizeof(time));
+        if (NTFSProtectRecord(decoded, record, bytes, "FILE"))
+            goto done;
+        memcpy(decoded, record, bytes);
+        if (NTFSRestoreRecord(decoded, bytes, "FILE"))
+            goto done;
+        mask |= 1u << JOURNAL_MFT;
+    }
+
+    err = CommitJournal(volume, images, mask);
+    if (!err && mask) {
+        *changed = TRUE;
+        if (mask & (1u << JOURNAL_MFT))
+            RefreshTimestampLocks(mft, decoded, bytes);
+    }
+
+done:
+    FreeVec(storage);
     return err;
 }
 
@@ -1222,8 +1503,7 @@ LONG ReadBootSector(struct FSData *fs_data )
     UQUAD volserial;
     BOOL invalid = FALSE;
     BOOL clean_volume = FALSE, hibernation_file = FALSE;
-    APTR journal_pin = NULL;
-    UBYTE *journal_image = NULL;
+    struct JournalReplay replay = {0};
     int i;
 
     D(bug("[NTFS]: %s()\n", __func__));
@@ -1422,7 +1702,7 @@ LONG ReadBootSector(struct FSData *fs_data )
     }
 
     if (fs_data->timestamps) {
-        err = StartTimestampJournal(fs_data, partition_sectors, volserial, &journal_pin, &journal_image);
+        err = StartJournal(fs_data, partition_sectors, volserial, &replay);
         if (err)
             goto cleanup;
     }
@@ -1546,12 +1826,11 @@ LONG ReadBootSector(struct FSData *fs_data )
     }
 
     fs_data->timestamps = fs_data->timestamps && clean_volume && !hibernation_file;
-    if (journal_pin) {
-        err = fs_data->timestamps ? ReplayTimestampJournal(fs_data, journal_image) :
-            ERROR_DISK_WRITE_PROTECTED;
+    if (replay.mask) {
+        err = fs_data->timestamps ? ReplayJournal(fs_data, &replay) : ERROR_DISK_WRITE_PROTECTED;
         if (err)
             goto cleanup;
-        Cache_FreeBlock(fs_data->cache, journal_pin);
+        ReleaseJournalReplay(fs_data, &replay);
     }
     fs_data->overwrite = clean_volume && !hibernation_file && CheckWriteMedia(fs_data);
     bug("[NTFS] %s: successfully detected NTFS Filesystem.\n", __func__);
@@ -1560,8 +1839,7 @@ LONG ReadBootSector(struct FSData *fs_data )
     return 0;
 
 cleanup:
-    if (journal_pin)
-        Cache_FreeBlock(fs_data->cache, journal_pin);
+    ReleaseJournalReplay(fs_data, &replay);
     if (boot)
         FreeMem(boot, bsize);
 
