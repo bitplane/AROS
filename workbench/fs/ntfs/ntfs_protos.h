@@ -69,7 +69,7 @@ IPTR ReadMFTAttribData(struct NTFSMFTAttr *, struct MFTAttr *, UBYTE *, UQUAD, U
 IPTR ReadMFTAttrib(struct NTFSMFTAttr *, UBYTE *, UQUAD, ULONG, int);
 LONG RecheckOverwriteMFT(struct NTFSMFTEntry *);
 LONG OverwriteMFTData(struct NTFSMFTEntry *, UQUAD, UBYTE *, ULONG, ULONG *);
-BOOL TimestampMFTPage(struct FSData *, UQUAD);
+BOOL JournalHomePages(struct FSData *, UQUAD mft_home);
 LONG SetMFTDate(struct ExtFileLock *, const struct DateStamp *, BOOL *changed);
 struct MFTAttr *MapMFTAttrib (struct NTFSMFTAttr *, struct NTFSMFTEntry *, UBYTE);
 struct MFTAttr *FindMFTAttrib(struct NTFSMFTAttr *, UBYTE);

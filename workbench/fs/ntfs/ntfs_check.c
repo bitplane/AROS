@@ -48,6 +48,7 @@ struct Image {
     uint32_t mft;
     uint32_t mirror;
     uint32_t journal_home;
+    unsigned journal_units;
     uint8_t *used;
     uint8_t *files;
     uint8_t *disk_used;
@@ -271,12 +272,22 @@ static int ImageEnvelope(struct Image *image, const uint8_t *boot, uint32_t leng
 {
     uint8_t block[IMAGE_CLUSTER];
     uint64_t home;
+    unsigned units;
+    const char *magic;
 
     if (length == volume_bytes)
         return 1;
-    if (length != volume_bytes + NTFS_JOURNAL_UNITS * IMAGE_CLUSTER ||
-        !ReadAt(image->file, volume_bytes, block, sizeof(block)) ||
-        memcmp(block, NTFS_JOURNAL_OWNER, 8) ||
+    if (length == volume_bytes + NTFS_JOURNAL_UNITS * IMAGE_CLUSTER) {
+        units = NTFS_JOURNAL_UNITS;
+        magic = NTFS_JOURNAL_OWNER;
+    } else if (length == volume_bytes + NTFS_JOURNAL_V3_UNITS * IMAGE_CLUSTER) {
+        units = NTFS_JOURNAL_V3_UNITS;
+        magic = NTFS_JOURNAL_V3_OWNER;
+    } else {
+        return 0;
+    }
+    if (!ReadAt(image->file, volume_bytes, block, sizeof(block)) ||
+        memcmp(block, magic, 8) ||
         NTFSGet64(block + NTFS_JOURNAL_SERIAL_OFFSET) != NTFSGet64(boot + 72) ||
         !JournalPartitionStartFits(NTFSGet64(block + NTFS_JOURNAL_PARTITION_OFFSET), length) ||
         NTFSGet64(block + NTFS_JOURNAL_SECTORS_OFFSET) != NTFSGet64(boot + 40) ||
@@ -288,8 +299,9 @@ static int ImageEnvelope(struct Image *image, const uint8_t *boot, uint32_t leng
     if (!home || home >= NTFSGet64(boot + 40) || home % NTFS_JOURNAL_SECTORS)
         return 0;
     image->journal_home = home / NTFS_JOURNAL_SECTORS;
+    image->journal_units = units;
 
-    if (!ReadAt(image->file, volume_bytes + JOURNAL_TOKEN_UNIT * IMAGE_CLUSTER, block, sizeof(block)) ||
+    if (!ReadAt(image->file, volume_bytes + (units - 1) * IMAGE_CLUSTER, block, sizeof(block)) ||
         !Filled(block, sizeof(block), 0))
         return 0;
     return 1;
@@ -346,6 +358,9 @@ static int LoadMetadata(struct Image *image)
         return 0;
     if (!FindAttr(record, AT_BITMAP, "", &a) || a.size < BitmapBytes(image->records))
         return 0;
+    if (image->journal_units == NTFS_JOURNAL_UNITS &&
+        (!a.nonresident || !WalkRuns(image, &a, 0, NULL, &stream) || stream.clusters != 1))
+        return 0;
     image->file_bitmap_size = a.size;
     image->files = LoadStream(image, &a, BitmapBytes(IMAGE_MAX_RECORDS));
     if (!image->files)
@@ -377,6 +392,8 @@ static int LoadMetadata(struct Image *image)
         return 0;
     if (!ReadRecord(image, 6, record) || !DecodeFile(record, 6) ||
         !FindAttr(record, AT_DATA, "", &a) || a.size < BitmapBytes(image->clusters))
+        return 0;
+    if (image->journal_units == NTFS_JOURNAL_UNITS && !a.nonresident)
         return 0;
     image->cluster_bitmap_size = a.size;
     image->disk_used = LoadStream(image, &a, BitmapBytes(image->clusters) + 8);
@@ -700,7 +717,8 @@ static int CheckDirectory(struct Image *image, uint32_t id)
     if (branch > 1 || !CheckEntries(image, id, a.value + 16, a.size - 16, branch))
         return 0;
     if (!branch)
-        return !FindAttr(record, AT_INDEX_ALLOCATION, "$I30", &a) &&
+        return !(id == ROOT_RECORD && image->journal_units == NTFS_JOURNAL_UNITS) &&
+            !FindAttr(record, AT_INDEX_ALLOCATION, "$I30", &a) &&
             !FindAttr(record, AT_BITMAP, "$I30", &a);
 
     if (!FindAttr(record, AT_INDEX_ALLOCATION, "$I30", &a) || !a.nonresident ||

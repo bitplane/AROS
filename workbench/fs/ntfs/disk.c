@@ -540,7 +540,7 @@ ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nbloc
 /* Used before enabling writes, after mount geometry has bounded the tail. */
 ULONG ReadJournalTail(struct FSData *volume, ULONG unit, UBYTE *data)
 {
-    if (!volume->journal_sector || unit >= NTFS_JOURNAL_UNITS)
+    if (!volume->journal_sector || unit >= volume->journal_units)
         return IOERR_BADADDRESS;
     if (!glob->disk_inserted)
         return TDERR_DiskChanged;
@@ -552,9 +552,14 @@ ULONG AccessJournalBlock(struct FSData *volume, BOOL write, UQUAD sector, UBYTE 
 {
     UQUAD start = volume->journal_sector;
 
-    BOOL home = volume->journal_home && sector == volume->journal_home;
-    BOOL journal = sector >= start && sector - start < NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS &&
+    BOOL journal = sector >= start && sector - start < volume->journal_units * NTFS_JOURNAL_SECTORS &&
         !(sector & (NTFS_JOURNAL_SECTORS - 1)) && (!write || sector != start);
+    BOOL home = FALSE;
+    ULONG page;
+
+    for (page = 0; page < JOURNAL_PAGES; ++page)
+        if (volume->journal_home[page] && sector == volume->journal_home[page])
+            home = TRUE;
 
     if (!start || !(home || journal))
         return IOERR_BADADDRESS;
