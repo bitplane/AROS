@@ -596,7 +596,9 @@ BOOL JournalDataCluster(const struct FSData *volume, UQUAD lcn)
     return volume->journal_data_first && lcn >= volume->journal_data_first &&
         lcn < volume->total_sectors / NTFS_JOURNAL_SECTORS &&
         lcn != volume->journal_mirror && lcn != volume->journal_home[JOURNAL_ROOT_INDEX] / NTFS_JOURNAL_SECTORS &&
-        (volume->journal_mft_run_count <= 1 || !JournalMFTExtentOverlap(volume, lcn, 1));
+        ((volume->journal_mft_run_count <= 1 &&
+          volume->journal_limit[JOURNAL_MFT_BITMAP] / NTFS_JOURNAL_SECTORS <= volume->journal_data_first) ||
+         !JournalMFTExtentOverlap(volume, lcn, 1));
 }
 
 ULONG WriteJournalDataCluster(struct FSData *volume, UQUAD lcn, UBYTE *data)
