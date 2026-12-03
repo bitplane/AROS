@@ -1073,6 +1073,8 @@ struct TimestampFields {
     ULONG standard;
     ULONG name;
     ULONG name_size;
+    ULONG alias;
+    ULONG alias_size;
 };
 
 static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct TimestampFields *fields)
@@ -1081,15 +1083,18 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct Timestamp
     struct NTFSMFTAttr at;
     UBYTE *end, *pos;
     UBYTE *info = NULL;
-    ULONG attributes;
+    ULONG attributes, links;
 
     if (!ValidateMFTRecord(record, mft->data->mft_size << SECTORSIZE_SHIFT) ||
         AROS_LE2WORD(record->flags) != FILERECORD_SEGMENT_IN_USE ||
         mft->indexed_sequence == 0 ||
         mft->indexed_sequence != AROS_LE2WORD(record->sequence_number) ||
-        AROS_LE2WORD(record->link_count) != 1 ||
         record->base_mft_record.seg_low || record->base_mft_record.seg_high ||
         record->base_mft_record.seg_sn)
+        return ERROR_NOT_IMPLEMENTED;
+
+    links = AROS_LE2WORD(record->link_count);
+    if (links != 1 && (!multi || links != 2))
         return ERROR_NOT_IMPLEMENTED;
 
     INIT_MFTATTRIB(&at, mft);
@@ -1107,8 +1112,16 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct Timestamp
                 ATTR_REPARSE | ATTR_OFFLINE | ATTR_ENCRYPTED))
                 return ERROR_NOT_IMPLEMENTED;
             fields->standard = info - mft->buf + STDINFO_MODIFIED_TIME;
-            if ((!multi || fields->name_size) &&
-                fields->standard + sizeof(UQUAD) <= AROS_LE2LONG(record->bytes_in_use))
+            if (multi && (!fields->name_size || links != 1u + !!fields->alias_size))
+                break;
+            if (fields->alias_size) {
+                const UBYTE *name = mft->buf + fields->name, *alias = mft->buf + fields->alias;
+
+                /* A single Win32 name and its DOS alias describe one link. */
+                if (name[65] != 1 || NTFSGet64(name) != NTFSGet64(alias))
+                    break;
+            }
+            if (fields->standard + sizeof(UQUAD) <= AROS_LE2LONG(record->bytes_in_use))
                 return 0;
             break;
         }
@@ -1125,15 +1138,22 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct Timestamp
             ULONG size = AROS_LE2LONG(entry->data.resident.value_length);
             const UBYTE *value;
 
-            if (fields->name_size || entry->residentflag != ATTR_RESIDENT_FORM ||
-                entry->attrname_length || entry->attrflags || size < NTFS_FILE_NAME_FIXED)
+            if (entry->residentflag != ATTR_RESIDENT_FORM || entry->attrname_length || entry->attrflags || size < NTFS_FILE_NAME_FIXED)
                 break;
             value = pos + AROS_LE2WORD(entry->data.resident.value_offset);
-            if (!value[64] || size != NTFS_FILE_NAME_FIXED + 2u * value[64] ||
-                value[65] == 2 || value[65] > 3)
+            if (!value[64] || size != NTFS_FILE_NAME_FIXED + 2u * value[64] || value[65] > 3)
                 break;
-            fields->name = value - mft->buf;
-            fields->name_size = size;
+            if (value[65] == 2) {
+                if (fields->alias_size)
+                    break;
+                fields->alias = value - mft->buf;
+                fields->alias_size = size;
+            } else {
+                if (fields->name_size)
+                    break;
+                fields->name = value - mft->buf;
+                fields->name_size = size;
+            }
         }
         pos += AROS_LE2LONG(entry->length);
     }
@@ -1169,9 +1189,9 @@ static UBYTE *IndexFileName(UBYTE *header, const UBYTE *name, ULONG name_size, U
         if (key_size < NTFS_FILE_NAME_FIXED || key_size > length - minimum ||
             key_size != NTFS_FILE_NAME_FIXED + 2u * key[64])
             return NULL;
-        if (NTFSGet64(entry) == reference) {
-            if (found || key_size != name_size || memcmp(key, name, sizeof(UQUAD)) ||
-                memcmp(key + 64, name + 64, name_size - 64))
+        if (NTFSGet64(entry) == reference && key_size == name_size &&
+            !memcmp(key, name, sizeof(UQUAD)) && !memcmp(key + 64, name + 64, name_size - 64)) {
+            if (found)
                 return NULL;
             found = key;
         }
@@ -1344,6 +1364,79 @@ static LONG ReadWriteIndexKey(struct ExtFileLock *lock, struct NTFSMFTEntry *ent
     return ReadWriteIndexBlock(volume, directory, vcn, scratch, index, image);
 }
 
+/* The DOS name can sort into a different index block from the long name.
+ * Data and date updates leave the MFT bitmap journal slot available.
+ */
+static LONG ReadAliasIndexKey(struct FSData *volume, const struct WriteIndex *long_index,
+                              const UBYTE *name, ULONG size, UQUAD reference,
+                              struct WriteIndex *index, struct JournalImages *image,
+                              UBYTE **storage, UBYTE **alias)
+{
+    UQUAD parent = NTFSGet64(name), directory = parent & MFTREF_MASK;
+    UBYTE *scratch;
+    ULONG depth;
+    LONG err;
+
+    *alias = IndexFileName(long_index->header, name, size, reference);
+    if (*alias)
+        return 0;
+    if (volume->journal_units != NTFS_JOURNAL_UNITS)
+        return ERROR_NOT_IMPLEMENTED;
+    *storage = AllocVec(3 * NTFS_JOURNAL_BYTES, MEMF_ANY);
+    if (!*storage)
+        return ERROR_NO_FREE_STORE;
+    image->before = *storage;
+    image->after = *storage + NTFS_JOURNAL_BYTES;
+    scratch = *storage + 2 * NTFS_JOURNAL_BYTES;
+
+    err = ReadResidentWriteIndex(volume, directory, scratch, index, image, FALSE);
+    for (depth = 0; !err && depth <= 16; ++depth) {
+        UBYTE *header = index->header;
+        ULONG pos = NTFSGet32(header), used = NTFSGet32(header + 4);
+
+        if (index->reference != parent)
+            return ERROR_OBJECT_WRONG_TYPE;
+        *alias = IndexFileName(header, name, size, reference);
+        if (*alias)
+            return 0;
+        if (!header[12])
+            return ERROR_OBJECT_WRONG_TYPE;
+        while (used - pos >= 24) {
+            const UBYTE *entry = header + pos, *key = entry + 16;
+            ULONG bytes = NTFSGet16(entry + 8), length = NTFSGet16(entry + 10);
+            ULONG flags = NTFSGet16(entry + 12);
+            LONG order = -1;
+
+            if (bytes < 24 || (bytes & 7) || bytes > used - pos ||
+                (flags & ~3u) || !(flags & INDEX_ENTRY_NODE))
+                return ERROR_OBJECT_WRONG_TYPE;
+            if (flags & INDEX_ENTRY_END) {
+                if (bytes != 24 || length || bytes != used - pos)
+                    return ERROR_OBJECT_WRONG_TYPE;
+            } else {
+                if (length < NTFS_FILE_NAME_FIXED || length > bytes - 24 ||
+                    length != NTFS_FILE_NAME_FIXED + 2u * key[64])
+                    return ERROR_OBJECT_WRONG_TYPE;
+                err = CompareNTFSName(volume, name + NTFS_FILE_NAME_FIXED, name[64],
+                                      key + NTFS_FILE_NAME_FIXED, key[64], &order);
+                if (err)
+                    return err;
+                if (!order)
+                    return ERROR_OBJECT_WRONG_TYPE;
+            }
+            if (order < 0) {
+                err = ReadWriteIndexBlock(volume, directory, NTFSGet64(entry + bytes - 8),
+                                          scratch, index, image);
+                break;
+            }
+            pos += bytes;
+        }
+        if (used - pos < 24)
+            return ERROR_OBJECT_WRONG_TYPE;
+    }
+    return err ? err : ERROR_OBJECT_WRONG_TYPE;
+}
+
 static ULONG WriteIndexCapacity(const struct WriteIndex *index)
 {
     if (index->image->kind == JOURNAL_ROOT_INDEX || index->image->kind == JOURNAL_INDEX_BLOCK)
@@ -1398,12 +1491,13 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
     struct FSData *volume = mft->data;
     struct JournalImages images[JOURNAL_PAGES] = {0};
     struct TimestampFields fields = {0};
-    struct WriteIndex directory;
+    struct WriteIndex directory, alias_index = {0};
     BOOL multi = volume->journal_units >= NTFS_JOURNAL_V4_UNITS;
     UQUAD sector = JournalMFTRecordSector(volume, mft->mftrec_no);
     UQUAD home = volume->journal_home[JOURNAL_MFT], time;
     ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT, mask = 0;
     UBYTE *storage, *decoded, *record;
+    UBYTE *alias_storage = NULL;
     LONG err;
 
     if (!DateStampToNTFS(date, &time))
@@ -1440,7 +1534,8 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
 
     if (multi) {
         UBYTE *index = decoded + bytes + 2 * NTFS_JOURNAL_BYTES;
-        UBYTE *field;
+        UBYTE *field, *alias = NULL;
+        BOOL index_changed = FALSE;
         UQUAD reference = (UQUAD)mft->indexed_sequence << 48 | mft->mftrec_no;
 
         images[JOURNAL_ROOT_INDEX].before = decoded + bytes;
@@ -1454,21 +1549,39 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
         field = IndexFileName(directory.header, decoded + fields.name, fields.name_size, reference);
         if (!field)
             goto done;
+        if (fields.alias_size) {
+            err = ReadAliasIndexKey(volume, &directory, decoded + fields.alias, fields.alias_size,
+                                    reference, &alias_index, &images[JOURNAL_MFT_BITMAP], &alias_storage, &alias);
+            if (err)
+                goto done;
+        }
+        err = ERROR_UNKNOWN;
         field += NTFS_FILE_NAME_MODIFIED;
         if (memcmp(field, &time, sizeof(time))) {
             memcpy(field, &time, sizeof(time));
-            ULONG used = NTFSGet32(directory.header + 4);
-
-            if (StoreWriteIndex(&directory, images, used, &mask))
-                goto done;
+            index_changed = TRUE;
         }
+        if (alias && memcmp(alias + NTFS_FILE_NAME_MODIFIED, &time, sizeof(time))) {
+            memcpy(alias + NTFS_FILE_NAME_MODIFIED, &time, sizeof(time));
+            if (alias_storage) {
+                if (StoreWriteIndex(&alias_index, images, NTFSGet32(alias_index.header + 4), &mask))
+                    goto done;
+            } else {
+                index_changed = TRUE;
+            }
+        }
+        if (index_changed && StoreWriteIndex(&directory, images, NTFSGet32(directory.header + 4), &mask))
+            goto done;
     }
 
     if (memcmp(decoded + fields.standard, &time, sizeof(time)) ||
-        (multi && memcmp(decoded + fields.name + NTFS_FILE_NAME_MODIFIED, &time, sizeof(time)))) {
+        (multi && memcmp(decoded + fields.name + NTFS_FILE_NAME_MODIFIED, &time, sizeof(time))) ||
+        (fields.alias_size && memcmp(decoded + fields.alias + NTFS_FILE_NAME_MODIFIED, &time, sizeof(time)))) {
         memcpy(decoded + fields.standard, &time, sizeof(time));
         if (multi)
             memcpy(decoded + fields.name + NTFS_FILE_NAME_MODIFIED, &time, sizeof(time));
+        if (fields.alias_size)
+            memcpy(decoded + fields.alias + NTFS_FILE_NAME_MODIFIED, &time, sizeof(time));
         if (NTFSProtectRecord(decoded, record, bytes, "FILE"))
             goto done;
         memcpy(decoded, record, bytes);
@@ -1485,6 +1598,7 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
     }
 
 done:
+    FreeVec(alias_storage);
     FreeVec(storage);
     return err;
 }
@@ -2376,6 +2490,19 @@ done:
     return err;
 }
 
+static BOOL UpdateFileNameData(UBYTE *name, UQUAD time, UQUAD allocated, UQUAD size, ULONG flags)
+{
+    if (!memcmp(name + NTFS_FILE_NAME_MODIFIED, &time, sizeof(time)) &&
+        NTFSGet64(name + 40) == allocated && NTFSGet64(name + 48) == size && NTFSGet32(name + 56) == flags)
+        return FALSE;
+
+    memcpy(name + NTFS_FILE_NAME_MODIFIED, &time, sizeof(time));
+    NTFSPut64(name + 40, allocated);
+    NTFSPut64(name + 48, size);
+    NTFSPut32(name + 56, flags);
+    return TRUE;
+}
+
 /* Change the final, unnamed data attribute without moving earlier attributes. */
 LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG count, UQUAD size,
                        BOOL replace)
@@ -2387,13 +2514,14 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     struct JournalImages images[NTFS_JOURNAL_SLOTS] = {0};
     struct VolumeBitmap bitmap = { .volume = volume, .images = images };
     struct DateStamp date;
-    struct WriteIndex directory;
+    struct WriteIndex directory, alias_index = {0};
     UQUAD when, sector, home, reference, old_size, allocated, old_sectors, new_sectors;
     ULONG bytes, used, attr_at, available, new_length, tail, protection_offset = 0;
-    ULONG metadata_bytes = 0, attributes;
+    ULONG metadata_bytes = 0, attributes, set_flags, clear_flags;
     ULONG mask = 1u << JOURNAL_MFT;
-    UBYTE *storage, *record, *target, *index, *key, *attr;
-    BOOL resident, was_resident, sparse, compressed;
+    UBYTE *storage, *record, *target, *index, *key, *attr, *alias_key = NULL;
+    BOOL resident, was_resident, sparse, compressed, index_changed;
+    UBYTE *alias_storage = NULL;
     LONG err;
 
     if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS)
@@ -2501,6 +2629,13 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     key = IndexFileName(directory.header, record + fields.name, fields.name_size, reference);
     if (!key)
         goto done;
+    if (fields.alias_size) {
+        err = ReadAliasIndexKey(volume, &directory, record + fields.alias, fields.alias_size,
+                                reference, &alias_index, &images[JOURNAL_MFT_BITMAP], &alias_storage, &alias_key);
+        if (err)
+            goto done;
+    }
+    err = ERROR_UNKNOWN;
 
     attr = record + attr_at;
     if (was_resident && resident) {
@@ -2568,32 +2703,31 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     NTFSPut32(record + 24, attr_at + new_length + tail + 8);
 
     memcpy(record + fields.standard, &when, sizeof(when));
-    memcpy(record + fields.name + NTFS_FILE_NAME_MODIFIED, &when, sizeof(when));
-    NTFSPut64(record + fields.name + 40, allocated);
-    NTFSPut64(record + fields.name + 48, size);
-    if (sparse)
-        NTFSPut32(record + fields.name + 56, NTFSGet32(record + fields.name + 56) | ATTR_SPARSE);
+    set_flags = sparse ? ATTR_SPARSE : 0;
+    clear_flags = replace ? ATTR_READ_ONLY : 0;
+    UpdateFileNameData(record + fields.name, when, allocated, size,
+                       (NTFSGet32(record + fields.name + 56) | set_flags) & ~clear_flags);
+    if (fields.alias_size)
+        UpdateFileNameData(record + fields.alias, when, allocated, size,
+                           (NTFSGet32(record + fields.alias + 56) | set_flags) & ~clear_flags);
     if (replace) {
-        ULONG standard = fields.standard - STDINFO_MODIFIED_TIME + STDINFO_FILE_ATTRIBUTES;
-        UBYTE *name = record + fields.name;
+        UBYTE *file_attributes = record + fields.standard - STDINFO_MODIFIED_TIME + STDINFO_FILE_ATTRIBUTES;
 
-        NTFSPut32(record + standard, NTFSGet32(record + standard) & ~ATTR_READ_ONLY);
-        NTFSPut32(name + 56, NTFSGet32(name + 56) & ~ATTR_READ_ONLY);
+        NTFSPut32(file_attributes, NTFSGet32(file_attributes) & ~ATTR_READ_ONLY);
     }
-    if (memcmp(key + NTFS_FILE_NAME_MODIFIED, &when, sizeof(when)) ||
-        NTFSGet64(key + 40) != allocated || NTFSGet64(key + 48) != size ||
-        (sparse && !(NTFSGet32(key + 56) & ATTR_SPARSE)) ||
-        (replace && (NTFSGet32(key + 56) & ATTR_READ_ONLY))) {
-        memcpy(key + NTFS_FILE_NAME_MODIFIED, &when, sizeof(when));
-        NTFSPut64(key + 40, allocated);
-        NTFSPut64(key + 48, size);
-        if (sparse)
-            NTFSPut32(key + 56, NTFSGet32(key + 56) | ATTR_SPARSE);
-        if (replace)
-            NTFSPut32(key + 56, NTFSGet32(key + 56) & ~ATTR_READ_ONLY);
-        if (StoreWriteIndex(&directory, images, NTFSGet32(directory.header + 4), &mask))
-            goto done;
+    index_changed = UpdateFileNameData(key, when, allocated, size,
+                                     (NTFSGet32(key + 56) | set_flags) & ~clear_flags);
+    if (alias_key && UpdateFileNameData(alias_key, when, allocated, size,
+                                      (NTFSGet32(alias_key + 56) | set_flags) & ~clear_flags)) {
+        if (alias_storage) {
+            if (StoreWriteIndex(&alias_index, images, NTFSGet32(alias_index.header + 4), &mask))
+                goto done;
+        } else {
+            index_changed = TRUE;
+        }
     }
+    if (index_changed && StoreWriteIndex(&directory, images, NTFSGet32(directory.header + 4), &mask))
+        goto done;
     if (NTFSProtectRecord(record, target, bytes, "FILE"))
         goto done;
     memcpy(record, target, bytes);
@@ -2622,6 +2756,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
 
 done:
     ReleaseVolumeBitmap(&bitmap);
+    FreeVec(alias_storage);
     FreeVec(storage);
     return err;
 }
