@@ -3075,26 +3075,12 @@ static BOOL NTFSRecordSectors(BYTE encoded, ULONG cluster_sectors, ULONG *sector
     return TRUE;
 }
 
-LONG ReadBootSector(struct FSData *fs_data )
+LONG NTFSPartitionRange(struct FSData *fs_data, UQUAD *count)
 {
     struct DosEnvec *de = BADDR(glob->fssm->fssm_Environ);
-    LONG err;
     ULONG bsize = 1UL << SECTORSIZE_SHIFT;
     UQUAD sectors_per_cyl, partition_sectors;
     const UQUAD sector_limit = (~(UQUAD)0 >> SECTORSIZE_SHIFT) + 1;
-    struct NTFSBootSector *boot;
-    UQUAD volserial;
-    BOOL invalid = FALSE;
-    BOOL clean_volume = FALSE, hibernation_file = FALSE;
-    struct JournalReplay replay = {0};
-    int i;
-
-    D(bug("[NTFS]: %s()\n", __func__));
-
-    if (fs_data == NULL) {
-        D(bug("[NTFS] %s: NULL fs_data pointer\n", __func__));
-        return ERROR_REQUIRED_ARG_MISSING;
-    }
 
     /* The rest of this handler currently uses fixed 512-byte sector offsets. */
     if (de->de_SizeBlock != bsize / 4)
@@ -3110,6 +3096,33 @@ LONG ReadBootSector(struct FSData *fs_data )
 
     fs_data->first_device_sector = sectors_per_cyl * de->de_LowCyl;
     partition_sectors = sectors_per_cyl * ((UQUAD)de->de_HighCyl - de->de_LowCyl + 1);
+    *count = partition_sectors;
+
+    return 0;
+}
+
+LONG ReadBootSector(struct FSData *fs_data )
+{
+    LONG err;
+    ULONG bsize = 1UL << SECTORSIZE_SHIFT;
+    UQUAD partition_sectors;
+    struct NTFSBootSector *boot;
+    UQUAD volserial;
+    BOOL invalid = FALSE;
+    BOOL clean_volume = FALSE, hibernation_file = FALSE;
+    struct JournalReplay replay = {0};
+    int i;
+
+    D(bug("[NTFS]: %s()\n", __func__));
+
+    if (fs_data == NULL) {
+        D(bug("[NTFS] %s: NULL fs_data pointer\n", __func__));
+        return ERROR_REQUIRED_ARG_MISSING;
+    }
+
+    err = NTFSPartitionRange(fs_data, &partition_sectors);
+    if (err)
+        return err;
     fs_data->total_sectors = partition_sectors;
     fs_data->sectorsize = bsize;
     fs_data->overwrite = MountControlIs("overwrite") && ProbeWriteMedia(fs_data);

@@ -31,6 +31,7 @@
 #include "ntfs_fs.h"
 #include "ntfs_protos.h"
 #include "journal.h"
+#include "ntfs_format.h"
 #include "cache.h"
 #include "support.h"
 
@@ -368,7 +369,7 @@ BOOL MountControlIs(const char *option)
         memcmp(AROS_BSTR_ADDR(control), option, length) == 0;
 }
 
-BOOL ProbeWriteMedia(struct FSData *volume)
+static BOOL ProbeFixedWriteMedia(struct FSData *volume, ULONG *device_sectors)
 {
     struct IOStdReq *io = &glob->diskioreq->iotd_Req;
     struct DriveGeometry geometry = {0};
@@ -392,8 +393,15 @@ BOOL ProbeWriteMedia(struct FSData *volume)
     if (DoIO((struct IORequest *)io) != 0 || io->io_Actual != 0)
         return FALSE;
 
+    if (device_sectors)
+        *device_sectors = geometry.dg_TotalSectors;
     volume->write_media_checked = ReadChangeNumber(&volume->media_change);
     return volume->write_media_checked;
+}
+
+BOOL ProbeWriteMedia(struct FSData *volume)
+{
+    return ProbeFixedWriteMedia(volume, NULL);
 }
 
 static BOOL SameWriteMedia(struct FSData *volume)
@@ -501,7 +509,7 @@ static ULONG TransferDisk(struct FSData *volume, BOOL do_write, UQUAD sector, UL
     ULONG bytes;
     LONG error;
 
-    /* ReadBootSector() validates the complete partition's byte address range. */
+    /* NTFSPartitionRange() validates the partition byte address range. */
     offset = (volume->first_device_sector + sector) << SECTORSIZE_SHIFT;
     bytes = nblocks << SECTORSIZE_SHIFT;
     if (command == CMD_READ || command == CMD_WRITE) {
@@ -604,4 +612,120 @@ BOOL FlushJournalDevice(struct FSData *volume)
     io->io_Length = 0;
     io->io_Data = NULL;
     return DoIO((struct IORequest *)io) == 0;
+}
+
+
+struct DeviceFormat {
+    struct FSData volume;
+    ULONG sectors;
+    LONG error;
+    UBYTE scratch[1u << SECTORSIZE_SHIFT];
+};
+
+static int WriteFormatDevice(void *context, uint32_t offset, const void *data, uint32_t size)
+{
+    struct DeviceFormat *format = context;
+    struct FSData *volume = &format->volume;
+    ULONG block_size = sizeof(format->scratch);
+    ULONG sector = offset / block_size, within = offset % block_size;
+    const UBYTE *source = data;
+
+    if (!size || offset >= format->sectors * block_size || size > format->sectors * block_size - offset) {
+        format->error = ERROR_SEEK_ERROR;
+        return 0;
+    }
+    while (size) {
+        ULONG bytes, blocks;
+        UBYTE *buffer;
+
+        if (!SameWriteMedia(volume)) {
+            format->error = ERROR_DEVICE_NOT_MOUNTED;
+            return 0;
+        }
+        if (!within && size >= block_size) {
+            blocks = size / block_size;
+            bytes = blocks * block_size;
+            buffer = (UBYTE *)source;
+        } else {
+            blocks = 1;
+            bytes = block_size - within;
+            if (bytes > size)
+                bytes = size;
+            buffer = format->scratch;
+            if (TransferDisk(volume, FALSE, sector, 1, buffer))
+                return 0;
+            memcpy(buffer + within, source, bytes);
+        }
+        if (TransferDisk(volume, TRUE, sector, blocks, buffer))
+            return 0;
+        source += bytes;
+        size -= bytes;
+        sector += blocks;
+        within = 0;
+    }
+    return 1;
+}
+
+static int FlushFormatDevice(void *context)
+{
+    struct DeviceFormat *format = context;
+
+    return FlushJournalDevice(&format->volume);
+}
+
+LONG FormatPartitionNTFS(const UBYTE *label, ULONG length)
+{
+    const UQUAD tail = NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS;
+    const UQUAD max = NTFS_FORMAT_MAX_BYTES >> SECTORSIZE_SHIFT;
+    struct DeviceFormat format = { .error = ERROR_UNKNOWN };
+    struct NTFSFormatOutput output = { .context = &format, .write = WriteFormatDevice, .flush = FlushFormatDevice };
+    struct DateStamp date;
+    UQUAD when;
+    char name[NTFS_FORMAT_MAX_LABEL + 1];
+    UQUAD total, region, end;
+    ULONG device_sectors;
+    LONG err;
+
+    if (!glob->disk_inhibited || glob->data || !IsListEmpty(&glob->sblist))
+        return ERROR_OBJECT_IN_USE;
+    if (!glob->disk_inserted)
+        return ERROR_NO_DISK;
+    if (!length || length > NTFS_FORMAT_MAX_LABEL || memchr(label, 0, length))
+        return ERROR_INVALID_COMPONENT_NAME;
+    memcpy(name, label, length);
+    name[length] = 0;
+    if (!NTFSFormatLabel(name))
+        return ERROR_INVALID_COMPONENT_NAME;
+    err = NTFSPartitionRange(&format.volume, &total);
+    if (err)
+        return err;
+    if (total < (NTFS_FORMAT_MIN_BYTES >> SECTORSIZE_SHIFT) + tail)
+        return ERROR_DISK_FULL;
+    if ((format.volume.first_device_sector | total) & (NTFS_JOURNAL_SECTORS - 1))
+        return ERROR_BAD_NUMBER;
+    region = total - tail;
+    if (region > max)
+        return ERROR_OBJECT_TOO_LARGE;
+    if (!ProbeFixedWriteMedia(&format.volume, &device_sectors))
+        return ERROR_DISK_WRITE_PROTECTED;
+    end = format.volume.first_device_sector + total;
+    if (end > device_sectors ||
+        ((glob->writecmd == CMD_WRITE || glob->readcmd == CMD_READ) &&
+         end > (1ULL << (32 - SECTORSIZE_SHIFT))))
+        return ERROR_SEEK_ERROR;
+
+    DateStamp(&date);
+    if (!DateStampToNTFS(&date, &when))
+        return ERROR_BAD_NUMBER;
+    output.time = AROS_LE2QUAD(when);
+    output.serial = output.time ^ format.volume.first_device_sector ^ (IPTR)FindTask(NULL);
+    output.buffer = AllocVec(NTFS_FORMAT_BUFFER_BYTES, MEMF_ANY);
+    if (!output.buffer)
+        return ERROR_NO_FREE_STORE;
+
+    format.sectors = region + tail;
+    err = FormatNTFS(&output, region << SECTORSIZE_SHIFT, name, format.volume.first_device_sector) ?
+        0 : format.error;
+    FreeVec(output.buffer);
+    return err;
 }

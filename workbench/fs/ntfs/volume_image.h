@@ -62,6 +62,5 @@ static inline int JournalPartitionStartFits(uint64_t start, uint64_t image_bytes
 }
 
 int CheckVolumeImage(FILE *);
-int FormatVolumeImage(FILE *, unsigned mib, const char *label, uint64_t partition_start);
 
 #endif
