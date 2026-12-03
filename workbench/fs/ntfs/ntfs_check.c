@@ -186,14 +186,15 @@ static uint64_t RunValue(const uint8_t *bytes, unsigned count)
     return value;
 }
 
-/* Walk one base attribute's runs. The only sparse stream in this profile
- * is the system file $BadClus:$Bad.
+/* Walk one base attribute's runs. Sparse runs consume virtual clusters
+ * without claiming any space in the volume bitmap.
  */
 static int WalkStream(const struct Image *image, const struct Attribute *a, int sparse_ok,
                       uint8_t *claimed, struct Stream *single, uint32_t *map, uint32_t blocks)
 {
     const uint8_t *p = a->value, *end = a->raw + a->length;
     uint64_t lcn = 0, vcn = 0, mapped = 0;
+    uint64_t limit = sparse_ok && !a->name_length ? NTFS_FORMAT_MAX_BYTES / IMAGE_CLUSTER : image->clusters;
     unsigned runs = 0;
 
     while (p < end && *p) {
@@ -206,7 +207,7 @@ static int WalkStream(const struct Image *image, const struct Attribute *a, int 
             return 0;
         count = RunValue(p, count_bytes);
         p += count_bytes;
-        if (!count || count > image->clusters - vcn)
+        if (!count || count > limit - vcn)
             return 0;
         if (!offset_bytes) {
             if (!sparse_ok || single || map)
@@ -249,6 +250,11 @@ static int WalkStream(const struct Image *image, const struct Attribute *a, int 
     if (p == end || !vcn || NTFSGet64(a->raw + 24) != vcn - 1 ||
         a->size > vcn * IMAGE_CLUSTER || blocks > vcn ||
         (!sparse_ok && NTFSGet64(a->raw + 40) != mapped * IMAGE_CLUSTER))
+        return 0;
+    if (sparse_ok && !a->name_length &&
+        (a->value - a->raw < 72 || NTFSGet64(a->raw + 40) != vcn * IMAGE_CLUSTER ||
+         (NTFSGet16(a->raw + 34) != 0 && NTFSGet16(a->raw + 34) != 4) ||
+         NTFSGet64(a->raw + 64) != mapped * IMAGE_CLUSTER))
         return 0;
     if (single) {
         single->size = a->size;
@@ -623,7 +629,10 @@ static int CheckFile(struct Image *image, uint32_t id)
         }
         if (a.nonresident) {
             int bad = id == 8 && a.type == AT_DATA && AttrName(&a, "$Bad");
-            if ((!bad && a.flags) || !WalkRuns(image, &a, bad, image->used, NULL))
+            int sparse = a.type == AT_DATA && a.flags == 0x8000 &&
+                id >= RESERVED_RECORDS && !a.name_length && !(state->flags & RECORD_DIRECTORY);
+
+            if ((!bad && !sparse && a.flags) || !WalkRuns(image, &a, bad || sparse, image->used, NULL))
                 break;
         }
         pos += a.length;
