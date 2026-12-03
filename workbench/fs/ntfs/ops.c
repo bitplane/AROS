@@ -487,18 +487,7 @@ LONG OpAddNotify(struct NotifyRequest *nr)
             D(bug("[NTFS] %s: file doesn't exist\n", __func__));
         }
 
-        if (de.key) {
-            if (de.key->indx && de.key->indx != dh.ioh.mft.buf)
-                FreeMem(de.key->indx, glob->data->idx_size << SECTORSIZE_SHIFT);
-            FreeMem(de.key, sizeof(*de.key));
-        }
-        if (de.entry) {
-            FreeMFTAttrib(&de.entry->attr);
-            if (de.entry->buf)
-                FreeMem(de.entry->buf, glob->data->mft_size << SECTORSIZE_SHIFT);
-            FreeMem(de.entry, sizeof(*de.entry));
-        }
-        FreeVec(de.entryname);
+        ReleaseDirEntry(&dh, &de);
         ReleaseDirHandle(&dh);
         if (err && err != ERROR_OBJECT_NOT_FOUND)
             return err;

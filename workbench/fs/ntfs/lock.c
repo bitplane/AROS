@@ -116,20 +116,15 @@ LONG LockFileByName(struct ExtFileLock *fl, UBYTE *name, LONG namelen, LONG acce
 
     memset(&de, 0, sizeof(struct DirEntry));
 
-    /* look for the entry */
-    if ((err = GetDirEntryByPath(dh, name, namelen, &de)) != 0) {
-        D(bug("[NTFS] %s: couldn't get lock\n", __func__));
-        ReleaseDirHandle(dh);
-        return err;
+    err = GetDirEntryByPath(dh, name, namelen, &de);
+    if (!err) {
+        if ((de.entrytype & ATTR_DIRECTORY) && !de.entry)
+            err = LockRoot(access, lock);
+        else
+            err = LockFile(&de, access, lock);
     }
-
+    ReleaseDirEntry(dh, &de);
     ReleaseDirHandle(dh);
-
-    /* found it, do the locking proper */
-    if (de.entrytype & ATTR_DIRECTORY && !de.entry)
-        err = LockRoot(access, lock);
-    else
-        err = LockFile(&de, access, lock);
 
     return err;
 }
