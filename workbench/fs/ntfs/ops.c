@@ -241,7 +241,8 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
         }
 
         if (action == ACTION_FINDOUTPUT) {
-            err = UpdateJournalFile(lock, NULL, 0, 0);
+            err = (lock->gl->protection & FIBF_DELETE) ?
+                ERROR_DELETE_PROTECTED : UpdateJournalFile(lock, NULL, 0, 0, TRUE);
             if (err) {
                 FreeLock(lock);
                 return err;
@@ -330,6 +331,8 @@ LONG OpRead(struct ExtFileLock *lock, UBYTE *data, UQUAD want, UQUAD *read)
     }
 
     *read = 0;
+    if (lock->gl->protection & FIBF_READ)
+        return ERROR_READ_PROTECTED;
     if (want == 0 || lock->pos >= lock->gl->size)
         return 0;
 
@@ -371,7 +374,7 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
         if (want > ~(UQUAD)0 - lock->pos)
             return ERROR_SEEK_ERROR;
         end = lock->pos + want;
-        err = UpdateJournalFile(lock, data, want, end > lock->gl->size ? end : lock->gl->size);
+        err = UpdateJournalFile(lock, data, want, end > lock->gl->size ? end : lock->gl->size, FALSE);
         if (!err) {
             lock->pos = end;
             *written = want;
@@ -425,7 +428,7 @@ LONG OpSetFileSize(struct ExtFileLock *lock, QUAD offset, LONG offsetfrom, UQUAD
         size = base + offset;
     }
 
-    err = UpdateJournalFile(lock, NULL, 0, size);
+    err = UpdateJournalFile(lock, NULL, 0, size, FALSE);
     if (!err)
         *newsize = size;
     return err;
@@ -433,14 +436,21 @@ LONG OpSetFileSize(struct ExtFileLock *lock, QUAD offset, LONG offsetfrom, UQUAD
 
 LONG OpSetProtect(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, ULONG prot)
 {
-    LONG err = 0;
+    struct ExtFileLock *lock = dirlock;
+    LONG err;
 
-    D(bug("[NTFS]: %s()\n", __func__));
-#if defined(NTFS_NO_METADATA_WRITES)
-    err = ERROR_DISK_WRITE_PROTECTED;
-#else
-
-#endif
+    if (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS)
+        return ERROR_DISK_WRITE_PROTECTED;
+    if (namelen) {
+        err = LockFileByName(dirlock, name, namelen, SHARED_LOCK, &lock);
+        if (err)
+            return err;
+    }
+    if (!lock)
+        return ERROR_OBJECT_WRONG_TYPE;
+    err = SetJournalProtection(lock, prot);
+    if (namelen)
+        FreeLock(lock);
     return err;
 }
 

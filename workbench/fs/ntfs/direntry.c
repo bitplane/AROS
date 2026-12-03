@@ -732,9 +732,7 @@ LONG FillFIB (struct ExtFileLock *fl, struct FileInfoBlock *fib)
     fib->fib_FileName[len + 1] = '\0';
     D(bug("[NTFS] %s:\t\tname (len %ld) %s\n", __func__, len, fib->fib_FileName + 1));
 
-    fib->fib_Protection = 0;
-    if (gl->attr & ATTR_READ_ONLY) fib->fib_Protection |= (FIBF_DELETE | FIBF_WRITE);
-    if (gl->attr & ATTR_ARCHIVE)   fib->fib_Protection |= FIBF_ARCHIVE;
+    fib->fib_Protection = gl->protection;
 
     fib->fib_Comment[0] = 0;
 

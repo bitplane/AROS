@@ -237,6 +237,7 @@ LONG LockFile(struct DirEntry *de, LONG access, struct ExtFileLock **lock)
         gl->first_cluster = fl->entry->entry->mftrec_no * glob->data->mft_size;
 
         gl->attr = fl->entry->entrytype;
+        gl->protection = NTFSProtection(fl->entry->entry, gl->attr);
         if (fl->entry->entry)
             gl->size = fl->entry->entry->size;
 

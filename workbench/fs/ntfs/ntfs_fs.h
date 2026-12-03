@@ -174,6 +174,7 @@ struct GlobalLock {
     ULONG               first_cluster;  		/* First data cluster */
 
     ULONG               attr;           		/* File attributes, from the dir entry */
+    ULONG               protection;
     UQUAD               size;           		/* File size, from the dir entry */
 
     UBYTE 		name[256];  			/* Copy of the name (bstr) */
