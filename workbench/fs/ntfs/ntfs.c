@@ -1285,19 +1285,19 @@ static UQUAD DataCluster(const struct DataRun *runs, ULONG count, UQUAD vcn)
     return 0;
 }
 
-static BOOL AppendDataCluster(struct DataPlan *plan, UQUAD lcn)
+static BOOL AppendDataRun(struct DataPlan *plan, UQUAD lcn, UQUAD clusters)
 {
     if (plan->next_count) {
         struct DataRun *last = &plan->next[plan->next_count - 1];
 
         if (last->lcn + last->clusters == lcn) {
-            ++last->clusters;
+            last->clusters += clusters;
             return TRUE;
         }
     }
     if (plan->next_count == plan->next_limit)
         return FALSE;
-    plan->next[plan->next_count++] = (struct DataRun){lcn, 1};
+    plan->next[plan->next_count++] = (struct DataRun){lcn, clusters};
     return TRUE;
 }
 
@@ -1482,35 +1482,80 @@ static void ReleaseVolumeBitmap(struct VolumeBitmap *bitmap)
     FreeVec(bitmap->read_buffer);
 }
 
+/* Scan the original bitmap a page at a time, checking whole bytes wherever
+ * possible. A clear bit in a retained run must never be offered to the allocator.
+ */
+static LONG CheckFileRun(struct VolumeBitmap *bitmap, const struct DataRun *run)
+{
+    const ULONG bits = NTFS_JOURNAL_BYTES * 8;
+    UQUAD lcn = run->lcn, end = lcn + run->clusters;
+
+    while (lcn < end) {
+        ULONG first = lcn % bits, last = bits;
+        UBYTE *before, *after;
+        LONG err = ReadVolumeBitmapPage(bitmap, lcn, FALSE, &before, &after);
+
+        if (err)
+            return err;
+        if (end - lcn < bits - first)
+            last = first + end - lcn;
+        lcn += last - first;
+        while (first < last && (first % 8)) {
+            if (!ClusterAllocated(before, first++))
+                return ERROR_OBJECT_WRONG_TYPE;
+        }
+        while (first + 8 <= last) {
+            if (before[first / 8] != 0xff)
+                return ERROR_OBJECT_WRONG_TYPE;
+            first += 8;
+        }
+        while (first < last)
+            if (!ClusterAllocated(before, first++))
+                return ERROR_OBJECT_WRONG_TYPE;
+    }
+    return 0;
+}
+
 /* The old file remains authoritative until the metadata transaction commits. */
 static LONG PlanFileClusters(struct VolumeBitmap *bitmap, struct DataPlan *plan,
                              UQUAD clusters, UQUAD first, UQUAD last)
 {
     struct FSData *volume = bitmap->volume;
-    UQUAD cursor = volume->journal_data_first, vcn;
+    UQUAD cursor = volume->journal_data_first, vcn = 0, old_vcn = 0;
+    ULONG i, old_index = 0;
 
-    for (vcn = 0; vcn < clusters || vcn < plan->old_clusters; ++vcn) {
-        UQUAD original = DataCluster(plan->old, plan->old_count, vcn);
+    for (i = 0; i < plan->old_count; ++i) {
+        LONG err = CheckFileRun(bitmap, &plan->old[i]);
+
+        if (err)
+            return err;
+    }
+    while (vcn < clusters || vcn < plan->old_clusters) {
+        UQUAD original = 0, replacement = 0;
         LONG err;
 
-        if (original) {
-            BOOL used;
+        if (old_index < plan->old_count) {
+            const struct DataRun *run = &plan->old[old_index];
+            UQUAD run_end = old_vcn + run->clusters;
 
-            err = VolumeClusterUsed(bitmap, original, &used);
-            if (err)
-                return err;
-            if (!used)
-                return ERROR_OBJECT_WRONG_TYPE;
-        }
-        if (vcn >= clusters) {
-            err = ChangeVolumeCluster(bitmap, original, FALSE);
-            if (err)
-                return err;
-            continue;
-        }
-        if (!original || (first < last && vcn >= first && vcn < last)) {
-            UQUAD replacement = 0;
+            if (vcn == run_end) {
+                old_vcn = run_end;
+                ++old_index;
+                continue;
+            }
+            original = run->lcn + vcn - old_vcn;
+            if (vcn < clusters && (first >= last || vcn < first || vcn >= last)) {
+                UQUAD keep = run_end < clusters ? run_end : clusters;
 
+                if (first < last && vcn < first && first < keep)
+                    keep = first;
+                if (!AppendDataRun(plan, original, keep - vcn))
+                    return ERROR_NOT_IMPLEMENTED;
+                vcn = keep;
+                continue;
+            }
+        }
+        if (vcn < clusters) {
             if (!original && plan->next_count) {
                 const struct DataRun *tail = &plan->next[plan->next_count - 1];
                 UQUAD next = tail->lcn + tail->clusters;
@@ -1530,18 +1575,18 @@ static LONG PlanFileClusters(struct VolumeBitmap *bitmap, struct DataPlan *plan,
                 if (err)
                     return err;
             }
-            if (original) {
-                err = ChangeVolumeCluster(bitmap, original, FALSE);
-                if (err)
-                    return err;
-            }
             err = ChangeVolumeCluster(bitmap, replacement, TRUE);
             if (err)
                 return err;
-            original = replacement;
+            if (!AppendDataRun(plan, replacement, 1))
+                return ERROR_NOT_IMPLEMENTED;
         }
-        if (!AppendDataCluster(plan, original))
-            return ERROR_NOT_IMPLEMENTED;
+        if (original) {
+            err = ChangeVolumeCluster(bitmap, original, FALSE);
+            if (err)
+                return err;
+        }
+        ++vcn;
     }
     return 0;
 }
@@ -1549,23 +1594,26 @@ static LONG PlanFileClusters(struct VolumeBitmap *bitmap, struct DataPlan *plan,
 static LONG WriteFileClusters(struct FSData *volume, const struct DataPlan *plan,
                                  const UBYTE *resident, UBYTE *page, UQUAD old_size,
                                  const UBYTE *source, UQUAD offset, ULONG count,
-                                 BOOL extend_tail)
+                                 UQUAD first, UQUAD last, BOOL extend_tail)
 {
     UQUAD vcn = 0;
     ULONG i;
     BOOL written = FALSE;
 
-    for (i = 0; i < plan->next_count; ++i) {
+    if (first > plan->old_clusters)
+        first = plan->old_clusters;
+    for (i = 0; i < plan->next_count && vcn < last; ++i) {
         const struct DataRun *run = &plan->next[i];
-        UQUAD block;
+        UQUAD at = vcn > first ? vcn : first;
+        UQUAD end = vcn + run->clusters;
 
-        for (block = 0; block < run->clusters; ++block, ++vcn) {
-            UQUAD lcn = run->lcn + block, start = vcn * NTFS_JOURNAL_BYTES;
-            UQUAD original = DataCluster(plan->old, plan->old_count, vcn);
+        for (; at < end && at < last; ++at) {
+            UQUAD lcn = run->lcn + at - vcn, start = at * NTFS_JOURNAL_BYTES;
+            UQUAD original = DataCluster(plan->old, plan->old_count, at);
             ULONG keep = 0;
 
             if (lcn == original &&
-                (!extend_tail || vcn != old_size / NTFS_JOURNAL_BYTES))
+                (!extend_tail || at != old_size / NTFS_JOURNAL_BYTES))
                 continue;
             if (start < old_size) {
                 UQUAD bytes = old_size - start;
@@ -1589,6 +1637,7 @@ static LONG WriteFileClusters(struct FSData *volume, const struct DataPlan *plan
                 return ERROR_UNKNOWN;
             written = TRUE;
         }
+        vcn = end;
     }
     return !written || FlushJournalDevice(volume) ? 0 : ERROR_UNKNOWN;
 }
@@ -1668,7 +1717,8 @@ static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *da
         *allocated = clusters * NTFS_JOURNAL_BYTES;
         err = WriteFileClusters(volume, &plan,
             was_resident ? (const UBYTE *)data + AROS_LE2WORD(data->data.resident.value_offset) : NULL,
-            page, old_size, source, offset, count, extend_tail);
+            page, old_size, source, offset, count, first / NTFS_JOURNAL_BYTES,
+            ClustersForData(last), extend_tail);
     }
 
 done:
@@ -2371,7 +2421,7 @@ static LONG WriteIndexNode(struct DirectoryGrowth *growth, struct VolumeBitmap *
 
     if (err)
         return err;
-    if (!AppendDataCluster(&growth->runs, lcn))
+    if (!AppendDataRun(&growth->runs, lcn, 1))
         return ERROR_NOT_IMPLEMENTED;
     err = ChangeVolumeCluster(bitmap, lcn, TRUE);
     if (err)
