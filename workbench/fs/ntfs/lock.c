@@ -106,7 +106,9 @@ LONG LockFileByName(struct ExtFileLock *fl, UBYTE *name, LONG namelen, LONG acce
     if (fl == NULL) {
         dh->ioh.mft.mftrec_no = FILE_ROOT;
     } else {
-        dh->ioh.mft.mftrec_no = fl->dir->ioh.mft.mftrec_no;
+        ULONG location = fl->gl->attr & ATTR_DIRECTORY ? fl->gl->first_cluster : fl->gl->dir_cluster;
+
+        dh->ioh.mft.mftrec_no = location / glob->data->mft_size;
     }
     err = InitDirHandle(glob->data, dh, FALSE);
     if (err != 0)

@@ -174,23 +174,18 @@ void ProcessPackets(void)
                 break;
 
             memset(&de, 0, sizeof(struct DirEntry));
-            if ((fl->entry != NULL) && (fl->entry->key)) {
-                struct Index_Key searchkey;
-
-                CopyMem(fl->entry->key, &searchkey, sizeof(struct Index_Key));
-                de.key = &searchkey;
-            }
-
             if ((err = GetNextDirEntry(fl->dir, &de, TRUE)) != 0) {
+                ReleaseDirEntry(fl->dir, &de);
                 if (err == ERROR_OBJECT_NOT_FOUND)
                     err = ERROR_NO_MORE_ENTRIES;
                 D(bug("[NTFS] %s: ** EXAMINE_NEXT: no more entries..\n", __func__));
                 break;
             }
 
-            if ((err = LockFile(&de, SHARED_LOCK, &lock)) != 0) {
+            err = LockFile(&de, SHARED_LOCK, &lock);
+            ReleaseDirEntry(fl->dir, &de);
+            if (err)
                 break;
-            }
 
             if (!(err = FillFIB(lock, fib))) {
                 res = DOSTRUE;
@@ -742,29 +737,21 @@ void ProcessPackets(void)
         case ACTION_CREATE_DIR: {
             struct ExtFileLock *fl = BADDR(pkt->dp_Arg1);
             UBYTE *name = BADDR(pkt->dp_Arg2);
-#if !defined(NTFS_NO_METADATA_WRITES)
             struct ExtFileLock *nl;
             if (name == NULL) {
                 err = ERROR_REQUIRED_ARG_MISSING;
                 break;
             }
-#endif
             D(bug("[NTFS] %s: ** CREATE_DIR: lock 0x%08x (dir %ld/%d) name '", __func__,
                   pkt->dp_Arg1,
                   (fl != NULL && fl->dir != NULL) ? fl->dir->ioh.mft.mftrec_no : FILE_ROOT, (fl != NULL && fl->entry != NULL) ? fl->entry->no : -1);
               RawPutChars(AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name)); bug("'\n"));
 
-#if defined(NTFS_NO_METADATA_WRITES)
-            err = ERROR_DISK_WRITE_PROTECTED;
-            (void)fl; // unused
-            (void)name; // unused
-#else
             if ((err = TestLock(fl)))
                 break;
 
             if ((err = OpCreateDir(fl, AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name), &nl)) == 0)
                 res = (IPTR)MKBADDR(nl);
-#endif
             break;
         }
 
