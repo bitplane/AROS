@@ -263,16 +263,18 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
  * if the file is a directory, it will only be deleted if it's empty */
 LONG OpDeleteFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen)
 {
-    LONG err = 0;
+    struct ExtFileLock *lock;
+    LONG err;
 
-    D(bug("[NTFS]: %s('", __func__); RawPutChars(name, namelen); bug("')\n"));
-
-#if defined(NTFS_NO_METADATA_WRITES)
-    err = ERROR_DISK_WRITE_PROTECTED;
-#else
-
-#endif
-
+    if (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS)
+        return ERROR_DISK_WRITE_PROTECTED;
+    if (!namelen)
+        return ERROR_DELETE_PROTECTED;
+    err = LockFileByName(dirlock, name, namelen, EXCLUSIVE_LOCK, &lock);
+    if (err)
+        return err;
+    err = DeleteJournalEntry(lock);
+    FreeLock(lock);
     return err;
 }
 

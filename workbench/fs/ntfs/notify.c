@@ -92,6 +92,24 @@ void SendNotifyForDate(struct ExtFileLock *lock)
             SendNotify(node->nr);
 }
 
+void NotifyEntryRemoved(struct ExtFileLock *lock)
+{
+    struct NotifyNode *node;
+    UQUAD file = lock->entry->entry->mftrec_no;
+    UQUAD parent = lock->gl->dir_cluster / lock->data->mft_size;
+
+    ForeachNode(&lock->data->info->notifies, node) {
+        BOOL removed = node->record == file;
+
+        if (removed || node->record == parent)
+            SendNotify(node->nr);
+        if (removed) {
+            node->record = ~(UQUAD)0;
+            node->gl = NULL;
+        }
+    }
+}
+
 /* send a notification for the file referenced by the passed dir entry */
 void SendNotifyByDirEntry(struct FSData *sb, struct DirEntry *de)
 {
