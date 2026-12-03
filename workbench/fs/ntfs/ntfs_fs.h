@@ -82,6 +82,7 @@ struct NTFSMFTEntry
     struct NTFSMFTAttr 		attr;
     UBYTE 			buf_filled;
     UWORD                       indexed_sequence;
+    UQUAD                       index_vcn; /* All ones for a resident key. */
 };
 
 struct NTFSRunLstEntry
@@ -225,6 +226,7 @@ struct FSData {
     UQUAD                       journal_limit[JOURNAL_PAGES];  /* Exclusive sector limits in v5 */
     UQUAD                       journal_data_first;
     UQUAD                       journal_mirror;
+    UQUAD                       journal_root_reserved;
     ULONG                       journal_units;
     BOOL                        timestamps;
     BOOL                        journal_failed;

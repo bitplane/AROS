@@ -16,6 +16,7 @@
 #include "ntfs_fs.h"
 #include "ntfs_protos.h"
 #include "ntfs_record.h"
+#include "ntfs_constants.h"
 #include "journal.h"
 
 #define JOURNAL_V3_DESCRIPTOR "AROSTXN3"
@@ -65,8 +66,20 @@ BOOL JournalPageFits(const struct FSData *volume, ULONG kind, UQUAD sector)
 {
     UQUAD first;
 
-    if (kind >= JOURNAL_PAGES || (sector & (NTFS_JOURNAL_SECTORS - 1)))
+    if (!sector || (sector & (NTFS_JOURNAL_SECTORS - 1)))
         return FALSE;
+    if (kind >= JOURNAL_PAGES) {
+        if (volume->journal_units != NTFS_JOURNAL_UNITS)
+            return FALSE;
+        if (kind == JOURNAL_ROOT_RECORD) {
+            first = volume->mft_start + (UQUAD)MFT_REC_ROOT * volume->mft_size;
+            return sector == (first & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1)) &&
+                sector < volume->journal_limit[JOURNAL_MFT];
+        }
+        return kind == JOURNAL_INDEX_BLOCK && (sector == volume->journal_root_reserved ||
+            sector == volume->journal_home[JOURNAL_ROOT_INDEX] ||
+            JournalDataCluster(volume, sector / NTFS_JOURNAL_SECTORS));
+    }
     first = volume->journal_home[kind];
     return first && (sector == first || (sector > first && sector < volume->journal_limit[kind]));
 }
@@ -206,27 +219,44 @@ static BOOL MatchesImages(const UBYTE *current, const UBYTE *before, const UBYTE
     return TRUE;
 }
 
-static BOOL ValidImages(struct FSData *volume, ULONG page, const UBYTE *before,
-                        const UBYTE *after, UBYTE *scratch)
+static BOOL ValidImages(struct FSData *volume, ULONG kind, ULONG directory, UQUAD sector,
+                        const UBYTE *before, const UBYTE *after, UBYTE *scratch)
 {
     ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT;
     ULONG offset, changed = 0;
+    ULONG root_offset = ((volume->mft_start + (UQUAD)MFT_REC_ROOT * volume->mft_size) &
+                         (NTFS_JOURNAL_SECTORS - 1)) << SECTORSIZE_SHIFT;
 
-    if (memcmp(before, after, NTFS_JOURNAL_BYTES) == 0)
+    if ((kind != JOURNAL_INDEX_BLOCK && directory) || memcmp(before, after, NTFS_JOURNAL_BYTES) == 0)
         return FALSE;
-    if (page == JOURNAL_ROOT_INDEX) {
+    if (kind == JOURNAL_INDEX_BLOCK) {
+        UQUAD vcn, home;
+
+        memcpy(scratch, before, NTFS_JOURNAL_BYTES);
+        if (NTFSRestoreRecord(scratch, NTFS_JOURNAL_BYTES, "INDX"))
+            return FALSE;
+        vcn = NTFSGet64(scratch + 16);
+        memcpy(scratch, after, NTFS_JOURNAL_BYTES);
+        return !NTFSRestoreRecord(scratch, NTFS_JOURNAL_BYTES, "INDX") &&
+            NTFSGet64(scratch + 16) == vcn &&
+            JournalIndexSector(volume, directory, vcn, &home, NULL) && home == sector;
+    }
+    if (kind == JOURNAL_ROOT_INDEX) {
         memcpy(scratch, after, NTFS_JOURNAL_BYTES);
         return !NTFSRestoreRecord(scratch, NTFS_JOURNAL_BYTES, "INDX") &&
             NTFSGet64(scratch + 16) == 0;
     }
-    if (page != JOURNAL_MFT)
+    if (kind != JOURNAL_MFT && kind != JOURNAL_ROOT_RECORD)
         return TRUE;
 
     for (offset = 0; offset < NTFS_JOURNAL_BYTES; offset += bytes) {
         if (memcmp(before + offset, after + offset, bytes) == 0)
             continue;
+        if (kind == JOURNAL_ROOT_RECORD && offset != root_offset)
+            return FALSE;
         memcpy(scratch, after + offset, bytes);
-        if (NTFSRestoreRecord(scratch, bytes, "FILE"))
+        if (NTFSRestoreRecord(scratch, bytes, "FILE") ||
+            (kind == JOURNAL_ROOT_RECORD && NTFSGet32(scratch + 44) != MFT_REC_ROOT))
             return FALSE;
         ++changed;
     }
@@ -299,7 +329,7 @@ LONG StartJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD serial,
 
     for (page = 0; page < JournalSlots(volume); ++page) {
         const UBYTE *entry;
-        ULONG kind, previous;
+        ULONG kind, directory = 0, previous;
         UQUAD home;
         if (!(replay->mask & (1u << page)))
             continue;
@@ -308,8 +338,7 @@ LONG StartJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD serial,
         kind = page;
         if (volume->journal_units == NTFS_JOURNAL_UNITS) {
             kind = NTFSGet32(entry + JOURNAL_KIND_OFFSET);
-            if (NTFSGet32(entry + JOURNAL_KIND_OFFSET + 4))
-                goto done;
+            directory = NTFSGet32(entry + JOURNAL_KIND_OFFSET + 4);
         }
         for (previous = 0; previous < page; ++previous)
             if (replay->sector[previous] == home)
@@ -319,11 +348,24 @@ LONG StartJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD serial,
             NTFSGet32(entry + 8) != NTFSJournalCRC(before, NTFS_JOURNAL_BYTES) ||
             AccessJournalBlock(volume, FALSE, JournalSector(volume, 2 + 2 * page), after) ||
             NTFSGet32(entry + 12) != NTFSJournalCRC(after, NTFS_JOURNAL_BYTES) ||
-            !ValidImages(volume, kind, before, after, scratch))
+            !ValidImages(volume, kind, directory, home, before, after, scratch))
             goto done;
         replay->sector[page] = home;
         replay->pin[page] = Cache_GetBlock(volume->cache, home, &replay->image[page]);
         if (!replay->pin[page] || !MatchesImages(replay->image[page], before, after))
+            goto done;
+    }
+    /* Directory ownership lookups above must see the current mounted image.
+     * Overlay the replay pages only after all ownership and image checks pass.
+     */
+    for (page = 0; page < JournalSlots(volume); ++page) {
+        const UBYTE *entry;
+
+        if (!(replay->mask & (1u << page)))
+            continue;
+        entry = block + EntryOffset(volume, page);
+        if (AccessJournalBlock(volume, FALSE, JournalSector(volume, 2 + 2 * page), after) ||
+            NTFSGet32(entry + 12) != NTFSJournalCRC(after, NTFS_JOURNAL_BYTES))
             goto done;
         memcpy(replay->image[page], after, NTFS_JOURNAL_BYTES);
     }
@@ -341,7 +383,7 @@ static BOOL ApplyJournal(struct FSData *volume, UBYTE *const *images, const UQUA
 
     for (page = 0; page < JournalSlots(volume); ++page)
         if ((mask & (1u << page)) &&
-            AccessJournalBlock(volume, TRUE, sectors[page], images[page]))
+            WriteValidatedJournalHome(volume, sectors[page], images[page]))
             return FALSE;
 
     if (!FlushJournalDevice(volume))
@@ -407,6 +449,7 @@ LONG CommitJournal(struct FSData *volume, const struct JournalImages *images, UL
     for (page = 0; page < JournalSlots(volume); ++page)
         if ((mask & (1u << page)) &&
             !ValidImages(volume, variable ? images[page].kind : page,
+                         variable ? images[page].directory : 0, sectors[page],
                          images[page].before, images[page].after, block)) {
             FreeVec(block);
             return ERROR_OBJECT_WRONG_TYPE;
@@ -427,8 +470,10 @@ LONG CommitJournal(struct FSData *volume, const struct JournalImages *images, UL
         entry = block + EntryOffset(volume, page);
         after[page] = images[page].after;
         NTFSPut64(entry, sectors[page]);
-        if (variable)
+        if (variable) {
             NTFSPut32(entry + JOURNAL_KIND_OFFSET, images[page].kind);
+            NTFSPut32(entry + JOURNAL_KIND_OFFSET + 4, images[page].directory);
+        }
         NTFSPut32(entry + 8, NTFSJournalCRC(images[page].before, NTFS_JOURNAL_BYTES));
         NTFSPut32(entry + 12, NTFSJournalCRC(after[page], NTFS_JOURNAL_BYTES));
         if (AccessJournalBlock(volume, TRUE, JournalSector(volume, 1 + 2 * page), images[page].before) ||

@@ -27,6 +27,8 @@ LONG NTFSPartitionRange(struct FSData *, UQUAD *);
 LONG FormatPartitionNTFS(const UBYTE *, ULONG);
 ULONG ReadJournalTail(struct FSData *, ULONG unit, UBYTE *);
 ULONG AccessJournalBlock(struct FSData *, BOOL, UQUAD, UBYTE *);
+ULONG WriteValidatedJournalHome(struct FSData *, UQUAD, UBYTE *);
+BOOL JournalIndexSector(struct FSData *, ULONG, UQUAD, UQUAD *, UQUAD *);
 BOOL JournalDataCluster(const struct FSData *, UQUAD lcn);
 ULONG WriteJournalDataCluster(struct FSData *, UQUAD lcn, UBYTE *);
 BOOL FlushJournalDevice(struct FSData *);

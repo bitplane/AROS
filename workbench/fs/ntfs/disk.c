@@ -572,6 +572,8 @@ ULONG AccessJournalBlock(struct FSData *volume, BOOL write, UQUAD sector, UBYTE 
         }
     }
 
+    if (!journal && !home)
+        home = JournalPageFits(volume, JOURNAL_ROOT_RECORD, sector);
     if (!start || !(home || journal))
         return IOERR_BADADDRESS;
     if (!SameWriteMedia(volume))
@@ -579,10 +581,23 @@ ULONG AccessJournalBlock(struct FSData *volume, BOOL write, UQUAD sector, UBYTE 
     return TransferDisk(volume, write, sector, NTFS_JOURNAL_SECTORS, data);
 }
 
+/* The journal has validated every address and before/after image before
+ * it asks to publish any home page.
+ */
+ULONG WriteValidatedJournalHome(struct FSData *volume, UQUAD sector, UBYTE *data)
+{
+    if (sector >= volume->total_sectors || NTFS_JOURNAL_SECTORS > volume->total_sectors - sector)
+        return IOERR_BADADDRESS;
+    if (!SameWriteMedia(volume))
+        return TDERR_DiskChanged;
+    return TransferDisk(volume, TRUE, sector, NTFS_JOURNAL_SECTORS, data);
+}
+
 BOOL JournalDataCluster(const struct FSData *volume, UQUAD lcn)
 {
     return volume->journal_data_first && lcn >= volume->journal_data_first &&
-        lcn < volume->total_sectors / NTFS_JOURNAL_SECTORS && lcn != volume->journal_mirror;
+        lcn < volume->total_sectors / NTFS_JOURNAL_SECTORS &&
+        lcn != volume->journal_mirror && lcn != volume->journal_home[JOURNAL_ROOT_INDEX] / NTFS_JOURNAL_SECTORS;
 }
 
 ULONG WriteJournalDataCluster(struct FSData *volume, UQUAD lcn, UBYTE *data)
