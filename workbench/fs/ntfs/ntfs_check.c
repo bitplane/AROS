@@ -49,6 +49,7 @@ struct Image {
     uint32_t clusters;
     uint32_t records;
     uint32_t mft;
+    uint32_t *mft_map;
     uint32_t mirror;
     uint32_t journal_home;
     unsigned journal_units;
@@ -173,7 +174,17 @@ static int DecodeFile(uint8_t *record, uint32_t id)
 
 static int ReadRecord(const struct Image *image, uint32_t id, uint8_t *record)
 {
-    return ReadAt(image->file, (uint64_t)image->mft * IMAGE_CLUSTER + id * IMAGE_RECORD,
+    const unsigned per_cluster = IMAGE_CLUSTER / IMAGE_RECORD;
+    uint32_t lcn = image->mft;
+
+    if (image->mft_map) {
+        if (id >= image->records)
+            return 0;
+        lcn = image->mft_map[id / per_cluster];
+    } else if (id) {
+        return 0;
+    }
+    return ReadAt(image->file, (uint64_t)lcn * IMAGE_CLUSTER + (id % per_cluster) * IMAGE_RECORD,
                   record, IMAGE_RECORD);
 }
 
@@ -377,19 +388,24 @@ static int LoadMetadata(struct Image *image)
 {
     uint8_t record[IMAGE_RECORD], mirror[IMAGE_RECORD];
     struct Attribute a;
-    struct Stream mft, stream;
-    uint32_t i;
+    struct Stream stream;
+    uint32_t i, clusters;
 
     if (!ReadRecord(image, 0, record) || !DecodeFile(record, 0) ||
         !FindAttr(record, AT_DATA, "", &a) || !a.nonresident ||
-        !WalkRuns(image, &a, 0, NULL, &mft) || mft.lcn != image->mft ||
-        mft.size % IMAGE_RECORD || mft.size != mft.initialized ||
-        mft.size / IMAGE_RECORD < RESERVED_RECORDS || mft.size / IMAGE_RECORD > IMAGE_MAX_RECORDS)
+        a.size % IMAGE_RECORD || a.size != NTFSGet64(a.raw + 56) ||
+        a.size / IMAGE_RECORD < RESERVED_RECORDS || a.size / IMAGE_RECORD > IMAGE_MAX_RECORDS)
         return 0;
-    image->records = mft.size / IMAGE_RECORD;
+    image->records = a.size / IMAGE_RECORD;
+    clusters = (a.size + IMAGE_CLUSTER - 1) / IMAGE_CLUSTER;
+    image->mft_map = malloc((size_t)clusters * sizeof(*image->mft_map));
+    if (!image->mft_map || !WalkStream(image, &a, 0, NULL, NULL, image->mft_map, clusters) ||
+        image->mft_map[0] != image->mft)
+        return 0;
     if (image->journal_home &&
-        (image->journal_home < mft.lcn + RESERVED_RECORDS * IMAGE_RECORD / IMAGE_CLUSTER ||
-         image->journal_home - mft.lcn >= mft.initialized / IMAGE_CLUSTER))
+        (image->journal_home < image->mft + RESERVED_RECORDS * IMAGE_RECORD / IMAGE_CLUSTER ||
+         image->journal_home - image->mft >= clusters ||
+         image->mft_map[image->journal_home - image->mft] != image->journal_home))
         return 0;
     if (!FindAttr(record, AT_BITMAP, "", &a) || a.size < BitmapBytes(image->records))
         return 0;
@@ -1029,6 +1045,7 @@ int CheckVolumeImage(FILE *file)
 
 done:
     free(image.state);
+    free(image.mft_map);
     free(image.used);
     free(image.files);
     free(image.disk_used);

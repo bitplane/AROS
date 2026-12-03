@@ -72,14 +72,15 @@ BOOL JournalPageFits(const struct FSData *volume, ULONG kind, UQUAD sector)
         if (volume->journal_units != NTFS_JOURNAL_UNITS)
             return FALSE;
         if (kind == JOURNAL_ROOT_RECORD) {
-            first = volume->mft_start + (UQUAD)MFT_REC_ROOT * volume->mft_size;
-            return sector == (first & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1)) &&
-                sector < volume->journal_limit[JOURNAL_MFT];
+            first = JournalMFTRecordSector(volume, MFT_REC_ROOT);
+            return sector == (first & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1));
         }
         return kind == JOURNAL_INDEX_BLOCK && (sector == volume->journal_root_reserved ||
             sector == volume->journal_home[JOURNAL_ROOT_INDEX] ||
             JournalDataCluster(volume, sector / NTFS_JOURNAL_SECTORS));
     }
+    if (kind == JOURNAL_MFT && volume->journal_units == NTFS_JOURNAL_UNITS)
+        return JournalMFTPage(volume, sector, NULL);
     first = volume->journal_home[kind];
     return first && (sector == first || (sector > first && sector < volume->journal_limit[kind]));
 }
@@ -224,7 +225,8 @@ static BOOL ValidImages(struct FSData *volume, ULONG kind, ULONG directory, UQUA
 {
     ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT;
     ULONG offset, changed = 0;
-    ULONG root_offset = ((volume->mft_start + (UQUAD)MFT_REC_ROOT * volume->mft_size) &
+    UQUAD first_record = 0;
+    ULONG root_offset = (JournalMFTRecordSector(volume, MFT_REC_ROOT) &
                          (NTFS_JOURNAL_SECTORS - 1)) << SECTORSIZE_SHIFT;
 
     if ((kind != JOURNAL_INDEX_BLOCK && directory) || memcmp(before, after, NTFS_JOURNAL_BYTES) == 0)
@@ -249,6 +251,10 @@ static BOOL ValidImages(struct FSData *volume, ULONG kind, ULONG directory, UQUA
     if (kind != JOURNAL_MFT && kind != JOURNAL_ROOT_RECORD)
         return TRUE;
 
+    if (kind == JOURNAL_MFT && volume->journal_units == NTFS_JOURNAL_UNITS &&
+        !JournalMFTPage(volume, sector, &first_record))
+        return FALSE;
+
     for (offset = 0; offset < NTFS_JOURNAL_BYTES; offset += bytes) {
         if (memcmp(before + offset, after + offset, bytes) == 0)
             continue;
@@ -256,7 +262,8 @@ static BOOL ValidImages(struct FSData *volume, ULONG kind, ULONG directory, UQUA
             return FALSE;
         memcpy(scratch, after + offset, bytes);
         if (NTFSRestoreRecord(scratch, bytes, "FILE") ||
-            (kind == JOURNAL_ROOT_RECORD && NTFSGet32(scratch + 44) != MFT_REC_ROOT))
+            (kind == JOURNAL_ROOT_RECORD && NTFSGet32(scratch + 44) != MFT_REC_ROOT) ||
+            (first_record && NTFSGet32(scratch + 44) != first_record + offset / bytes))
             return FALSE;
         ++changed;
     }
