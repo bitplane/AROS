@@ -32,6 +32,7 @@
 #include "ntfs_protos.h"
 #include "journal.h"
 #include "ntfs_record.h"
+#include "ntfs_format.h"
 
 #if defined(__has_builtin)
 #  if __has_builtin(__builtin_popcountl)
@@ -381,7 +382,7 @@ struct JournalRun {
 };
 
 /* Journal targets must resolve entirely within a stable base record. */
-static struct MFTAttr *JournalAttribute(struct NTFSMFTEntry *mft, ULONG type, const char *name)
+static struct MFTAttr *FindJournalAttribute(struct NTFSMFTEntry *mft, ULONG type, const char *name, UWORD flags)
 {
     const struct MFTRecordEntry *record = (const struct MFTRecordEntry *)mft->buf;
     struct NTFSMFTAttr at;
@@ -413,8 +414,30 @@ static struct MFTAttr *JournalAttribute(struct NTFSMFTEntry *mft, ULONG type, co
         }
         pos += AROS_LE2LONG(attr->length);
     }
-    return pos < end && end - pos >= sizeof(ULONG) && selected && !selected->attrflags
-        ? selected : NULL;
+    return pos < end && end - pos >= sizeof(ULONG) && selected &&
+        !(AROS_LE2WORD(selected->attrflags) & ~flags) ? selected : NULL;
+}
+
+static struct MFTAttr *JournalAttribute(struct NTFSMFTEntry *mft, ULONG type, const char *name)
+{
+    return FindJournalAttribute(mft, type, name, 0);
+}
+
+static BOOL SparseData(const struct MFTAttr *attr)
+{
+    return attr->residentflag == ATTR_NONRESIDENT_FORM &&
+        AROS_LE2WORD(attr->attrflags) == FLAG_SPARSE;
+}
+
+static UQUAD DataAllocationBytes(const struct MFTAttr *attr)
+{
+    if (SparseData(attr)) {
+        if (AROS_LE2WORD(attr->data.non_resident.mapping_pairs_offset) < 72 ||
+            AROS_LE2LONG(attr->length) <= 72)
+            return 0;
+        return AROS_LE2QUAD(attr->data.non_resident.actual_size);
+    }
+    return AROS_LE2QUAD(attr->data.non_resident.allocated_size);
 }
 
 /* NTFS allows a named data stream on both files and directories. Keep
@@ -807,7 +830,7 @@ static LONG FindTimestamp(struct NTFSMFTEntry *mft, BOOL multi, struct Timestamp
             memcpy(&attributes, info + STDINFO_FILE_ATTRIBUTES, sizeof(attributes));
             attributes = AROS_LE2LONG(attributes);
             if (attributes & (ATTR_SYSTEM | ATTR_DOSDIRECTORY | ATTR_DEVICE |
-                ATTR_SPARSE | ATTR_REPARSE | ATTR_COMPRESSED | ATTR_OFFLINE | ATTR_ENCRYPTED))
+                ATTR_REPARSE | ATTR_COMPRESSED | ATTR_OFFLINE | ATTR_ENCRYPTED))
                 return ERROR_NOT_IMPLEMENTED;
             fields->standard = info - mft->buf + STDINFO_MODIFIED_TIME;
             if ((!multi || fields->name_size) &&
@@ -1200,15 +1223,15 @@ struct DataPlan {
     UQUAD old_clusters;
 };
 
-/* A base record bounds the encoded mapping pairs. Each allocated run uses
- * at least a header, a length and an LCN delta, followed by a terminator.
+/* Every mapping pair has a header and a length. Allocated runs also have
+ * an LCN delta. Allow room for the mapping-pairs terminator.
  */
-static BOOL AllocateDataRuns(struct DataPlan *plan, ULONG old_bytes, ULONG next_bytes)
+static BOOL AllocateDataRuns(struct DataPlan *plan, ULONG old_bytes, ULONG next_bytes, BOOL sparse)
 {
-    ULONG entries;
+    ULONG entries, minimum = sparse ? 2 : 3;
 
-    plan->old_limit = old_bytes ? (old_bytes - 1) / 3 : 0;
-    plan->next_limit = next_bytes ? (next_bytes - 1) / 3 : 0;
+    plan->old_limit = old_bytes ? (old_bytes - 1) / minimum : 0;
+    plan->next_limit = next_bytes ? (next_bytes - 1) / minimum : 0;
     entries = plan->old_limit + plan->next_limit;
     if (entries) {
         plan->old = AllocVec(entries * sizeof(*plan->old), MEMF_ANY);
@@ -1239,10 +1262,14 @@ static BOOL LoadDataRuns(struct FSData *volume, const struct MFTAttr *attr, stru
     UQUAD size = AROS_LE2QUAD(attr->data.non_resident.data_size);
     UQUAD clusters = ClustersForData(size);
     UQUAD limit = volume->total_sectors / NTFS_JOURNAL_SECTORS;
+    UQUAD valid = AROS_LE2QUAD(attr->data.non_resident.valid_size), allocated = 0;
+    BOOL sparse = SparseData(attr);
 
     if (!clusters || attr->data.non_resident.lowest_vcn ||
         AROS_LE2QUAD(attr->data.non_resident.highest_vcn) != clusters - 1 ||
-        AROS_LE2QUAD(attr->data.non_resident.valid_size) != size ||
+        (sparse ? (valid > size || AROS_LE2WORD(attr->data.non_resident.mapping_pairs_offset) < 72 ||
+                   (attr->data.non_resident.compression_unit != 0 && attr->data.non_resident.compression_unit != 4)) :
+                  valid != size) ||
         AROS_LE2QUAD(attr->data.non_resident.allocated_size) != clusters * NTFS_JOURNAL_BYTES)
         return FALSE;
     run.mappingpair = (UBYTE *)attr + AROS_LE2WORD(attr->data.non_resident.mapping_pairs_offset);
@@ -1252,12 +1279,18 @@ static BOOL LoadDataRuns(struct FSData *volume, const struct MFTAttr *attr, stru
         UQUAD last;
         ULONG i;
 
-        if (plan->old_count == plan->old_limit || ReadNTFSRunList(&run) ||
-            (run.flags & RLEFLAG_SPARSE) || run.next_vcn > clusters)
+        if (plan->old_count == plan->old_limit || ReadNTFSRunList(&run) || run.next_vcn > clusters)
             return FALSE;
-        range = &plan->old[plan->old_count];
-        range->lcn = run.curr_lcn;
+        range = &plan->old[plan->old_count++];
         range->clusters = run.next_vcn - run.curr_vcn;
+        if (run.flags & RLEFLAG_SPARSE) {
+            if (!sparse)
+                return FALSE;
+            range->lcn = 0;
+            continue;
+        }
+        range->lcn = run.curr_lcn;
+        allocated += range->clusters;
         if (range->lcn >= limit || range->clusters > limit - range->lcn)
             return FALSE;
         last = range->lcn + range->clusters - 1;
@@ -1270,13 +1303,14 @@ static BOOL LoadDataRuns(struct FSData *volume, const struct MFTAttr *attr, stru
             (!root_index && volume->journal_home[JOURNAL_ROOT_INDEX] / NTFS_JOURNAL_SECTORS >= range->lcn &&
              volume->journal_home[JOURNAL_ROOT_INDEX] / NTFS_JOURNAL_SECTORS <= last))
             return FALSE;
-        for (i = 0; i < plan->old_count; ++i)
-            if (range->lcn < plan->old[i].lcn + plan->old[i].clusters && last >= plan->old[i].lcn)
+        for (i = 0; i + 1 < plan->old_count; ++i)
+            if (plan->old[i].lcn && range->lcn < plan->old[i].lcn + plan->old[i].clusters &&
+                last >= plan->old[i].lcn)
                 return FALSE;
-        ++plan->old_count;
     }
     plan->old_clusters = clusters;
-    return run.mappingpair < run.mappingend && !*run.mappingpair;
+    return run.mappingpair < run.mappingend && !*run.mappingpair &&
+        (!sparse || DataAllocationBytes(attr) == allocated * NTFS_JOURNAL_BYTES);
 }
 
 static UQUAD DataCluster(const struct DataRun *runs, ULONG count, UQUAD vcn)
@@ -1285,7 +1319,7 @@ static UQUAD DataCluster(const struct DataRun *runs, ULONG count, UQUAD vcn)
 
     for (i = 0; i < count; ++i) {
         if (vcn < runs[i].clusters)
-            return runs[i].lcn + vcn;
+            return runs[i].lcn ? runs[i].lcn + vcn : 0;
         vcn -= runs[i].clusters;
     }
     return 0;
@@ -1296,7 +1330,7 @@ static BOOL AppendDataRun(struct DataPlan *plan, UQUAD lcn, UQUAD clusters)
     if (plan->next_count) {
         struct DataRun *last = &plan->next[plan->next_count - 1];
 
-        if (last->lcn + last->clusters == lcn) {
+        if (last->lcn ? lcn && last->lcn + last->clusters == lcn : !lcn) {
             last->clusters += clusters;
             return TRUE;
         }
@@ -1316,7 +1350,7 @@ static ULONG StoreDataRuns(UBYTE *pairs, ULONG available, const struct DataPlan 
         const struct DataRun *run = &plan->next[i];
         UQUAD len = run->clusters, delta = run->lcn - previous, rest = len;
         QUAD signed_delta = (QUAD)delta;
-        ULONG len_bytes = 1, delta_bytes = 1, j;
+        ULONG len_bytes = 1, delta_bytes = run->lcn != 0, j;
         QUAD sign_limit = 128;
 
         /* NTFS mapping pairs encode positive lengths with a clear sign bit. */
@@ -1324,7 +1358,7 @@ static ULONG StoreDataRuns(UBYTE *pairs, ULONG available, const struct DataPlan 
             rest >>= 8;
             ++len_bytes;
         }
-        while (delta_bytes < sizeof(delta) &&
+        while (delta_bytes && delta_bytes < sizeof(delta) &&
                (signed_delta < -sign_limit || signed_delta >= sign_limit)) {
             ++delta_bytes;
             if (delta_bytes < sizeof(delta))
@@ -1337,7 +1371,8 @@ static ULONG StoreDataRuns(UBYTE *pairs, ULONG available, const struct DataPlan 
             pairs[used++] = len >> (8 * j);
         for (j = 0; j < delta_bytes; ++j)
             pairs[used++] = delta >> (8 * j);
-        previous = run->lcn;
+        if (run->lcn)
+            previous = run->lcn;
     }
     pairs[used++] = 0;
     return used;
@@ -1524,33 +1559,35 @@ static LONG CheckFileRun(struct VolumeBitmap *bitmap, const struct DataRun *run)
 
 /* The old file remains authoritative until the metadata transaction commits. */
 static LONG PlanFileClusters(struct VolumeBitmap *bitmap, struct DataPlan *plan,
-                             UQUAD clusters, UQUAD first, UQUAD last)
+                             UQUAD clusters, UQUAD first, UQUAD last,
+                             BOOL sparse, BOOL keep_resident, UQUAD write_first, UQUAD write_last)
 {
     struct FSData *volume = bitmap->volume;
     UQUAD cursor = volume->journal_data_first, vcn = 0, old_vcn = 0;
     ULONG i, old_index = 0;
 
     for (i = 0; i < plan->old_count; ++i) {
-        LONG err = CheckFileRun(bitmap, &plan->old[i]);
+        LONG err = plan->old[i].lcn ? CheckFileRun(bitmap, &plan->old[i]) : 0;
 
         if (err)
             return err;
     }
     while (vcn < clusters || vcn < plan->old_clusters) {
-        UQUAD original = 0, replacement = 0;
+        UQUAD original = 0, replacement = 0, run_end = clusters;
         LONG err;
 
         if (old_index < plan->old_count) {
             const struct DataRun *run = &plan->old[old_index];
-            UQUAD run_end = old_vcn + run->clusters;
+            run_end = old_vcn + run->clusters;
 
             if (vcn == run_end) {
                 old_vcn = run_end;
                 ++old_index;
                 continue;
             }
-            original = run->lcn + vcn - old_vcn;
-            if (vcn < clusters && (first >= last || vcn < first || vcn >= last)) {
+            if (run->lcn)
+                original = run->lcn + vcn - old_vcn;
+            if (original && vcn < clusters && (first >= last || vcn < first || vcn >= last)) {
                 UQUAD keep = run_end < clusters ? run_end : clusters;
 
                 if (first < last && vcn < first && first < keep)
@@ -1561,8 +1598,25 @@ static LONG PlanFileClusters(struct VolumeBitmap *bitmap, struct DataPlan *plan,
                 continue;
             }
         }
+        if (vcn >= clusters && !original) {
+            if (run_end <= vcn)
+                return ERROR_OBJECT_WRONG_TYPE;
+            vcn = run_end;
+            continue;
+        }
         if (vcn < clusters) {
-            if (!original && plan->next_count) {
+            if (sparse && !original && !(keep_resident && !vcn) &&
+                (write_first >= write_last || vcn < write_first || vcn >= write_last)) {
+                UQUAD keep = run_end < clusters ? run_end : clusters;
+
+                if (write_first < write_last && vcn < write_first && write_first < keep)
+                    keep = write_first;
+                if (!AppendDataRun(plan, 0, keep - vcn))
+                    return ERROR_NOT_IMPLEMENTED;
+                vcn = keep;
+                continue;
+            }
+            if (!original && plan->next_count && plan->next[plan->next_count - 1].lcn) {
                 const struct DataRun *tail = &plan->next[plan->next_count - 1];
                 UQUAD next = tail->lcn + tail->clusters;
 
@@ -1613,7 +1667,7 @@ static LONG WriteFileClusters(struct FSData *volume, const struct DataPlan *plan
         UQUAD at = vcn > first ? vcn : first;
         UQUAD end = vcn + run->clusters;
 
-        for (; at < end && at < last; ++at) {
+        for (; run->lcn && at < end && at < last; ++at) {
             UQUAD lcn = run->lcn + at - vcn, start = at * NTFS_JOURNAL_BYTES;
             UQUAD original = DataCluster(plan->old, plan->old_count, at);
             ULONG keep = 0;
@@ -1628,8 +1682,10 @@ static LONG WriteFileClusters(struct FSData *volume, const struct DataPlan *plan
                 if (original) {
                     if (AccessDisk(volume, FALSE, original * NTFS_JOURNAL_SECTORS, NTFS_JOURNAL_SECTORS, page))
                         return ERROR_UNKNOWN;
-                } else {
+                } else if (resident) {
                     memcpy(page, resident + start, keep);
+                } else {
+                    keep = 0;
                 }
             }
             memset(page + keep, 0, NTFS_JOURNAL_BYTES - keep);
@@ -1653,33 +1709,42 @@ static LONG WriteFileClusters(struct FSData *volume, const struct DataPlan *plan
  */
 static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *data,
                                  UBYTE *attr, ULONG available, UQUAD old_size, UQUAD size,
-                                 BOOL resident, const UBYTE *source, UQUAD offset, ULONG count,
+                                 BOOL resident, BOOL sparse, const UBYTE *source, UQUAD offset, ULONG count,
                                  struct VolumeBitmap *bitmap, ULONG *new_length, UQUAD *allocated)
 {
     struct DataPlan plan = {0};
     UBYTE *page = NULL;
     UQUAD clusters = resident ? 0 : ClustersForData(size);
-    UQUAD first = source && offset < old_size ? offset : old_size;
-    UQUAD last = source ? offset + count : old_size;
     BOOL was_resident = data->residentflag == ATTR_RESIDENT_FORM;
-    BOOL extend_tail = !was_resident && !resident && size > old_size &&
-        first == old_size && old_size % NTFS_JOURNAL_BYTES;
+    BOOL was_sparse = SparseData(data);
+    UQUAD old_valid = was_sparse ? AROS_LE2QUAD(data->data.non_resident.valid_size) : old_size;
+    UQUAD first = source && offset < old_valid ? offset : old_valid;
+    UQUAD last = source ? offset + count : old_valid;
+    UQUAD write_first = source ? offset / NTFS_JOURNAL_BYTES : 0;
+    UQUAD write_last = source ? ClustersForData(last) : 0;
+    ULONG header = sparse ? 72 : 64;
+    BOOL extend_tail;
     LONG err;
 
-    if ((!resident && available < 72) ||
-        size > (volume->total_sectors << SECTORSIZE_SHIFT) ||
-        old_size > (volume->total_sectors << SECTORSIZE_SHIFT))
+    if (old_size > (was_sparse ? NTFS_FORMAT_MAX_BYTES : volume->total_sectors << SECTORSIZE_SHIFT) ||
+        (!resident && available < header + 8))
         return ERROR_NOT_IMPLEMENTED;
-    if (!source && size <= old_size)
+    if (size > (sparse ? NTFS_FORMAT_MAX_BYTES : volume->total_sectors << SECTORSIZE_SHIFT))
+        return sparse ? ERROR_OBJECT_TOO_LARGE : ERROR_DISK_FULL;
+    if (!source && (sparse || size <= old_size))
         first = last = 0;
     else if (last < size && size > old_size)
         last = size;
-    if (!AllocateDataRuns(&plan, was_resident ? 0 : MappingBytes(data), resident ? 0 : available - 64))
+    if (!AllocateDataRuns(&plan, was_resident ? 0 : MappingBytes(data), resident ? 0 : available - header,
+                          sparse || was_sparse))
         return ERROR_NO_FREE_STORE;
     if (!was_resident && !LoadDataRuns(volume, data, &plan, FALSE)) {
         err = ERROR_NOT_IMPLEMENTED;
         goto done;
     }
+    extend_tail = !was_resident && !resident && last > old_valid &&
+        first == old_valid && old_valid % NTFS_JOURNAL_BYTES &&
+        DataCluster(plan.old, plan.old_count, old_valid / NTFS_JOURNAL_BYTES);
     page = AllocVec(NTFS_JOURNAL_BYTES, MEMF_ANY);
     if (!page) {
         err = ERROR_NO_FREE_STORE;
@@ -1690,41 +1755,48 @@ static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *da
      */
     err = PlanFileClusters(bitmap, &plan, clusters,
                            extend_tail ? ClustersForData(first) : first / NTFS_JOURNAL_BYTES,
-                           ClustersForData(last));
+                           ClustersForData(last), sparse, was_resident && old_valid, write_first, write_last);
     if (err)
         goto done;
 
     if (resident) {
-        ULONG keep = old_size < size ? old_size : size;
+        ULONG keep = old_valid < size ? old_valid : size;
+        UQUAD first_cluster = DataCluster(plan.old, plan.old_count, 0);
         UBYTE *value = attr + 24;
 
-        if (keep && AccessDisk(volume, FALSE, plan.old[0].lcn * NTFS_JOURNAL_SECTORS,
+        if (keep && first_cluster && AccessDisk(volume, FALSE, first_cluster * NTFS_JOURNAL_SECTORS,
                                NTFS_JOURNAL_SECTORS, page)) {
             err = ERROR_UNKNOWN;
             goto done;
         }
         memset(attr, 0, available);
-        if (keep)
+        if (keep && first_cluster)
             memcpy(value, page, keep);
         if (source)
             memcpy(value + offset, source, count);
         *new_length = (24 + (ULONG)size + 7u) & ~7u;
         *allocated = *new_length - 24;
     } else {
-        ULONG pair_bytes;
+        ULONG pair_bytes, i;
+        UQUAD last_cluster = ClustersForData(last);
 
+        if (!last_cluster && was_resident && old_valid)
+            last_cluster = 1;
         memset(attr, 0, available);
-        pair_bytes = StoreDataRuns(attr + 64, available - 64, &plan);
+        pair_bytes = StoreDataRuns(attr + header, available - header, &plan);
         if (!pair_bytes) {
             err = ERROR_NOT_IMPLEMENTED;
             goto done;
         }
-        *new_length = (64 + pair_bytes + 7u) & ~7u;
-        *allocated = clusters * NTFS_JOURNAL_BYTES;
+        *new_length = (header + pair_bytes + 7u) & ~7u;
+        *allocated = 0;
+        for (i = 0; i < plan.next_count; ++i)
+            if (plan.next[i].lcn)
+                *allocated += plan.next[i].clusters * NTFS_JOURNAL_BYTES;
         err = WriteFileClusters(volume, &plan,
             was_resident ? (const UBYTE *)data + AROS_LE2WORD(data->data.resident.value_offset) : NULL,
-            page, old_size, source, offset, count, first / NTFS_JOURNAL_BYTES,
-            ClustersForData(last), extend_tail);
+            page, old_valid, source, offset, count, first / NTFS_JOURNAL_BYTES,
+            last_cluster, extend_tail);
     }
 
 done:
@@ -1750,7 +1822,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     ULONG metadata_bytes = 0;
     ULONG mask = 1u << JOURNAL_MFT;
     UBYTE *storage, *record, *target, *index, *key, *attr;
-    BOOL resident, was_resident;
+    BOOL resident, was_resident, sparse;
     LONG err;
 
     if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS)
@@ -1765,7 +1837,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     err = FindTimestamp(mft, TRUE, &fields);
     if (err)
         return err;
-    data = JournalAttribute(mft, AT_DATA, "");
+    data = FindJournalAttribute(mft, AT_DATA, "", FLAG_SPARSE);
     if (!data)
         return ERROR_NOT_IMPLEMENTED;
 
@@ -1801,11 +1873,15 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     }
     tail = used - tail - 8;
     available = bytes - attr_at - tail - 8;
-    resident = size <= available - 24;
+    sparse = (NTFSGet32(mft->buf + fields.standard - STDINFO_MODIFIED_TIME + STDINFO_FILE_ATTRIBUTES) &
+        ATTR_SPARSE) != 0;
+    if ((!was_resident && sparse != SparseData(data)) || (was_resident && data->attrflags))
+        return ERROR_NOT_IMPLEMENTED;
+    resident = size <= available - 24 && (!sparse || was_resident || size == 0);
     if (!replace && !source && size == old_size)
         return 0;
     old_sectors = was_resident ? 0 :
-        AROS_LE2QUAD(data->data.non_resident.allocated_size) >> SECTORSIZE_SHIFT;
+        DataAllocationBytes(data) >> SECTORSIZE_SHIFT;
 
     DateStamp(&date);
     if (!DateStampToNTFS(&date, &when))
@@ -1865,7 +1941,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         allocated = new_length - 24;
     } else {
         err = UpdateDataAllocation(volume, data, attr, available, old_size, size,
-                                   resident, source, lock->pos, count, &bitmap,
+                                   resident, sparse, source, lock->pos, count, &bitmap,
                                    &new_length, &allocated);
         if (err)
             goto done;
@@ -1880,10 +1956,20 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     } else {
         attr[8] = ATTR_NONRESIDENT_FORM;
         NTFSPut64(attr + 24, ClustersForData(size) - 1);
-        NTFSPut16(attr + 32, 64);
-        NTFSPut64(attr + 40, allocated);
+        NTFSPut16(attr + 32, sparse ? 72 : 64);
+        NTFSPut64(attr + 40, ClustersForData(size) * NTFS_JOURNAL_BYTES);
         NTFSPut64(attr + 48, size);
-        NTFSPut64(attr + 56, size);
+        if (sparse) {
+            UQUAD initialized = was_resident ? old_size : AROS_LE2QUAD(data->data.non_resident.valid_size);
+
+            if (source && lock->pos + count > initialized)
+                initialized = lock->pos + count;
+            NTFSPut64(attr + 56, initialized < size ? initialized : size);
+            NTFSPut64(attr + 64, allocated);
+            NTFSPut16(attr + 12, FLAG_SPARSE);
+        } else {
+            NTFSPut64(attr + 56, size);
+        }
     }
     if (tail) {
         UBYTE *next = attr + new_length;
@@ -1903,6 +1989,8 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     memcpy(record + fields.name + NTFS_FILE_NAME_MODIFIED, &when, sizeof(when));
     NTFSPut64(record + fields.name + 40, allocated);
     NTFSPut64(record + fields.name + 48, size);
+    if (sparse)
+        NTFSPut32(record + fields.name + 56, NTFSGet32(record + fields.name + 56) | ATTR_SPARSE);
     if (replace) {
         ULONG standard = fields.standard - STDINFO_MODIFIED_TIME + STDINFO_FILE_ATTRIBUTES;
         UBYTE *name = record + fields.name;
@@ -1912,10 +2000,13 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     }
     if (memcmp(key + NTFS_FILE_NAME_MODIFIED, &when, sizeof(when)) ||
         NTFSGet64(key + 40) != allocated || NTFSGet64(key + 48) != size ||
+        (sparse && !(NTFSGet32(key + 56) & ATTR_SPARSE)) ||
         (replace && (NTFSGet32(key + 56) & ATTR_READ_ONLY))) {
         memcpy(key + NTFS_FILE_NAME_MODIFIED, &when, sizeof(when));
         NTFSPut64(key + 40, allocated);
         NTFSPut64(key + 48, size);
+        if (sparse)
+            NTFSPut32(key + 56, NTFSGet32(key + 56) | ATTR_SPARSE);
         if (replace)
             NTFSPut32(key + 56, NTFSGet32(key + 56) & ~ATTR_READ_ONLY);
         if (StoreWriteIndex(&directory, images, NTFSGet32(directory.header + 4), &mask))
@@ -2349,7 +2440,7 @@ static LONG PrepareDirectoryGrowth(struct FSData *volume, ULONG directory, ULONG
             return ERROR_NOT_IMPLEMENTED;
     }
     if (!AllocateDataRuns(&growth->runs, growth->new_allocation ? 0 : MappingBytes(allocation),
-                          (volume->mft_size << SECTORSIZE_SHIFT) - 72))
+                          (volume->mft_size << SECTORSIZE_SHIFT) - 72, FALSE))
         return ERROR_NO_FREE_STORE;
     if (!growth->new_allocation) {
         if (!LoadDataRuns(volume, allocation, &growth->runs, directory == MFT_REC_ROOT))
@@ -3043,7 +3134,8 @@ static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL director
 
         if (type == 0xffffffffUL)
             return streams == 3 ? name : NULL;
-        if (!NTFSAttributeFits(&at, attr) || attr->attrflags)
+        if (!NTFSAttributeFits(&at, attr) ||
+            (attr->attrflags && (type != AT_DATA || attr->attrname_length || !SparseData(attr))))
             return NULL;
         if (attr == protection || attr == metadata || attr == index || attr == bitmap ||
             (type == AT_SECURITY_DESCRIPTOR &&
@@ -3212,10 +3304,10 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         ULONG ignored_length;
         UQUAD ignored_size;
 
-        old_sectors = AROS_LE2QUAD(data->data.non_resident.allocated_size) >> SECTORSIZE_SHIFT;
+        old_sectors = DataAllocationBytes(data) >> SECTORSIZE_SHIFT;
         /* Use the same allocation checks as a normal truncate. */
         err = UpdateDataAllocation(volume, data, attribute, AROS_LE2LONG(data->length), entry->size,
-            0, TRUE, NULL, 0, 0, &bitmap, &ignored_length, &ignored_size);
+            0, TRUE, FALSE, NULL, 0, 0, &bitmap, &ignored_length, &ignored_size);
         if (err)
             goto done;
         memcpy(record, entry->buf, bytes);
