@@ -127,6 +127,8 @@ struct Index_Key {
     UBYTE 			*indx;
     UBYTE			*bitmap;
     UBYTE			*pos;			/* Byte offset within index record that the entry came from */
+    const UBYTE         *name;              /* UTF-16LE name of the returned key */
+    UBYTE               name_length;
     ULONG               	current;		/* Index no. of this entry */
     UQUAD			i;
     UWORD 			v;
@@ -230,6 +232,8 @@ struct FSData {
     UQUAD                       journal_limit[JOURNAL_PAGES];  /* Exclusive sector limits in v5 */
     UQUAD                       journal_data_first;
     UQUAD                       journal_mirror;
+    UQUAD                       journal_upcase;
+    BOOL                        journal_ascii_upcase;
     UQUAD                       journal_root_reserved;
     ULONG                       journal_units;
     BOOL                        timestamps;

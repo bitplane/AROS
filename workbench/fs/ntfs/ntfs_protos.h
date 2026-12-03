@@ -89,6 +89,7 @@ LONG SetMFTDate(struct ExtFileLock *, const struct DateStamp *, BOOL *changed);
 struct MFTAttr *MapMFTAttrib (struct NTFSMFTAttr *, struct NTFSMFTEntry *, UBYTE);
 struct MFTAttr *FindMFTAttrib(struct NTFSMFTAttr *, UBYTE);
 void FreeMFTAttrib(struct NTFSMFTAttr *);
+LONG CompareNTFSName(struct FSData *, const UBYTE *, ULONG, const UBYTE *, ULONG, LONG *);
 LONG ProcessFSEntry(struct NTFSMFTEntry *, struct DirEntry *, ULONG **,
     UBYTE *, ULONG);
 
