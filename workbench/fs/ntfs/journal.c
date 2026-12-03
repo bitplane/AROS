@@ -42,14 +42,17 @@ _Static_assert(offsetof(struct JournalRecord, before_crc) == NTFS_JOURNAL_BEFORE
 _Static_assert(offsetof(struct JournalRecord, image_crc) == NTFS_JOURNAL_AFTER_CRC_OFFSET, "journal image_crc offset");
 _Static_assert(offsetof(struct JournalRecord, header_crc) == NTFS_JOURNAL_HEADER_CRC_OFFSET, "journal header_crc offset");
 
-static BOOL ValidVolumeRecord(const struct JournalRecord *rec, const char *magic,
-                               const struct FSData *volume)
+static BOOL ValidJournalRecord(const struct JournalRecord *rec, const char *magic)
 {
     return memcmp(rec->magic, magic, sizeof(rec->magic)) == 0 &&
-        AROS_LE2QUAD(rec->serial) == volume->journal_serial &&
-        AROS_LE2QUAD(rec->volume_sectors) == volume->total_sectors &&
         AROS_LE2LONG(rec->header_crc) ==
             NTFSJournalCRC(rec, sizeof(*rec) - sizeof(rec->header_crc));
+}
+
+static BOOL JournalMatchesVolume(const struct JournalRecord *rec, const struct FSData *volume)
+{
+    return AROS_LE2QUAD(rec->serial) == volume->journal_serial &&
+        AROS_LE2QUAD(rec->volume_sectors) == volume->total_sectors;
 }
 
 static UQUAD JournalSector(const struct FSData *volume, enum JournalUnit unit)
@@ -151,19 +154,20 @@ LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD
         goto done;
     }
     owned = memcmp(record->magic, NTFS_JOURNAL_OWNER, sizeof(record->magic)) == 0;
-    if (owned && (!ValidVolumeRecord(record, NTFS_JOURNAL_OWNER, volume) ||
+    if (owned && (!ValidJournalRecord(record, NTFS_JOURNAL_OWNER) ||
                   record->before_crc || record->image_crc))
         goto done;
-    if (!owned || AROS_LE2QUAD(record->partition_start) != volume->first_device_sector) {
-        /* An unowned image or a clean relocated image can mount read-only.
-         * A moved owner cannot verify or replay a published transaction.
+    if (!owned || !JournalMatchesVolume(record, volume) ||
+        AROS_LE2QUAD(record->partition_start) != volume->first_device_sector) {
+        /* A clean image can mount read-only when the owner is absent, stale
+         * or recorded at another offset. A stale owner cannot replay a log.
          */
         err = ERROR_UNKNOWN;
         if (ReadJournalTail(volume, JOURNAL_TOKEN_UNIT, block))
             goto done;
         if (JournalPending(block) != 0) {
             if (owned || ReadJournalTail(volume, JOURNAL_DESCRIPTOR_UNIT, block) ||
-                ValidVolumeRecord(record, JOURNAL_DESCRIPTOR, volume))
+                (ValidJournalRecord(record, JOURNAL_DESCRIPTOR) && JournalMatchesVolume(record, volume)))
                 goto done;
         }
         volume->timestamps = FALSE;
@@ -180,7 +184,7 @@ LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD
     }
 
     if (AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_OWNER_UNIT), block) ||
-        !ValidVolumeRecord(record, NTFS_JOURNAL_OWNER, volume) ||
+        !ValidJournalRecord(record, NTFS_JOURNAL_OWNER) || !JournalMatchesVolume(record, volume) ||
         AROS_LE2QUAD(record->partition_start) != volume->first_device_sector ||
         record->before_crc || record->image_crc)
         goto done;
@@ -197,7 +201,7 @@ LONG StartTimestampJournal(struct FSData *volume, UQUAD partition_sectors, UQUAD
         goto done;
     if (pending) {
         if (AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_DESCRIPTOR_UNIT), block) ||
-            !ValidVolumeRecord(record, JOURNAL_DESCRIPTOR, volume) ||
+            !ValidJournalRecord(record, JOURNAL_DESCRIPTOR) || !JournalMatchesVolume(record, volume) ||
             AROS_LE2QUAD(record->partition_start) != volume->first_device_sector ||
             AROS_LE2QUAD(record->home) != home ||
             AccessJournalBlock(volume, FALSE, JournalSector(volume, JOURNAL_BEFORE_UNIT), before) ||
