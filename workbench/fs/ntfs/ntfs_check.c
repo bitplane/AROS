@@ -280,6 +280,9 @@ static int ImageEnvelope(struct Image *image, const uint8_t *boot, uint32_t leng
     if (length == volume_bytes + NTFS_JOURNAL_UNITS * IMAGE_CLUSTER) {
         units = NTFS_JOURNAL_UNITS;
         magic = NTFS_JOURNAL_OWNER;
+    } else if (length == volume_bytes + NTFS_JOURNAL_V4_UNITS * IMAGE_CLUSTER) {
+        units = NTFS_JOURNAL_V4_UNITS;
+        magic = NTFS_JOURNAL_V4_OWNER;
     } else if (length == volume_bytes + NTFS_JOURNAL_V3_UNITS * IMAGE_CLUSTER) {
         units = NTFS_JOURNAL_V3_UNITS;
         magic = NTFS_JOURNAL_V3_OWNER;
@@ -358,7 +361,7 @@ static int LoadMetadata(struct Image *image)
         return 0;
     if (!FindAttr(record, AT_BITMAP, "", &a) || a.size < BitmapBytes(image->records))
         return 0;
-    if (image->journal_units == NTFS_JOURNAL_UNITS &&
+    if (image->journal_units >= NTFS_JOURNAL_V4_UNITS &&
         (!a.nonresident || !WalkRuns(image, &a, 0, NULL, &stream) || stream.clusters != 1))
         return 0;
     image->file_bitmap_size = a.size;
@@ -393,7 +396,7 @@ static int LoadMetadata(struct Image *image)
     if (!ReadRecord(image, 6, record) || !DecodeFile(record, 6) ||
         !FindAttr(record, AT_DATA, "", &a) || a.size < BitmapBytes(image->clusters))
         return 0;
-    if (image->journal_units == NTFS_JOURNAL_UNITS && !a.nonresident)
+    if (image->journal_units >= NTFS_JOURNAL_V4_UNITS && !a.nonresident)
         return 0;
     image->cluster_bitmap_size = a.size;
     image->disk_used = LoadStream(image, &a, BitmapBytes(image->clusters) + 8);
@@ -717,7 +720,7 @@ static int CheckDirectory(struct Image *image, uint32_t id)
     if (branch > 1 || !CheckEntries(image, id, a.value + 16, a.size - 16, branch))
         return 0;
     if (!branch)
-        return !(id == ROOT_RECORD && image->journal_units == NTFS_JOURNAL_UNITS) &&
+        return !(id == ROOT_RECORD && image->journal_units >= NTFS_JOURNAL_V4_UNITS) &&
             !FindAttr(record, AT_INDEX_ALLOCATION, "$I30", &a) &&
             !FindAttr(record, AT_BITMAP, "$I30", &a);
 

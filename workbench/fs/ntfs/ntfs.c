@@ -541,8 +541,15 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
     homes[JOURNAL_MFT] = mft_home;
     homes[JOURNAL_ROOT_INDEX] = index.sector;
     homes[JOURNAL_MFT_BITMAP] = mft_bitmap.sector;
-    /* This profile can only journal the first 4 KiB of the volume bitmap. */
     homes[JOURNAL_VOLUME_BITMAP] = volume_bitmap.sector;
+    if (volume->journal_units == NTFS_JOURNAL_UNITS) {
+        /* Mount-time metadata lies outside the writable part of the MFT. */
+        volume->journal_limit[JOURNAL_MFT] = mft.sector +
+            mft.size / NTFS_JOURNAL_BYTES * NTFS_JOURNAL_SECTORS;
+        volume->journal_limit[JOURNAL_ROOT_INDEX] = index.sector + index.sectors;
+        volume->journal_limit[JOURNAL_MFT_BITMAP] = mft_bitmap.sector + mft_bitmap.sectors;
+        volume->journal_limit[JOURNAL_VOLUME_BITMAP] = volume_bitmap.sector + volume_bitmap.sectors;
+    }
     memcpy(volume->journal_home, homes, sizeof(homes));
     return TRUE;
 }
@@ -680,7 +687,7 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
     struct FSData *volume = mft->data;
     struct JournalImages images[JOURNAL_PAGES] = {0};
     struct TimestampFields fields = {0};
-    BOOL multi = volume->journal_units == NTFS_JOURNAL_UNITS;
+    BOOL multi = volume->journal_units >= NTFS_JOURNAL_V4_UNITS;
     UQUAD sector = volume->mft_start + (UQUAD)mft->mftrec_no * volume->mft_size;
     UQUAD home = volume->journal_home[JOURNAL_MFT], time;
     ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT, mask = 0;
@@ -689,6 +696,11 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
 
     if (!DateStampToNTFS(date, &time))
         return ERROR_BAD_NUMBER;
+    if (volume->journal_units == NTFS_JOURNAL_UNITS) {
+        home = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
+        if (!JournalPageFits(volume, JOURNAL_MFT, home))
+            return ERROR_NOT_IMPLEMENTED;
+    }
     if (mft->mftrec_no < MFT_FIRST_USER_RECORD || sector < home ||
         sector - home > NTFS_JOURNAL_SECTORS - volume->mft_size)
         return ERROR_NOT_IMPLEMENTED;
@@ -708,6 +720,8 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
     storage = AllocVec((multi ? 5 : 2) * NTFS_JOURNAL_BYTES + bytes, MEMF_ANY);
     if (!storage)
         return ERROR_NO_FREE_STORE;
+    images[JOURNAL_MFT].sector = home;
+    images[JOURNAL_MFT].kind = JOURNAL_MFT;
     images[JOURNAL_MFT].before = storage;
     images[JOURNAL_MFT].after = storage + NTFS_JOURNAL_BYTES;
     decoded = storage + 2 * NTFS_JOURNAL_BYTES;
@@ -726,6 +740,8 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
         UBYTE *field;
         UQUAD reference = (UQUAD)mft->indexed_sequence << 48 | mft->mftrec_no;
 
+        images[JOURNAL_ROOT_INDEX].sector = volume->journal_home[JOURNAL_ROOT_INDEX];
+        images[JOURNAL_ROOT_INDEX].kind = JOURNAL_ROOT_INDEX;
         images[JOURNAL_ROOT_INDEX].before = decoded + bytes;
         images[JOURNAL_ROOT_INDEX].after = decoded + bytes + NTFS_JOURNAL_BYTES;
         if (AccessJournalBlock(volume, FALSE, volume->journal_home[JOURNAL_ROOT_INDEX],
