@@ -273,7 +273,8 @@ LONG OpCreateDir(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, struct
 LONG OpRead(struct ExtFileLock *lock, UBYTE *data, UQUAD want, UQUAD *read)
 {
     LONG err = 0;
-    struct NTFSMFTAttr dataatrr;
+    struct NTFSMFTAttr data_attr = {0};
+    const struct MFTAttr *attr;
     D(bug("[NTFS]: %s()\n", __func__));
     D(bug("[NTFS] %s: %u bytes, pos %u\n", __func__, (IPTR)want, (IPTR)lock->pos));
 
@@ -293,12 +294,26 @@ LONG OpRead(struct ExtFileLock *lock, UBYTE *data, UQUAD want, UQUAD *read)
         D(bug("[NTFS] %s: full read would take us past end-of-file, adjusted want to %u bytes\n", __func__, (IPTR)want));
     }
 
-    INIT_MFTATTRIB(&dataatrr, lock->entry->entry);
-    if (MapMFTAttrib (&dataatrr, lock->entry->entry, AT_DATA)) {
-        err = ReadMFTAttrib(&dataatrr, data, lock->pos, want, 0);
+    attr = MapMFTAttrib(&data_attr, lock->entry->entry, AT_DATA);
+    if (attr) {
+        UQUAD initialized = want;
+
+        /* Only the base extent supplies the initialized length of a stream. */
+        if (attr->residentflag == ATTR_NONRESIDENT_FORM && !attr->data.non_resident.lowest_vcn) {
+            UQUAD valid = AROS_LE2QUAD(attr->data.non_resident.valid_size);
+
+            if (lock->pos >= valid)
+                initialized = 0;
+            else if (initialized > valid - lock->pos)
+                initialized = valid - lock->pos;
+        }
+        if (initialized)
+            err = ReadMFTAttrib(&data_attr, data, lock->pos, initialized, 0);
         if (err < 0)
             err = ERROR_OBJECT_WRONG_TYPE;
         if (err == 0) {
+            if (initialized < want)
+                memset(data + initialized, 0, want - initialized);
             *read = want;
             lock->pos = lock->pos + want;
             D(bug("[NTFS] %s: read %u bytes, new file pos is %u\n", __func__, (IPTR)want, (IPTR)lock->pos));
@@ -306,7 +321,7 @@ LONG OpRead(struct ExtFileLock *lock, UBYTE *data, UQUAD want, UQUAD *read)
     } else {
         err = ERROR_OBJECT_WRONG_TYPE;
     }
-    FreeMFTAttrib(&dataatrr);
+    FreeMFTAttrib(&data_attr);
     return err;
 }
 
