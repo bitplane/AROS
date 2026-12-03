@@ -57,7 +57,6 @@ LONG GetDirEntry(struct DirHandle *, ULONG, struct DirEntry *);
 LONG GetNextDirEntry(struct DirHandle *, struct DirEntry *, BOOL);
 LONG GetDirEntryByCluster(struct DirHandle *, UQUAD, struct DirEntry *);
 
-LONG GetDirEntryByName(struct DirHandle *, STRPTR, ULONG, struct DirEntry *);
 LONG GetDirEntryByPath(struct DirHandle *, STRPTR, ULONG, struct DirEntry *);
 
 LONG GetDirectoryEntry(struct FSData *, UQUAD, struct DirEntry *);
@@ -94,7 +93,7 @@ struct MFTAttr *FindMFTAttrib(struct NTFSMFTAttr *, UBYTE);
 void FreeMFTAttrib(struct NTFSMFTAttr *);
 LONG CompareNTFSName(struct FSData *, const UBYTE *, ULONG, const UBYTE *, ULONG, LONG *);
 LONG ProcessFSEntry(struct NTFSMFTEntry *, struct DirEntry *, ULONG **,
-    UBYTE *, ULONG);
+    UBYTE *, ULONG, struct NTFSNameLookup *);
 
 /* ops.c */
 LONG OpLockFile(struct ExtFileLock *, UBYTE *, ULONG, LONG, struct ExtFileLock **);

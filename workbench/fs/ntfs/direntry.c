@@ -275,7 +275,8 @@ static LONG RefreshDirHandle(struct DirHandle *dir)
     return err;
 }
 
-LONG GetDirEntry(struct DirHandle *dh, ULONG no, struct DirEntry *de)
+static LONG ReadDirEntry(struct DirHandle *dh, ULONG no, struct DirEntry *de,
+                         struct NTFSNameLookup *lookup)
 {
     ULONG *count = &dh->cur_no;
     LONG ret = ~0;
@@ -303,7 +304,7 @@ LONG GetDirEntry(struct DirHandle *dh, ULONG no, struct DirEntry *de)
     if (de->key->indx == dh->ioh.mft.buf) {
         while (de->key->pos != NULL) {
             ret = ProcessFSEntry(&dh->ioh.mft, de, &count,
-                dh->idx_root_buf, dh->idx_root_len);
+                dh->idx_root_buf, dh->idx_root_len, lookup);
             if (ret != 0 && ret != 1)
                 goto done;
             if (de->key->pos != NULL)
@@ -353,7 +354,7 @@ LONG GetDirEntry(struct DirHandle *dh, ULONG no, struct DirEntry *de)
                     de->key->pos = &de->key->indx[0x18 + AROS_LE2WORD(*((UWORD *)(de->key->indx + 0x18)))];
                 }
                 ret = ProcessFSEntry(&dh->ioh.mft, de, &count,
-                    de->key->indx, dh->ioh.data->idx_size << SECTORSIZE_SHIFT);
+                    de->key->indx, dh->ioh.data->idx_size << SECTORSIZE_SHIFT, lookup);
                 if (ret)
                     goto done;
             }
@@ -384,6 +385,11 @@ done:
     }
 
     return ret == ~0 ? ERROR_OBJECT_NOT_FOUND : ret;
+}
+
+LONG GetDirEntry(struct DirHandle *dh, ULONG no, struct DirEntry *de)
+{
+    return ReadDirEntry(dh, no, de, NULL);
 }
 
 LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
@@ -446,19 +452,6 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
                         continue;
                     }
                 }
-            }
-
-            if (de->entryname[0] == '$' && de->entryname[1] == 'R' && de->entryname[2] == 'e' && de->entryname[3] == 'c' && de->entryname[4] == 'y' && de->entryname[5] == 'c' && de->entryname[6] == 'l' && de->entryname[7] == 'e'  && de->entryname[8] == '.' && de->entryname[9] == 'B' && de->entryname[10] == 'i' && de->entryname[11] == 'n' && de->entryname[12] == '\0')
-                // $Recycle.Bin
-            {
-                char *fixedname = AllocVec(strlen(de->entryname), MEMF_ANY|MEMF_CLEAR);
-                if (!fixedname)
-                    return ERROR_NO_FREE_STORE;
-                CopyMem(de->entryname + 1, fixedname, strlen(de->entryname) - 1);
-                FreeVec(de->entryname);
-                de->entryname = fixedname;
-                de->key->name += 2;
-                --de->key->name_length;
             }
         }
 
@@ -572,44 +565,33 @@ LONG GetDirEntryByCluster(struct DirHandle *dh, UQUAD cluster, struct DirEntry *
     return err;
 }
 
-LONG GetDirEntryByName(struct DirHandle *dh, STRPTR name, ULONG namelen, struct DirEntry *de)
+static LONG GetDirEntryByName(struct DirHandle *dh, STRPTR name, ULONG length, struct DirEntry *de)
 {
     struct FSData *volume = dh->ioh.data;
-    BOOL collate = volume->utf8_names || (volume->timestamps && volume->upcase_sector);
+    struct NTFSNameLookup lookup = { .name = (const UBYTE *)name, .length = length };
     UBYTE encoded[2 * NTFS_MAX_NAME_UNITS];
-    ULONG units = 0;
     LONG err;
 
-    D(bug("[NTFS]: %s('", __func__); RawPutChars(name, namelen) ; bug("')\n"));
-
-    if (collate) {
-        units = NTFSNameToDisk(volume, (const UBYTE *)name, namelen, encoded, FALSE);
-        if (!units)
+    if (volume->utf8_names || (volume->timestamps && volume->upcase_sector)) {
+        lookup.length = NTFSNameToDisk(volume, lookup.name, length, encoded, FALSE);
+        if (!lookup.length)
             return ERROR_OBJECT_NOT_FOUND;
-    }
-    // loop through the entries until we find a match
-    while ((err = GetNextDirEntry(dh, de, FALSE)) == 0) {
-        BOOL match;
-
-        if (collate) {
-            LONG order;
-
-            if (units != de->key->name_length)
-                continue;
-            err = CompareNTFSName(volume, encoded, units, de->key->name, de->key->name_length, &order);
-            if (err)
-                return err;
-            match = order == 0;
-        } else {
-            match = strlen(de->entryname) == namelen &&
-                strnicmp((char *)name, de->entryname, namelen) == 0;
-        }
-        if (match) {
-            D(bug("[NTFS] %s: matched name '%s' at entry %ld, returning\n", __func__, de->entryname, de->no));
-            break;
-        }
+        lookup.name = encoded;
+        lookup.utf16 = TRUE;
     }
 
+    ReleaseIndexKey(dh, de);
+    RESET_DIRHANDLE(dh);
+    err = ReadDirEntry(dh, 0, de, &lookup);
+    if (err == ERROR_OBJECT_NOT_FOUND && lookup.alias_reference && !lookup.ambiguous_alias) {
+        /* Names in the DOS namespace are alternate paths to a visible key.
+         * Resolve the full reference so both names use the same DOS lock.
+         */
+        lookup.by_reference = TRUE;
+        ReleaseIndexKey(dh, de);
+        RESET_DIRHANDLE(dh);
+        err = ReadDirEntry(dh, 0, de, &lookup);
+    }
     return err;
 }
 
