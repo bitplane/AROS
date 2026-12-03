@@ -40,6 +40,8 @@
 #include "ia_stage_intern.h"
 #include "ia_option.h"
 #include "ia_bootloader.h"
+#include <dos/filesystemids.h>
+#include "../../fs/ntfs/ntfs_format.h"
 #include "ia_diskio.h"
 #include "ia_log.h"
 
@@ -194,6 +196,10 @@ char *CheckPartition(struct PartitionHandle *part, char **name)
             D(bug("[InstallAROS:IO] %s: Found SFS Partition! '%s'\n", __func__, *name));
             success = *name;
         }
+        else if (!memcmp(type->id, "NTF\1", 4))
+        {
+            success = *name;
+        }
     }
     else if (type->id_len == 3)
     {
@@ -295,7 +301,7 @@ struct FileSysStartupMsg *getDiskFSSM(CONST_STRPTR path)
    *maxMB is 0 for a filesystem InstallAROS does not format. Returns FALSE
    if devname is not a mounted disk device. */
 BOOL GetPartitionLimit(CONST_STRPTR devname, UQUAD *sizeMB, ULONG *maxMB,
-    CONST_STRPTR *fsname)
+    CONST_STRPTR *fsname, ULONG *type)
 {
     struct DosList *dl;
     struct DeviceNode *dn;
@@ -323,6 +329,8 @@ BOOL GetPartitionLimit(CONST_STRPTR devname, UQUAD *sizeMB, ULONG *maxMB,
             * de->de_Surfaces * de->de_BlocksPerTrack * de->de_SizeBlock * 4)
             >> 20;
         dostype = de->de_TableSize >= DE_DOSTYPE ? de->de_DosType : 0;
+        if (type)
+            *type = dostype;
         *maxMB = 0;
         *fsname = NULL;
         if ((dostype & 0xffffff00) == 0x444f5300 && (dostype & 0xff) <= 7)
@@ -334,6 +342,11 @@ BOOL GetPartitionLimit(CONST_STRPTR devname, UQUAD *sizeMB, ULONG *maxMB,
         {
             *maxMB = MAX_SFS_SIZE;
             *fsname = "SFS";
+        }
+        else if (dostype == ID_AROS_NTFS_DISK)
+        {
+            *maxMB = NTFS_FORMAT_MAX_MIB;
+            *fsname = "NTFS";
         }
         found = TRUE;
     }
@@ -762,7 +775,13 @@ LONG CopyDirArray(Class * CLASS, Object * self, CONST_STRPTR sourcePath,
 BOOL FormatPartition(CONST_STRPTR device, CONST_STRPTR name, ULONG dostype)
 {
     BOOL success = FALSE;
+    UQUAD size;
+    ULONG type, maximum;
+    CONST_STRPTR filesystem;
 
+    if (GetPartitionLimit(device, &size, &maximum, &filesystem, &type) &&
+        type == ID_AROS_NTFS_DISK)
+        dostype = type;
     if (Inhibit(device, DOSTRUE))
     {
         success = Format(device, name, dostype);

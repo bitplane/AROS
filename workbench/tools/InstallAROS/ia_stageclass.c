@@ -115,7 +115,7 @@ static BOOL FormatSizeOK(struct InstallStage_DATA *data, CONST_STRPTR devname,
     ULONG maxMB = 0;
     CONST_STRPTR fsname = NULL;
 
-    if (devname == NULL || !GetPartitionLimit(devname, &sizeMB, &maxMB, &fsname)
+    if (devname == NULL || !GetPartitionLimit(devname, &sizeMB, &maxMB, &fsname, NULL)
         || maxMB == 0 || sizeMB <= maxMB)
         return TRUE;
 
