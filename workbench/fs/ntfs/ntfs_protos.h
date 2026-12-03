@@ -27,7 +27,7 @@ ULONG ReadJournalTail(struct FSData *, ULONG unit, UBYTE *);
 ULONG AccessJournalBlock(struct FSData *, BOOL, UQUAD, UBYTE *);
 BOOL FlushJournalDevice(struct FSData *);
 BOOL CheckWriteMedia(struct FSData *);
-LONG FlushVolume(void);
+LONG FlushVolume(BOOL discard_stale);
 void UpdateDisk(void);
 void Probe_64bit_support(void);
 ULONG AccessDisk(struct FSData *, BOOL, UQUAD, ULONG, UBYTE *);

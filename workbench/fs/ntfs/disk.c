@@ -411,7 +411,7 @@ BOOL CheckWriteMedia(struct FSData *volume)
     return volume->overwrite;
 }
 
-LONG FlushVolume(void)
+LONG FlushVolume(BOOL discard_stale)
 {
     struct FSData *volume = glob->data;
     struct IOStdReq *io = &glob->diskioreq->iotd_Req;
@@ -424,7 +424,7 @@ LONG FlushVolume(void)
         if (!CheckWriteMedia(volume)) {
             /* This pending update belongs to media we can no longer flush. */
             volume->needs_update = FALSE;
-            return ERROR_DEVICE_NOT_MOUNTED;
+            return discard_stale ? 0 : ERROR_DEVICE_NOT_MOUNTED;
         }
         io->io_Command = CMD_UPDATE;
         io->io_Length = 0;
@@ -441,7 +441,7 @@ void UpdateDisk(void)
     D(bug("[NTFS]: %s()\n", __func__));
 
     if (glob->data)
-        FlushVolume();
+        FlushVolume(FALSE);
 
     /* Turn off motor (where applicable) if nothing has happened during the
      * last timer period */
