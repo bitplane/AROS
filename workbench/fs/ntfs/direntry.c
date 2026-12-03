@@ -395,7 +395,7 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
 
     if (skipsys && !dh->listed_records && volume->timestamps &&
         volume->journal_units == NTFS_JOURNAL_UNITS) {
-        UQUAD records = (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size;
+        UQUAD records = volume->journal_mft_records;
 
         dh->listed_bytes = (records + 7) / 8;
         dh->listed_records = AllocVec(dh->listed_bytes, MEMF_CLEAR);

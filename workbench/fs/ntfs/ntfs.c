@@ -539,6 +539,118 @@ static BOOL JournalRun(struct NTFSMFTEntry *mft, ULONG type, const char *name,
         result->size <= result->sectors << SECTORSIZE_SHIFT;
 }
 
+static struct DataRun *LoadJournalMFT(struct FSData *volume, struct JournalRun *first,
+                                     ULONG *count)
+{
+    const struct MFTAttr *data = JournalAttribute(&volume->mft, AT_DATA, "");
+    struct NTFSRunLstEntry run = {0};
+    UQUAD bytes, clusters, limit = volume->total_sectors / NTFS_JOURNAL_SECTORS;
+    ULONG i, used = 0, capacity, offset, length;
+    struct DataRun *runs;
+
+    if (!data || data->residentflag != ATTR_NONRESIDENT_FORM || data->data.non_resident.lowest_vcn)
+        return NULL;
+    bytes = AROS_LE2QUAD(data->data.non_resident.valid_size);
+    if (!bytes || bytes % NTFS_JOURNAL_BYTES ||
+        bytes != AROS_LE2QUAD(data->data.non_resident.data_size) ||
+        bytes != AROS_LE2QUAD(data->data.non_resident.allocated_size))
+        return NULL;
+    clusters = bytes / NTFS_JOURNAL_BYTES;
+    offset = AROS_LE2WORD(data->data.non_resident.mapping_pairs_offset);
+    length = AROS_LE2LONG(data->length);
+    if (clusters > limit || AROS_LE2QUAD(data->data.non_resident.highest_vcn) != clusters - 1 ||
+        offset >= length)
+        return NULL;
+
+    capacity = (length - offset - 1) / 3;
+    if (!capacity || !(runs = AllocVec(capacity * sizeof(*runs), MEMF_ANY)))
+        return NULL;
+    run.mappingpair = (UBYTE *)data + offset;
+    run.mappingend = (UBYTE *)data + length;
+    while (run.next_vcn < clusters) {
+        UQUAD span;
+
+        if (used == capacity || ReadNTFSRunList(&run) || (run.flags & RLEFLAG_SPARSE) ||
+            run.next_vcn > clusters || run.curr_lcn >= limit)
+            goto fail;
+        span = run.next_vcn - run.curr_vcn;
+        if (span > limit - run.curr_lcn || (!used && run.curr_lcn * NTFS_JOURNAL_SECTORS != volume->mft_start))
+            goto fail;
+        for (i = 0; i < used; ++i)
+            if (run.curr_lcn < runs[i].lcn + runs[i].clusters && runs[i].lcn < run.curr_lcn + span)
+                goto fail;
+        runs[used++] = (struct DataRun){run.curr_lcn, span};
+    }
+    if (run.mappingpair >= run.mappingend || *run.mappingpair)
+        goto fail;
+    first->sector = volume->mft_start;
+    first->sectors = runs[0].clusters * NTFS_JOURNAL_SECTORS;
+    first->size = bytes;
+    *count = used;
+    return runs;
+
+fail:
+    FreeVec(runs);
+    return NULL;
+}
+
+UQUAD JournalMFTRecordSector(const struct FSData *volume, UQUAD number)
+{
+    UQUAD sector = number * volume->mft_size;
+    ULONG i;
+
+    if (volume->journal_units != NTFS_JOURNAL_UNITS)
+        return volume->mft_start + sector;
+    if (number >= volume->journal_mft_records)
+        return 0;
+    for (i = 0; i < volume->journal_mft_run_count; ++i) {
+        const struct DataRun *run = &volume->journal_mft_runs[i];
+        UQUAD span = run->clusters * NTFS_JOURNAL_SECTORS;
+
+        if (sector < span)
+            return run->lcn * NTFS_JOURNAL_SECTORS + sector;
+        sector -= span;
+    }
+    return 0;
+}
+
+BOOL JournalMFTPage(const struct FSData *volume, UQUAD sector, UQUAD *number)
+{
+    UQUAD logical = 0;
+    ULONG i;
+
+    for (i = 0; i < volume->journal_mft_run_count; ++i) {
+        const struct DataRun *run = &volume->journal_mft_runs[i];
+        UQUAD first = run->lcn * NTFS_JOURNAL_SECTORS;
+        UQUAD span = run->clusters * NTFS_JOURNAL_SECTORS;
+
+        if (sector >= first && sector - first < span) {
+            logical += sector - first;
+            if (logical < volume->journal_home[JOURNAL_MFT] - volume->mft_start)
+                return FALSE;
+            if (number)
+                *number = logical / volume->mft_size;
+            return TRUE;
+        }
+        logical += span;
+    }
+    return FALSE;
+}
+
+/* The first run is already excluded by journal_data_first. */
+BOOL JournalMFTExtentOverlap(const struct FSData *volume, UQUAD lcn, UQUAD clusters)
+{
+    ULONG i;
+
+    for (i = 1; i < volume->journal_mft_run_count; ++i) {
+        const struct DataRun *part = &volume->journal_mft_runs[i];
+
+        if (lcn < part->lcn + part->clusters && part->lcn < lcn + clusters)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /* The formatter publishes exactly one live leaf at VCN zero. */
 static BOOL JournalRootIndex(struct NTFSMFTEntry *mft)
 {
@@ -602,8 +714,9 @@ static UWORD FoldASCII(UWORD ch)
 BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
 {
     struct JournalRun mft, mirror, index = {0}, mft_bitmap, volume_bitmap;
+    struct DataRun *mft_runs = NULL;
     UQUAD homes[JOURNAL_PAGES];
-    ULONG i, j;
+    ULONG i, j, mft_run_count = 0;
 
     if (!TimestampMFTPage(volume, mft_home))
         return FALSE;
@@ -611,20 +724,27 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
         volume->journal_home[JOURNAL_MFT] = mft_home;
         return TRUE;
     }
-    if (volume->idx_size != NTFS_JOURNAL_SECTORS ||
-        !JournalRun(&volume->mft, AT_DATA, "", &mft) || mft.sector != volume->mft_start ||
-        !JournalRun(&volume->mft, AT_BITMAP, "", &mft_bitmap) ||
+    if (volume->idx_size != NTFS_JOURNAL_SECTORS)
+        return FALSE;
+    if (volume->journal_units == NTFS_JOURNAL_UNITS) {
+        mft_runs = LoadJournalMFT(volume, &mft, &mft_run_count);
+        if (!mft_runs)
+            return FALSE;
+    } else if (!JournalRun(&volume->mft, AT_DATA, "", &mft) || mft.sector != volume->mft_start) {
+        return FALSE;
+    }
+    if (!JournalRun(&volume->mft, AT_BITMAP, "", &mft_bitmap) ||
         mft_bitmap.size < ((mft.size >> 10) + 7) / 8 || mft_bitmap.sectors != NTFS_JOURNAL_SECTORS ||
         !JournalRecordRun(volume, MFT_REC_MFTMIRR, AT_DATA, "", &mirror) ||
         mirror.size != NTFS_JOURNAL_BYTES ||
         !JournalRecordRun(volume, MFT_REC_BITMAP, AT_DATA, "", &volume_bitmap) ||
         volume_bitmap.size < (volume->total_sectors / volume->cluster_sectors + 7) / 8)
-        return FALSE;
+        goto fail;
 
     if (!JournalRecordRun(volume, MFT_REC_ROOT, AT_INDEX_ALLOCATION, "$I30", &index) ||
         index.size != NTFS_JOURNAL_BYTES || index.sectors != NTFS_JOURNAL_SECTORS) {
         if (volume->journal_units != NTFS_JOURNAL_UNITS)
-            return FALSE;
+            goto fail;
         memset(&index, 0, sizeof(index));
     }
 
@@ -636,11 +756,11 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
             if (!runs[i].sectors)
                 continue;
             if (runs[i].sector < 2 * NTFS_JOURNAL_SECTORS)
-                return FALSE;
+                goto fail;
             for (j = 0; j < i; ++j)
                 if (runs[i].sector < runs[j].sector + runs[j].sectors &&
                     runs[j].sector < runs[i].sector + runs[i].sectors)
-                    return FALSE;
+                    goto fail;
         }
     }
     homes[JOURNAL_MFT] = mft_home;
@@ -663,7 +783,7 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
             struct JournalRun *stream = &streams[i];
 
             if (!JournalRecordRun(volume, system[i].number, AT_DATA, system[i].name, stream))
-                return FALSE;
+                goto fail;
             if (stream->sector + stream->sectors > end)
                 end = stream->sector + stream->sectors;
             if (system[i].number == MFT_REC_ATTRDEF)
@@ -673,7 +793,7 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
 
                 if (stream->size != 65536u * 2 ||
                     AccessDisk(volume, FALSE, stream->sector, 1, page))
-                    return FALSE;
+                    goto fail;
                 volume->journal_upcase = stream->sector;
                 for (j = 0; j < 128 && NTFSGet16(page + 2 * j) == FoldASCII(j); ++j)
                     ;
@@ -698,18 +818,31 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
             end = mft.sector + mft.sectors;
         if (mft_bitmap.sector + mft_bitmap.sectors > end)
             end = mft_bitmap.sector + mft_bitmap.sectors;
+        for (i = 1; i < mft_run_count; ++i) {
+            UQUAD start = mft_runs[i].lcn * NTFS_JOURNAL_SECTORS;
+            UQUAD stop = start + mft_runs[i].clusters * NTFS_JOURNAL_SECTORS;
+
+            if (start < end || (mirror.sector >= start && mirror.sector < stop) ||
+                (index.sector >= start && index.sector < stop))
+                goto fail;
+        }
         volume->journal_data_first = end / NTFS_JOURNAL_SECTORS;
         volume->journal_mirror = mirror.sector / NTFS_JOURNAL_SECTORS;
 
-        /* Mount-time metadata lies outside the writable part of the MFT. */
-        volume->journal_limit[JOURNAL_MFT] = mft.sector +
-            mft.size / NTFS_JOURNAL_BYTES * NTFS_JOURNAL_SECTORS;
+        FreeVec(volume->journal_mft_runs);
+        volume->journal_mft_runs = mft_runs;
+        volume->journal_mft_run_count = mft_run_count;
+        volume->journal_mft_records = mft.size >> 10;
         volume->journal_limit[JOURNAL_ROOT_INDEX] = index.sector + index.sectors;
         volume->journal_limit[JOURNAL_MFT_BITMAP] = mft_bitmap.sector + mft_bitmap.sectors;
         volume->journal_limit[JOURNAL_VOLUME_BITMAP] = volume_bitmap.sector + volume_bitmap.sectors;
     }
     memcpy(volume->journal_home, homes, sizeof(homes));
     return TRUE;
+
+fail:
+    FreeVec(mft_runs);
+    return FALSE;
 }
 
 /* Resolve the VCN against the directory that owns the index block. The
@@ -729,7 +862,7 @@ BOOL JournalIndexSector(struct FSData *volume, ULONG directory, UQUAD vcn,
 
     if (directory != MFT_REC_ROOT && directory < MFT_FIRST_USER_RECORD)
         return FALSE;
-    if (directory >= (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size ||
+    if (directory >= volume->journal_mft_records ||
         InitMFTEntry(&record, directory))
         goto done;
     if (!NTFSGet16(record.buf + 16) ||
@@ -956,9 +1089,9 @@ static LONG ReadResidentWriteIndex(struct FSData *volume, UQUAD directory, UBYTE
     index->bytes = volume->mft_size << SECTORSIZE_SHIFT;
     index->resize = resize;
     if (volume->journal_units != NTFS_JOURNAL_UNITS ||
-        directory >= (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size)
+        directory >= volume->journal_mft_records)
         return ERROR_NOT_IMPLEMENTED;
-    sector = volume->mft_start + directory * volume->mft_size;
+    sector = JournalMFTRecordSector(volume, directory);
     image->sector = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
     image->kind = directory == MFT_REC_ROOT ? JOURNAL_ROOT_RECORD : JOURNAL_MFT;
     image->directory = 0;
@@ -1120,7 +1253,7 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
     struct TimestampFields fields = {0};
     struct WriteIndex directory;
     BOOL multi = volume->journal_units >= NTFS_JOURNAL_V4_UNITS;
-    UQUAD sector = volume->mft_start + (UQUAD)mft->mftrec_no * volume->mft_size;
+    UQUAD sector = JournalMFTRecordSector(volume, mft->mftrec_no);
     UQUAD home = volume->journal_home[JOURNAL_MFT], time;
     ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT, mask = 0;
     UBYTE *storage, *decoded, *record;
@@ -1211,11 +1344,6 @@ done:
 
 #define FIRST_DATA_BITMAP_SLOT JOURNAL_PAGES
 
-struct DataRun {
-    UQUAD lcn;
-    UQUAD clusters;
-};
-
 struct DataPlan {
     struct DataRun *old, *next;
     ULONG old_limit, next_limit;
@@ -1299,7 +1427,8 @@ static BOOL LoadDataRuns(struct FSData *volume, const struct MFTAttr *attr, stru
                 !JournalPageFits(volume, JOURNAL_INDEX_BLOCK, range->lcn * NTFS_JOURNAL_SECTORS))
                 return FALSE;
         }
-        if ((range->lcn <= volume->journal_mirror && volume->journal_mirror <= last) ||
+        if (JournalMFTExtentOverlap(volume, range->lcn, range->clusters) ||
+            (range->lcn <= volume->journal_mirror && volume->journal_mirror <= last) ||
             (!root_index && volume->journal_home[JOURNAL_ROOT_INDEX] / NTFS_JOURNAL_SECTORS >= range->lcn &&
              volume->journal_home[JOURNAL_ROOT_INDEX] / NTFS_JOURNAL_SECTORS <= last))
             return FALSE;
@@ -1886,7 +2015,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     DateStamp(&date);
     if (!DateStampToNTFS(&date, &when))
         return ERROR_BAD_NUMBER;
-    sector = volume->mft_start + mft->mftrec_no * volume->mft_size;
+    sector = JournalMFTRecordSector(volume, mft->mftrec_no);
     home = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
     if (!JournalPageFits(volume, JOURNAL_MFT, home) ||
         sector - home > NTFS_JOURNAL_SECTORS - volume->mft_size)
@@ -2456,7 +2585,7 @@ static LONG PrepareDirectoryGrowth(struct FSData *volume, ULONG directory, ULONG
     }
     if (NTFSGet32(scratch + used - 8) != 0xffffffffUL)
         return ERROR_OBJECT_WRONG_TYPE;
-    growth->records = (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size;
+    growth->records = volume->journal_mft_records;
     /* A single-name directory can contain at most one key for each record. */
     growth->capacity = growth->records * ((16 + NTFS_FILE_NAME_FIXED + 2 * 255 + 7u) & ~7u) + 32;
     if ((growth->runs.old_clusters + 1) * NTFS_JOURNAL_BYTES + extra + 32 < growth->capacity)
@@ -2943,7 +3072,7 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     err = ERROR_UNKNOWN;
     if (AccessJournalBlock(volume, FALSE, images[JOURNAL_MFT_BITMAP].sector, images[JOURNAL_MFT_BITMAP].before))
         goto done;
-    end = (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size;
+    end = volume->journal_mft_records;
     if (end > NTFS_JOURNAL_BYTES * 8)
         end = NTFS_JOURNAL_BYTES * 8;
     id = (images[JOURNAL_MFT].sector - volume->mft_start) / volume->mft_size;
@@ -2955,7 +3084,7 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
         goto done;
     }
 
-    home = volume->mft_start + (UQUAD)id * volume->mft_size;
+    home = JournalMFTRecordSector(volume, id);
     images[JOURNAL_MFT].sector = home & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
     err = ERROR_UNKNOWN;
     if (AccessJournalBlock(volume, FALSE, images[JOURNAL_MFT].sector, images[JOURNAL_MFT].before))
@@ -3207,7 +3336,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     id = entry->mftrec_no;
     if (id == parent_id || id >= NTFS_JOURNAL_BYTES * 8)
         return ERROR_NOT_IMPLEMENTED;
-    sector = volume->mft_start + id * volume->mft_size;
+    sector = JournalMFTRecordSector(volume, id);
     file_page->kind = JOURNAL_MFT;
     file_page->sector = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
     if (!JournalPageFits(volume, JOURNAL_MFT, file_page->sector) ||
@@ -3349,7 +3478,7 @@ done:
 
 static LONG CheckMoveAncestry(struct FSData *volume, UQUAD source, UQUAD parent_reference)
 {
-    UQUAD records = (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size;
+    UQUAD records = volume->journal_mft_records;
     ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT;
 
     while (records--) {
@@ -3365,7 +3494,7 @@ static LONG CheckMoveAncestry(struct FSData *volume, UQUAD source, UQUAD parent_
             return 0;
         if (parent == source)
             return ERROR_OBJECT_IN_USE;
-        if (!parent || parent >= (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size)
+        if (!parent || parent >= volume->journal_mft_records)
             return ERROR_OBJECT_WRONG_TYPE;
         err = InitMFTEntry(&entry, parent);
         if (!err)
@@ -3422,7 +3551,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     if (!old_name || !name_attr || AROS_LE2WORD(name_attr->data.resident.value_offset) != 24)
         return ERROR_NOT_IMPLEMENTED;
     reference = ((UQUAD)entry->indexed_sequence << 48) | id;
-    sector = volume->mft_start + id * volume->mft_size;
+    sector = JournalMFTRecordSector(volume, id);
     file_page->sector = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
     file_page->kind = JOURNAL_MFT;
     if (!JournalPageFits(volume, JOURNAL_MFT, file_page->sector) ||
@@ -3591,7 +3720,7 @@ LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
     if (!position)
         return ERROR_NOT_IMPLEMENTED;
     id = entry->mftrec_no;
-    sector = volume->mft_start + id * volume->mft_size;
+    sector = JournalMFTRecordSector(volume, id);
     file_page->sector = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
     file_page->kind = JOURNAL_MFT;
     if (!JournalPageFits(volume, JOURNAL_MFT, file_page->sector) ||
@@ -3757,7 +3886,7 @@ LONG SetJournalMetadata(struct ExtFileLock *lock, const UBYTE *comment, ULONG le
     bytes = volume->mft_size << SECTORSIZE_SHIFT;
     if (new_bytes > bytes - used + old_bytes)
         return ERROR_DISK_FULL;
-    sector = volume->mft_start + entry->mftrec_no * volume->mft_size;
+    sector = JournalMFTRecordSector(volume, entry->mftrec_no);
     home = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
     if (!JournalPageFits(volume, JOURNAL_MFT, home) ||
         sector - home > NTFS_JOURNAL_SECTORS - volume->mft_size)
@@ -4922,6 +5051,10 @@ void FreeBootSector(struct FSData *fs_data)
 
     D(bug("[NTFS] %s: removing NTFSBootsector from memory\n", __func__));
 
+    FreeVec(fs_data->journal_mft_runs);
+    fs_data->journal_mft_runs = NULL;
+    fs_data->journal_mft_run_count = 0;
+    fs_data->journal_mft_records = 0;
     FreeMFTAttrib(&fs_data->mft.attr);
     if (fs_data->mft.buf) {
         FreeMem(fs_data->mft.buf, fs_data->mft_size << SECTORSIZE_SHIFT);

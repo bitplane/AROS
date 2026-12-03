@@ -213,6 +213,11 @@ struct VolumeIdentity {
     struct DateStamp    create_time;
 };
 
+struct DataRun {
+    UQUAD lcn;
+    UQUAD clusters;
+};
+
 struct FSData {
     struct Node			node;
     struct DosList		*doslist;
@@ -230,6 +235,9 @@ struct FSData {
     UQUAD                       journal_serial;
     UQUAD                       journal_home[JOURNAL_PAGES];
     UQUAD                       journal_limit[JOURNAL_PAGES];  /* Exclusive sector limits in v5 */
+    struct DataRun             *journal_mft_runs;
+    ULONG                       journal_mft_run_count;
+    ULONG                       journal_mft_records;
     UQUAD                       journal_data_first;
     UQUAD                       journal_mirror;
     UQUAD                       journal_upcase;
