@@ -778,13 +778,26 @@ BOOL FormatPartition(CONST_STRPTR device, CONST_STRPTR name, ULONG dostype)
     ULONG type;
     CONST_STRPTR filesystem;
 
-    if (GetPartitionLimit(device, &size, &maximum, &filesystem, &type) &&
-        type == ID_AROS_NTFS_DISK)
-        dostype = type;
+    if (GetPartitionLimit(device, &size, &maximum, &filesystem, &type))
+    {
+        if (type == ID_NTFS_DISK)
+        {
+            /* A generic NTFS mount defaults to read-only, including after format. */
+            SetIoErr(ERROR_DISK_WRITE_PROTECTED);
+            return FALSE;
+        }
+        if (type == ID_AROS_NTFS_DISK)
+            dostype = type;
+    }
     if (Inhibit(device, DOSTRUE))
     {
+        LONG error;
+
         success = Format(device, name, dostype);
+        error = IoErr();
         Inhibit(device, DOSFALSE);
+        if (!success)
+            SetIoErr(error);
     }
 
     return success;

@@ -2011,8 +2011,10 @@ IPTR InstallStage__MUIM_Format(Class * CLASS, Object * self, Msg message)
         D(bug("[InstallAROS:Stage] (info) Using FormatPartition\n");)
         success =
             FormatPartition(dev_nametmp, vol_nametmp, ID_INTER_FFS_DISK);
-        LOG_Printf("format %s as '%s': %s", dev_nametmp, vol_nametmp,
-            success ? "ok" : "FAILED");
+        if (success)
+            LOG_Printf("format %s as '%s': ok", dev_nametmp, vol_nametmp);
+        else
+            LOG_Printf("format %s as '%s': FAILED [ioerr=%ld]", dev_nametmp, vol_nametmp, (LONG)IoErr());
         if (!success)
         {
             data->inst_success = MUIV_Inst_Failed;
@@ -2046,8 +2048,10 @@ IPTR InstallStage__MUIM_Format(Class * CLASS, Object * self, Msg message)
         D(bug("[InstallAROS:Stage] (info) Using FormatPartition\n");)
         success =
             FormatPartition(dev_nametmp, vol_nametmp, ID_INTER_FFS_DISK);
-        LOG_Printf("format %s as '%s': %s", dev_nametmp, vol_nametmp,
-            success ? "ok" : "FAILED");
+        if (success)
+            LOG_Printf("format %s as '%s': ok", dev_nametmp, vol_nametmp);
+        else
+            LOG_Printf("format %s as '%s': FAILED [ioerr=%ld]", dev_nametmp, vol_nametmp, (LONG)IoErr());
         if (!success)
         {
             data->inst_success = MUIV_Inst_Failed;
