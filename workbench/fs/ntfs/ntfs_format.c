@@ -550,7 +550,7 @@ static int WriteSystemStreams(const struct NTFSFormatOutput *out, const struct L
                 BitmapSet(buffer, cluster - first);
         if (layout->mirror >= first && layout->mirror < end)
             BitmapSet(buffer, layout->mirror - first);
-        for (cluster = layout->clusters; cluster < end; ++cluster)
+        for (cluster = layout->clusters > first ? layout->clusters : first; cluster < end; ++cluster)
             BitmapSet(buffer, cluster - first);
         if (!WriteAt(out, (uint64_t)layout->bitmap * IMAGE_CLUSTER + i, buffer, size))
             return 0;
