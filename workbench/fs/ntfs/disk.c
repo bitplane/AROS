@@ -557,9 +557,12 @@ ULONG AccessJournalBlock(struct FSData *volume, BOOL write, UQUAD sector, UBYTE 
     BOOL home = FALSE;
     ULONG page;
 
-    for (page = 0; page < JOURNAL_PAGES; ++page)
-        if (volume->journal_home[page] && sector == volume->journal_home[page])
+    for (page = 0; !journal && page < JOURNAL_PAGES; ++page) {
+        if (JournalPageFits(volume, page, sector)) {
             home = TRUE;
+            break;
+        }
+    }
 
     if (!start || !(home || journal))
         return IOERR_BADADDRESS;

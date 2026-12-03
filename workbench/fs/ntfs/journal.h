@@ -12,14 +12,18 @@
 struct JournalImages {
     UBYTE *before;
     UBYTE *after;
+    UQUAD sector;
+    ULONG kind;
 };
 
 struct JournalReplay {
-    APTR pin[JOURNAL_PAGES];
-    UBYTE *image[JOURNAL_PAGES];
+    APTR pin[NTFS_JOURNAL_SLOTS];
+    UBYTE *image[NTFS_JOURNAL_SLOTS];
+    UQUAD sector[NTFS_JOURNAL_SLOTS];
     ULONG mask;
 };
 
+BOOL JournalPageFits(const struct FSData *, ULONG kind, UQUAD sector);
 LONG StartJournal(struct FSData *, UQUAD partition_sectors, UQUAD serial,
                   struct JournalReplay *);
 LONG ReplayJournal(struct FSData *, const struct JournalReplay *);

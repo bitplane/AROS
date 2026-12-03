@@ -19,7 +19,7 @@
 #define MFT_BITMAP_LCN 2u
 #define MFT_LCN 4u
 #define MFT_CAPACITY 128u
-#define MFT_INITIALIZED 68u
+#define MFT_INITIALIZED MFT_CAPACITY
 #define MFT_HOME_RECORD 64u
 #define LOG_BYTES (2u * 1024 * 1024)
 #define UPCASE_BYTES (65536u * 2)
