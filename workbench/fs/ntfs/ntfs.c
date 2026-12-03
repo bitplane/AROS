@@ -3996,7 +3996,12 @@ LONG ReadBootSector(struct FSData *fs_data )
     fs_data->total_sectors = partition_sectors;
     fs_data->sectorsize = bsize;
     fs_data->overwrite = MountControlIs("overwrite") && ProbeWriteMedia(fs_data);
-    fs_data->timestamps = MountControlIs("timestamp-journal");
+    {
+        struct DosEnvec *env = BADDR(glob->fssm->fssm_Environ);
+
+        fs_data->timestamps = MountControlIs("timestamp-journal") ||
+            (env->de_TableSize >= DE_DOSTYPE && env->de_DosType == ID_AROS_NTFS_DISK);
+    }
     boot = AllocMem(bsize, MEMF_ANY);
     if (!boot)
         return ERROR_NO_FREE_STORE;

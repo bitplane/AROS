@@ -25,6 +25,7 @@
 
 #include <aros/libcall.h>
 #include <devices/trackdisk.h>
+#include <dos/filesystemids.h>
 
 #include "ntfs_struct.h"
 #include "ntfs_constants.h"
