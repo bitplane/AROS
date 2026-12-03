@@ -1008,18 +1008,9 @@ static LONG ReadWriteIndex(struct FSData *volume, UQUAD directory, UBYTE *scratc
     return 0;
 }
 
-static LONG ReadWriteIndexKey(struct ExtFileLock *lock, struct NTFSMFTEntry *entry,
-                              UBYTE *scratch, struct WriteIndex *index, struct JournalImages *image)
+static LONG ReadWriteIndexBlock(struct FSData *volume, ULONG directory, UQUAD vcn,
+                                UBYTE *scratch, struct WriteIndex *index, struct JournalImages *image)
 {
-    struct FSData *volume = lock->data;
-    ULONG directory = lock->gl->dir_cluster / volume->mft_size;
-    UQUAD vcn = entry->index_vcn;
-
-    if (volume->journal_units != NTFS_JOURNAL_UNITS ||
-        (directory == MFT_REC_ROOT && vcn == 0 && volume->journal_home[JOURNAL_ROOT_INDEX]))
-        return ReadWriteIndex(volume, directory, scratch, index, image);
-    if (vcn == ~(UQUAD)0)
-        return ReadResidentWriteIndex(volume, directory, scratch, index, image, FALSE);
     if (!JournalIndexSector(volume, directory, vcn, &image->sector, &index->reference))
         return ERROR_NOT_IMPLEMENTED;
     image->kind = JOURNAL_INDEX_BLOCK;
@@ -1035,9 +1026,24 @@ static LONG ReadWriteIndexKey(struct ExtFileLock *lock, struct NTFSMFTEntry *ent
     return 0;
 }
 
+static LONG ReadWriteIndexKey(struct ExtFileLock *lock, struct NTFSMFTEntry *entry,
+                              UBYTE *scratch, struct WriteIndex *index, struct JournalImages *image)
+{
+    struct FSData *volume = lock->data;
+    ULONG directory = lock->gl->dir_cluster / volume->mft_size;
+    UQUAD vcn = entry->index_vcn;
+
+    if (volume->journal_units != NTFS_JOURNAL_UNITS ||
+        (directory == MFT_REC_ROOT && vcn == 0 && volume->journal_home[JOURNAL_ROOT_INDEX]))
+        return ReadWriteIndex(volume, directory, scratch, index, image);
+    if (vcn == ~(UQUAD)0)
+        return ReadResidentWriteIndex(volume, directory, scratch, index, image, FALSE);
+    return ReadWriteIndexBlock(volume, directory, vcn, scratch, index, image);
+}
+
 static ULONG WriteIndexCapacity(const struct WriteIndex *index)
 {
-    if (index->image->kind == JOURNAL_ROOT_INDEX)
+    if (index->image->kind == JOURNAL_ROOT_INDEX || index->image->kind == JOURNAL_INDEX_BLOCK)
         return NTFSGet32(index->header + 8);
     return ((index->record + index->bytes - 8) - index->header) & ~7u;
 }
@@ -2176,6 +2182,11 @@ struct IndexLocation {
     ULONG vcn;
 };
 
+enum {
+    COLLECTED_LEAF = 1,
+    COLLECTED_BRANCH
+};
+
 struct PackedIndexKey {
     ULONG offset;
     ULONG child;
@@ -2216,7 +2227,7 @@ static void ReleaseDirectoryGrowth(struct DirectoryGrowth *growth)
     FreeVec(growth);
 }
 
-static LONG CollectIndexKeys(struct DirectoryGrowth *, const UBYTE *, ULONG, ULONG, ULONG);
+static LONG CollectIndexKeys(struct DirectoryGrowth *, const UBYTE *, ULONG, ULONG, ULONG, ULONG);
 
 static LONG CollectIndexChild(struct DirectoryGrowth *growth, UQUAD vcn, ULONG depth)
 {
@@ -2233,14 +2244,14 @@ static LONG CollectIndexChild(struct DirectoryGrowth *growth, UQUAD vcn, ULONG d
         return ERROR_NO_FREE_STORE;
     if (!AccessDisk(growth->volume, FALSE, lcn * NTFS_JOURNAL_SECTORS, NTFS_JOURNAL_SECTORS, block) &&
         !NTFSRestoreRecord(block, NTFS_JOURNAL_BYTES, "INDX") && ValidIndexBlock(block, vcn))
-        err = CollectIndexKeys(growth, block + 24, NTFS_JOURNAL_BYTES - 24, depth + 1, 40);
+        err = CollectIndexKeys(growth, block + 24, NTFS_JOURNAL_BYTES - 24, depth + 1, 40, vcn);
     FreeVec(block);
     return err;
 }
 
 /* Flatten the keys in the order by which NTFS searches the tree. */
 static LONG CollectIndexKeys(struct DirectoryGrowth *growth, const UBYTE *header, ULONG available,
-                             ULONG depth, ULONG minimum)
+                             ULONG depth, ULONG minimum, ULONG vcn)
 {
     UBYTE *flat = growth->entries;
     ULONG branch, child_bytes, pos, used;
@@ -2284,7 +2295,9 @@ static LONG CollectIndexKeys(struct DirectoryGrowth *growth, const UBYTE *header
             return ERROR_OBJECT_WRONG_TYPE;
         if (bytes > growth->capacity - next)
             return ERROR_DISK_FULL;
-        growth->locations[id].ordinal = 1;
+        /* Packing replaces this marker with the new disk ordinal. */
+        growth->locations[id].ordinal = branch ? COLLECTED_BRANCH : COLLECTED_LEAF;
+        growth->locations[id].vcn = vcn;
         memcpy(flat + next, entry, bytes);
         NTFSPut16(flat + next + 8, bytes);
         NTFSPut16(flat + next + 12, 0);
@@ -2366,7 +2379,7 @@ static LONG PrepareDirectoryGrowth(struct FSData *volume, ULONG directory, ULONG
     NTFSPut32(entries, 16);
     NTFSPut32(entries + 4, 16);
     NTFSPut32(entries + 8, growth->capacity);
-    err = CollectIndexKeys(growth, growth->root.header, root_bytes - 48, 0, 16);
+    err = CollectIndexKeys(growth, growth->root.header, root_bytes - 48, 0, 16, ~(ULONG)0);
     if (err)
         return err;
     if (!growth->new_allocation) {
@@ -2698,6 +2711,58 @@ static void PublishDirectoryGrowth(UQUAD parent, const struct DirectoryGrowth *g
         volume->used_sectors = volume->used_sectors - released + allocated;
 }
 
+/* A leaf adjacent to the insertion point can hold the new key without
+ * changing any separators. Use disk order for the DOS enumeration ordinal.
+ */
+static LONG ReadSplitLeafInsertion(const struct DirectoryGrowth *growth, ULONG directory,
+                                   const UBYTE *name, ULONG length, ULONG bytes, ULONG flat_position,
+                                   struct WriteIndex *index, struct JournalImages *image, UBYTE **buffer,
+                                   ULONG *position, ULONG *ordinal, ULONG *used, UQUAD *index_vcn)
+{
+    const UBYTE *flat = growth->entries;
+    const struct IndexLocation *candidate = NULL;
+    ULONG at, leaf_position, leaf_ordinal, leaf_used;
+    LONG err;
+
+    for (at = NTFSGet32(flat); at <= flat_position; at += NTFSGet16(flat + at + 8)) {
+        const struct IndexLocation *location;
+
+        if (NTFSGet16(flat + at + 12) == INDEX_ENTRY_END)
+            break;
+        location = &growth->locations[NTFSGet32(flat + at)];
+        if (location->ordinal == COLLECTED_LEAF && location->vcn != ~(ULONG)0)
+            candidate = location;
+        else if (at < flat_position)
+            candidate = NULL;
+    }
+    if (!candidate)
+        return ERROR_NOT_IMPLEMENTED;
+
+    *buffer = AllocVec(NTFS_JOURNAL_BYTES, MEMF_ANY);
+    if (!*buffer)
+        return ERROR_NO_FREE_STORE;
+    err = ReadWriteIndexBlock(growth->volume, directory, candidate->vcn, *buffer, index, image);
+    if (err)
+        return err;
+    err = FindLeafInsertion(growth->volume, index->header, name, length,
+                             &leaf_position, &leaf_ordinal, &leaf_used);
+    if (err)
+        return err;
+    if (bytes > WriteIndexCapacity(index) - leaf_used)
+        return ERROR_NOT_IMPLEMENTED;
+    for (at = NTFSGet32(flat); NTFSGet16(flat + at + 12) != INDEX_ENTRY_END; at += NTFSGet16(flat + at + 8)) {
+        ULONG vcn = growth->locations[NTFSGet32(flat + at)].vcn;
+
+        if (vcn == ~(ULONG)0 || vcn < candidate->vcn)
+            ++leaf_ordinal;
+    }
+    *position = leaf_position;
+    *ordinal = leaf_ordinal;
+    *used = leaf_used;
+    *index_vcn = candidate->vcn;
+    return 0;
+}
+
 LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
                         BOOL is_directory, struct ExtFileLock **result)
 {
@@ -2709,8 +2774,9 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     struct VolumeBitmap bitmap = { .volume = volume, .images = images };
     struct ExtFileLock *created = NULL;
     struct DateStamp date;
-    UQUAD now, home, directory;
+    UQUAD now, home, directory, index_vcn;
     UBYTE filename[256], *storage, *record, *scratch, *index_header, *next, *key, *info;
+    UBYTE *leaf_buffer = NULL;
     ULONG bytes, key_size, position, ordinal, used, index_length, id, end, j;
     ULONG mask = (1u << JOURNAL_MFT) | (1u << JOURNAL_MFT_BITMAP);
     ULONG attributes = is_directory ? ATTR_DIRECTORY : ATTR_ARCHIVE;
@@ -2722,6 +2788,7 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     if (relative && !(relative->gl->attr & ATTR_DIRECTORY))
         return ERROR_OBJECT_WRONG_TYPE;
     directory = relative ? relative->gl->first_cluster / volume->mft_size : MFT_REC_ROOT;
+    index_vcn = directory == MFT_REC_ROOT ? 0 : ~(UQUAD)0;
     if (!ValidJournalName(name, length))
         return ERROR_INVALID_COMPONENT_NAME;
     memcpy(filename, name, length);
@@ -2762,8 +2829,21 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
             index.reference = growth->root.reference;
             index_header = growth->entries;
             err = FindLeafInsertion(volume, index_header, name, length, &position, &ordinal, &used);
-            if (!err && index_length > growth->capacity - used)
-                err = ERROR_DISK_FULL;
+            if (!err) {
+                LONG leaf_error = ReadSplitLeafInsertion(growth, directory, name, length, index_length,
+                    position, &index, &images[JOURNAL_VOLUME_BITMAP], &leaf_buffer,
+                    &position, &ordinal, &used, &index_vcn);
+
+                if (!leaf_error) {
+                    index_header = index.header;
+                    ReleaseDirectoryGrowth(growth);
+                    growth = NULL;
+                } else if (leaf_error != ERROR_NOT_IMPLEMENTED) {
+                    err = leaf_error;
+                } else if (index_length > growth->capacity - used) {
+                    err = ERROR_DISK_FULL;
+                }
+            }
         }
     }
     if (err)
@@ -2889,7 +2969,7 @@ LONG CreateJournalEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     entry.entry->data = volume;
     entry.entry->mftrec_no = id;
     entry.entry->indexed_sequence = sequence;
-    entry.entry->index_vcn = directory == MFT_REC_ROOT ? 0 : ~(UQUAD)0;
+    entry.entry->index_vcn = index_vcn;
     entry.entry->buf = AllocMem(bytes, MEMF_ANY);
     if (!entry.entry->buf)
         goto done;
@@ -2921,6 +3001,7 @@ done:
             FreeMem(entry.entry->buf, bytes);
         FreeMem(entry.entry, sizeof(*entry.entry));
     }
+    FreeVec(leaf_buffer);
     ReleaseDirectoryGrowth(growth);
     ReleaseVolumeBitmap(&bitmap);
     FreeVec(storage);
