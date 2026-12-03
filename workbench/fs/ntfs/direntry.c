@@ -719,6 +719,21 @@ LONG UpdateDirEntry(struct DirEntry *de)
 
 #define fs_data glob->data
 
+LONG FillDirEntryFIB(struct DirEntry *entry, struct FileInfoBlock *fib)
+{
+    struct GlobalLock info = {0};
+    struct ExtFileLock view = { .gl = &info, .entry = entry, .data = entry->data };
+    ULONG length;
+
+    if (!entry->entry || !entry->entryname)
+        return ERROR_OBJECT_WRONG_TYPE;
+    info.size = entry->entry->size;
+    info.protection = NTFSProtection(entry->entry, entry->entrytype);
+    length = NTFSNamePrefix(entry->data, entry->entryname, strlen(entry->entryname), sizeof(info.name) - 1);
+    memcpy(info.name, entry->entryname, length);
+    return FillFIB(&view, fib);
+}
+
 LONG FillFIB (struct ExtFileLock *fl, struct FileInfoBlock *fib)
 {
     struct GlobalLock *gl = (fl != NULL ? fl->gl : &fs_data->info->root_lock);

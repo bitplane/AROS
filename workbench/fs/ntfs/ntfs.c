@@ -2555,7 +2555,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         return ERROR_DISK_WRITE_PROTECTED;
     if (!lock->entry || !(mft = lock->entry->entry) || lock->gl->attr & ATTR_DIRECTORY)
         return ERROR_OBJECT_WRONG_TYPE;
-    if (lock->fl_Access != EXCLUSIVE_LOCK)
+    if (replace && lock->fl_Access != EXCLUSIVE_LOCK)
         return ERROR_OBJECT_IN_USE;
     if (!replace && lock->gl->protection & FIBF_WRITE)
         return ERROR_WRITE_PROTECTED;
