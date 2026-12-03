@@ -18,8 +18,10 @@
 
 #define MFT_BITMAP_LCN 2u
 #define MFT_LCN 4u
-#define MFT_CAPACITY 128u
-#define MFT_INITIALIZED MFT_CAPACITY
+/* Reserve one sixteenth of the volume for MFT records. On the largest
+ * image the allocation bitmap still fits in a single journal page.
+ */
+#define MFT_RECORDS_PER_MIB 64u
 #define MFT_HOME_RECORD 64u
 #define LOG_BYTES (2u * 1024 * 1024)
 #define UPCASE_BYTES (65536u * 2)
@@ -38,6 +40,7 @@
 struct Layout {
     uint32_t bytes;
     uint32_t clusters;
+    uint32_t records;
     uint32_t mirror;
     uint32_t log;
     uint32_t attrdef;
@@ -213,7 +216,7 @@ static int Nonresident(struct Record *file, unsigned type, const char *name,
 static uint32_t FileDataSize(const struct Layout *layout, unsigned number)
 {
     switch (number) {
-    case 0: return MFT_INITIALIZED * IMAGE_RECORD;
+    case 0: return layout->records * IMAGE_RECORD;
     case 1: return IMAGE_CLUSTER;
     case 2: return LOG_BYTES;
     case 4: return 2560;
@@ -234,7 +237,7 @@ static uint32_t FillName(uint8_t *data, const struct Layout *layout, unsigned nu
     memset(data, 0, FILE_NAME_FIXED + 2 * length);
     NTFSPut64(data, FileReference(ROOT_RECORD));
     SetTimes(data + 8, layout->time);
-    NTFSPut64(data + 40, number == 0 ? MFT_CAPACITY * IMAGE_RECORD :
+    NTFSPut64(data + 40, number == 0 ? layout->records * IMAGE_RECORD :
               ClustersFor(size) * IMAGE_CLUSTER);
     NTFSPut64(data + 48, size);
     NTFSPut32(data + 56, FileFlags(number));
@@ -375,9 +378,9 @@ static int FileAttributes(struct Record *file, const struct Layout *layout, unsi
 
     switch (number) {
     case 0:
-        return Nonresident(file, AT_DATA, "", MFT_LCN, MFT_CAPACITY * IMAGE_RECORD / IMAGE_CLUSTER,
+        return Nonresident(file, AT_DATA, "", MFT_LCN, layout->records * IMAGE_RECORD / IMAGE_CLUSTER,
                            bytes, 0) && Nonresident(file, AT_BITMAP, "", MFT_BITMAP_LCN,
-                                                    1, MFT_CAPACITY / 8, 0);
+                                                    1, layout->records / 8, 0);
     case 1:
         return Nonresident(file, AT_DATA, "", layout->mirror, 1, bytes, 0);
     case 2:
@@ -432,7 +435,7 @@ static int WriteRecords(FILE *out, const struct Layout *layout, const char *labe
     uint8_t encoded[IMAGE_RECORD];
     unsigned i;
 
-    for (i = 0; i < MFT_INITIALIZED; ++i) {
+    for (i = 0; i < layout->records; ++i) {
         StartFile(&file, i);
         if (!FileAttributes(&file, layout, i, label))
             return 0;
@@ -533,9 +536,9 @@ static int WriteSystemStreams(FILE *out, const struct Layout *layout, uint8_t *b
             !WriteAt(out, offset + SDS_MIRROR, descriptor, sizeof(descriptor)))
             return 0;
     }
-    memset(buffer, 0, MFT_CAPACITY / 8);
+    memset(buffer, 0, layout->records / 8);
     buffer[0] = buffer[1] = 255;
-    if (!WriteAt(out, MFT_BITMAP_LCN * IMAGE_CLUSTER, buffer, MFT_CAPACITY / 8) ||
+    if (!WriteAt(out, MFT_BITMAP_LCN * IMAGE_CLUSTER, buffer, layout->records / 8) ||
         !WriteAttributeDefinitions(out, layout, buffer) || !WriteRoot(out, layout, buffer))
         return 0;
 
@@ -622,7 +625,8 @@ int FormatVolumeImage(FILE *out, unsigned mib, const char *label, uint64_t parti
     layout.bytes = mib * 1024u * 1024u;
     layout.clusters = (layout.bytes - IMAGE_SECTOR) / IMAGE_CLUSTER;
     layout.mirror = layout.clusters / 2;
-    layout.log = MFT_LCN + MFT_CAPACITY * IMAGE_RECORD / IMAGE_CLUSTER;
+    layout.records = mib * MFT_RECORDS_PER_MIB;
+    layout.log = MFT_LCN + layout.records * IMAGE_RECORD / IMAGE_CLUSTER;
     layout.attrdef = layout.log + ClustersFor(LOG_BYTES);
     layout.root_index = layout.attrdef + 1;
     layout.bitmap = layout.root_index + 1;
