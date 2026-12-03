@@ -492,7 +492,7 @@ void ProcessPackets(void)
         case ACTION_FORMAT:
             if (!pkt->dp_Arg1)
                 err = ERROR_REQUIRED_ARG_MISSING;
-            else if (pkt->dp_Arg2 != ID_NTFS_DISK)
+            else if (pkt->dp_Arg2 != ID_NTFS_DISK && pkt->dp_Arg2 != ID_AROS_NTFS_DISK)
                 err = ERROR_BAD_NUMBER;
             else if (!(err = FormatPartitionNTFS(AROS_BSTR_ADDR(pkt->dp_Arg1),
                                                  AROS_BSTR_strlen(pkt->dp_Arg1))))

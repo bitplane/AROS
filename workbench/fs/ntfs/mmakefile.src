@@ -12,6 +12,9 @@ DISABLEDFILES :=   file
     progname=ntfs-handler targetdir=$(AROSDIR)/Storage \
     files="$(FILES)" usestartup=no
 
+%build_module mmake=kernel-fs-ntfs modname=ntfs modtype=handler \
+    files="$(filter-out startup,$(FILES))" objdir=$(GENDIR)/$(CURDIR)/boot-handler
+
 USER_LDFLAGS :=
 
 VOLUME_FILES := ntfsvolume ntfs_check ntfs_format ntfs_record
