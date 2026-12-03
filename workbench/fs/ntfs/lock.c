@@ -413,7 +413,6 @@ LONG CopyLock(struct ExtFileLock *fl, struct ExtFileLock **lock)
         fl = *lock;
         if (fl->gl->attr & ATTR_DIRECTORY) {
             FreeLockEntry(fl);
-            fl->dir->parent_mft = fl->dir->ioh.mft.mftrec_no;
             fl->dir->ioh.mft.mftrec_no = fl->gl->first_cluster / glob->data->mft_size;
             ReleaseDirHandle(fl->dir);
             ret = InitDirHandle(glob->data, fl->dir, FALSE);

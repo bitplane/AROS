@@ -57,7 +57,7 @@ LONG GetDirEntryByCluster(struct DirHandle *, UQUAD, struct DirEntry *);
 LONG GetDirEntryByName(struct DirHandle *, STRPTR, ULONG, struct DirEntry *);
 LONG GetDirEntryByPath(struct DirHandle *, STRPTR, ULONG, struct DirEntry *);
 
-LONG GetParentDir(struct DirHandle *, struct DirEntry *);
+LONG GetDirectoryEntry(struct FSData *, UQUAD, struct DirEntry *);
 
 LONG UpdateDirEntry(struct DirEntry *);
 

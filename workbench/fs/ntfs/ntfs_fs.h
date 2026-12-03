@@ -112,7 +112,6 @@ struct IOHandle {
 /* A handle on a directory */
 struct DirHandle {
     struct IOHandle		ioh;
-    UQUAD 			parent_mft;
     UBYTE			*idx_root;
     UBYTE			*idx_root_buf;
     ULONG               idx_root_len;
