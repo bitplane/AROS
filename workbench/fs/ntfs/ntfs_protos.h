@@ -23,6 +23,8 @@ LONG InitDiskHandler(struct FileSysStartupMsg *);
 void CleanupDiskHandler(void);
 BOOL MountControlIs(const char *);
 BOOL ProbeWriteMedia(struct FSData *);
+LONG NTFSPartitionRange(struct FSData *, UQUAD *);
+LONG FormatPartitionNTFS(const UBYTE *, ULONG);
 ULONG ReadJournalTail(struct FSData *, ULONG unit, UBYTE *);
 ULONG AccessJournalBlock(struct FSData *, BOOL, UQUAD, UBYTE *);
 BOOL JournalDataCluster(const struct FSData *, UQUAD lcn);

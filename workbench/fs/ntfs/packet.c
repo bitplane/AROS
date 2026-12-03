@@ -489,6 +489,16 @@ void ProcessPackets(void)
             break;
         }
 
+        case ACTION_FORMAT:
+            if (!pkt->dp_Arg1)
+                err = ERROR_REQUIRED_ARG_MISSING;
+            else if (pkt->dp_Arg2 != ID_NTFS_DISK)
+                err = ERROR_BAD_NUMBER;
+            else if (!(err = FormatPartitionNTFS(AROS_BSTR_ADDR(pkt->dp_Arg1),
+                                                 AROS_BSTR_strlen(pkt->dp_Arg1))))
+                res = DOSTRUE;
+            break;
+
         case ACTION_FLUSH:
             err = glob->data && glob->data->journal_failed ? ERROR_UNKNOWN : FlushVolume(FALSE);
             if (err == 0)

@@ -7,12 +7,10 @@
  * The boot sector is for a data volume and contains no OS loader.
  */
 
-#include <stdlib.h>
 #include <string.h>
-#include <sys/time.h>
-#include <unistd.h>
 
 #include "volume_image.h"
+#include "ntfs_format.h"
 #include "ntfs_journal_disk.h"
 #include "ntfs_upcase.h"
 
@@ -75,9 +73,9 @@ static uint32_t ClustersFor(uint32_t size)
     return (size + IMAGE_CLUSTER - 1) / IMAGE_CLUSTER;
 }
 
-static int WriteAt(FILE *file, uint32_t offset, const void *data, uint32_t size)
+static int WriteAt(const struct NTFSFormatOutput *out, uint32_t offset, const void *data, uint32_t size)
 {
-    return fseek(file, offset, SEEK_SET) == 0 && fwrite(data, 1, size, file) == size;
+    return out->write(out->context, offset, data, size);
 }
 
 static void UTF16(uint8_t *out, const char *name)
@@ -429,7 +427,7 @@ static int FileAttributes(struct Record *file, const struct Layout *layout, unsi
     }
 }
 
-static int WriteRecords(FILE *out, const struct Layout *layout, const char *label)
+static int WriteRecords(const struct NTFSFormatOutput *out, const struct Layout *layout, const char *label)
 {
     struct Record file;
     uint8_t encoded[IMAGE_RECORD];
@@ -451,7 +449,7 @@ static int WriteRecords(FILE *out, const struct Layout *layout, const char *labe
     return 1;
 }
 
-static int WriteRoot(FILE *out, const struct Layout *layout, uint8_t *buffer)
+static int WriteRoot(const struct NTFSFormatOutput *out, const struct Layout *layout, uint8_t *buffer)
 {
     static const uint8_t order[] = {4, 8, 6, 7, 11, 2, 0, 1, 9, 10, 3, 5};
     uint8_t *index = buffer, *encoded = buffer + IMAGE_CLUSTER;
@@ -478,7 +476,7 @@ static int WriteRoot(FILE *out, const struct Layout *layout, uint8_t *buffer)
         WriteAt(out, layout->root_index * IMAGE_CLUSTER, encoded, IMAGE_CLUSTER);
 }
 
-static int WriteAttributeDefinitions(FILE *out, const struct Layout *layout, uint8_t *buffer)
+static int WriteAttributeDefinitions(const struct NTFSFormatOutput *out, const struct Layout *layout, uint8_t *buffer)
 {
     static const struct {
         const char *name;
@@ -516,16 +514,14 @@ static int WriteAttributeDefinitions(FILE *out, const struct Layout *layout, uin
     return WriteAt(out, layout->attrdef * IMAGE_CLUSTER, buffer, IMAGE_CLUSTER);
 }
 
-static int WriteSystemStreams(FILE *out, const struct Layout *layout, uint8_t *buffer)
+static int WriteSystemStreams(const struct NTFSFormatOutput *out, const struct Layout *layout, uint8_t *buffer)
 {
     uint8_t descriptor[SDS_ENTRY_BYTES];
     uint32_t i;
 
     memset(buffer, 0xff, UPCASE_BYTES);
-    if (fseek(out, layout->log * IMAGE_CLUSTER, SEEK_SET) != 0)
-        return 0;
-    for (i = 0; i < LOG_BYTES / UPCASE_BYTES; ++i)
-        if (fwrite(buffer, 1, UPCASE_BYTES, out) != UPCASE_BYTES)
+    for (i = 0; i < LOG_BYTES; i += UPCASE_BYTES)
+        if (!WriteAt(out, layout->log * IMAGE_CLUSTER + i, buffer, UPCASE_BYTES))
             return 0;
 
     for (i = 0; i < 2; ++i) {
@@ -568,7 +564,7 @@ static int WriteSystemStreams(FILE *out, const struct Layout *layout, uint8_t *b
     return WriteAt(out, layout->upcase * IMAGE_CLUSTER, buffer, UPCASE_BYTES);
 }
 
-static int WriteBoot(FILE *out, const struct Layout *layout, uint8_t *buffer,
+static int WriteBoot(const struct NTFSFormatOutput *out, const struct Layout *layout, uint8_t *buffer,
                      uint64_t partition_start)
 {
     uint64_t sectors = layout->bytes / IMAGE_SECTOR - 1;
@@ -608,24 +604,34 @@ static int WriteBoot(FILE *out, const struct Layout *layout, uint8_t *buffer,
     NTFSPut16(buffer + 510, 0xaa55);
 
     return WriteAt(out, layout->bytes - IMAGE_SECTOR, buffer, IMAGE_SECTOR) &&
-        fflush(out) == 0 && WriteAt(out, 0, buffer, IMAGE_SECTOR) && fflush(out) == 0;
+        out->flush(out->context) && WriteAt(out, 0, buffer, IMAGE_SECTOR) && out->flush(out->context);
 }
 
-int FormatVolumeImage(FILE *out, unsigned mib, const char *label, uint64_t partition_start)
+int NTFSFormatLabel(const char *label)
+{
+    size_t length = strlen(label);
+
+    return length && length <= NTFS_FORMAT_MAX_LABEL &&
+        strspn(label, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_ ") == length;
+}
+
+int FormatNTFS(const struct NTFSFormatOutput *out, uint32_t bytes, const char *label,
+               uint64_t partition_start)
 {
     struct Layout layout;
-    struct timeval now;
-    uint32_t left, size;
-    uint8_t *buffer;
-    int ok;
+    uint32_t left, size, offset = IMAGE_CLUSTER;
+    uint8_t *buffer = out->buffer;
 
-    if (mib < 16 || mib > 512 || gettimeofday(&now, NULL) != 0)
+    if (bytes < NTFS_FORMAT_MIN_BYTES || bytes > NTFS_FORMAT_MAX_BYTES ||
+        bytes % IMAGE_CLUSTER || !JournalPartitionStartFits(partition_start,
+            bytes + NTFS_JOURNAL_UNITS * IMAGE_CLUSTER) ||
+        !NTFSFormatLabel(label) || !buffer)
         return 0;
 
-    layout.bytes = mib * 1024u * 1024u;
+    layout.bytes = bytes;
     layout.clusters = (layout.bytes - IMAGE_SECTOR) / IMAGE_CLUSTER;
     layout.mirror = layout.clusters / 2;
-    layout.records = mib * MFT_RECORDS_PER_MIB;
+    layout.records = (bytes / (1024u * 1024u)) * MFT_RECORDS_PER_MIB;
     layout.log = MFT_LCN + layout.records * IMAGE_RECORD / IMAGE_CLUSTER;
     layout.attrdef = layout.log + ClustersFor(LOG_BYTES);
     layout.root_index = layout.attrdef + 1;
@@ -634,27 +640,25 @@ int FormatVolumeImage(FILE *out, unsigned mib, const char *label, uint64_t parti
     layout.secure = layout.bitmap + ClustersFor(layout.bitmap_size);
     layout.upcase = layout.secure + ClustersFor(SDS_BYTES);
     layout.metadata_end = layout.upcase + ClustersFor(UPCASE_BYTES);
-    layout.time = ((uint64_t)now.tv_sec + 11644473600ULL) * 10000000 + now.tv_usec * 10;
-    layout.serial = ((uint64_t)now.tv_sec << 32) | ((uint32_t)now.tv_usec << 12) |
-        ((uint32_t)getpid() & 4095u);
+    layout.time = out->time;
+    layout.serial = out->serial;
 
     if (layout.metadata_end >= layout.mirror)
         return 0;
-    buffer = calloc(UPCASE_BYTES, 1);
-    if (!buffer)
+    memset(buffer, 0, NTFS_FORMAT_BUFFER_BYTES);
+    /* Invalidate the previous primary boot sector before replacing metadata.
+     * WriteBoot publishes the new one only after a successful flush.
+     */
+    if (!WriteAt(out, 0, buffer, offset) || !out->flush(out->context))
         return 0;
-    /* Sequential initialization also works on hosts that cannot seek past EOF. */
-    left = layout.bytes + NTFS_JOURNAL_UNITS * IMAGE_CLUSTER;
+    left = layout.bytes + NTFS_JOURNAL_UNITS * IMAGE_CLUSTER - offset;
     while (left) {
         size = left < UPCASE_BYTES ? left : UPCASE_BYTES;
-        if (fwrite(buffer, 1, size, out) != size) {
-            free(buffer);
+        if (!WriteAt(out, offset, buffer, size))
             return 0;
-        }
+        offset += size;
         left -= size;
     }
-    ok = WriteRecords(out, &layout, label) && WriteSystemStreams(out, &layout, buffer) &&
+    return WriteRecords(out, &layout, label) && WriteSystemStreams(out, &layout, buffer) &&
         WriteBoot(out, &layout, buffer, partition_start);
-    free(buffer);
-    return ok;
 }
