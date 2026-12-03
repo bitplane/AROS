@@ -454,6 +454,22 @@ LONG OpSetProtect(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, ULONG
     return err;
 }
 
+LONG OpSetMetadata(struct ExtFileLock *relative, UBYTE *name, ULONG namelen,
+                   const UBYTE *comment, ULONG comment_length, ULONG owner)
+{
+    struct ExtFileLock *lock;
+    LONG err;
+
+    if (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS)
+        return ERROR_DISK_WRITE_PROTECTED;
+    err = LockFileByName(relative, name, namelen, SHARED_LOCK, &lock);
+    if (err)
+        return err;
+    err = SetJournalMetadata(lock, comment, comment_length, owner);
+    FreeLock(lock);
+    return err;
+}
+
 LONG OpSetDate(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, struct DateStamp *ds)
 {
     struct ExtFileLock *lock = dirlock;

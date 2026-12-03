@@ -148,7 +148,7 @@ void ProcessPackets(void)
                 break;
 
             if ((err = FillFIB(fl, fib)) == 0) {
-                if (fl->gl->attr & ATTR_DIRECTORY) {
+                if (fl && (fl->gl->attr & ATTR_DIRECTORY)) {
                     FreeLockEntry(fl);
                     fl->dir->parent_mft = fl->dir->ioh.mft.mftrec_no;
                     fl->dir->ioh.mft.mftrec_no = fl->gl->first_cluster / glob->data->mft_size;
@@ -772,6 +772,37 @@ void ProcessPackets(void)
                 break;
 
             if ((err = OpSetProtect(fl, AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name), prot)) == 0)
+                res = DOSTRUE;
+            break;
+        }
+
+        case ACTION_SET_COMMENT:
+        case ACTION_SET_OWNER: {
+            struct ExtFileLock *fl = BADDR(pkt->dp_Arg2);
+            BSTR name = (BSTR)pkt->dp_Arg3;
+            const UBYTE *comment = NULL;
+            ULONG length = 0, owner = 0;
+
+            if (!name) {
+                err = ERROR_REQUIRED_ARG_MISSING;
+                break;
+            }
+            if (pkt->dp_Type == ACTION_SET_COMMENT) {
+                BSTR value = (BSTR)pkt->dp_Arg4;
+
+                if (!value) {
+                    err = ERROR_REQUIRED_ARG_MISSING;
+                    break;
+                }
+                comment = AROS_BSTR_ADDR(value);
+                length = AROS_BSTR_strlen(value);
+            } else {
+                owner = pkt->dp_Arg4;
+            }
+            if ((err = TestLock(fl)))
+                break;
+            err = OpSetMetadata(fl, AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name), comment, length, owner);
+            if (!err)
                 res = DOSTRUE;
             break;
         }

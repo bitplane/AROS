@@ -239,6 +239,21 @@ void ReleaseDirEntry(const struct DirHandle *dir, struct DirEntry *entry)
     entry->entryname = NULL;
 }
 
+static LONG RefreshDirHandle(struct DirHandle *dir)
+{
+    struct FSData *volume = dir->ioh.data;
+    ULONG cursor = dir->cur_no;
+    LONG err;
+
+    if (!dir->index_stale)
+        return 0;
+    ReleaseDirHandle(dir);
+    err = InitDirHandle(volume, dir, FALSE);
+    dir->index_stale = err != 0;
+    dir->cur_no = cursor;
+    return err;
+}
+
 LONG GetDirEntry(struct DirHandle *dh, ULONG no, struct DirEntry *de)
 {
     ULONG *count = &dh->cur_no;
@@ -246,16 +261,10 @@ LONG GetDirEntry(struct DirHandle *dh, ULONG no, struct DirEntry *de)
 
     D(bug("[NTFS]: %s(dh @ 0x%p, de @ 0x%p, no #%ld)\n", __func__, dh, de, no));
 
-    if (dh->index_stale) {
-        struct FSData *volume = dh->ioh.data;
-
-        ReleaseDirHandle(dh);
-        ret = InitDirHandle(volume, dh, FALSE);
-        if (ret) {
-            dh->index_stale = TRUE;
-            return ret;
-        }
-    }
+    ret = RefreshDirHandle(dh);
+    if (ret)
+        return ret;
+    ret = ~0;
     /* setup the return object */
     de->data = dh->ioh.data;
     de->no = no;
@@ -677,18 +686,10 @@ LONG FillFIB (struct ExtFileLock *fl, struct FileInfoBlock *fib)
     D(bug("[NTFS] %s:\t\tsize: %llu\n", __func__, gl->size));
 
     /* Mark >32bit sizes so that software knows to use the 64bit packets to get the file size */
-    if (fl->entry && fl->entry->entry) {
-        if (fl->entry->entry->size >= 0x7FFFFFFF)
-            fib->fib_Size = 0x7FFFFFFF;
-        else
-            fib->fib_Size = fl->entry->entry->size;
-    } else {
-        if (fl->entry) {
-
-        } else {
-
-        }
-    }
+    fib->fib_Size = gl->size >= 0x7fffffff ? 0x7fffffff : gl->size;
+    fib->fib_Comment[0] = 0;
+    fib->fib_OwnerUID = 0;
+    fib->fib_OwnerGID = 0;
 
     /* Warning: TODO - technically if the $data is resident it doesnt take any space (since its embeded in the mft record) */
     fib->fib_NumBlocks = gl->size / (fs_data->mft_size << SECTORSIZE_SHIFT);
@@ -711,9 +712,13 @@ LONG FillFIB (struct ExtFileLock *fl, struct FileInfoBlock *fib)
             mftattr = &fl->entry->entry->attr;
             mft = fl->entry->entry;
         } else {
+            result = RefreshDirHandle(fl->dir);
+            if (result)
+                return result;
             mftattr = &dirattr;
             mft = &fl->dir->ioh.mft;
         }
+        ReadDOSMetadata(mft, fib);
         D(bug("[NTFS] %s:\t\tNTFSMFTEntry @ 0x%p, NTFSMFTAttr @ 0x%p\n", __func__, mft, mftattr));
 
         INIT_MFTATTRIB(mftattr, mft);
@@ -733,8 +738,6 @@ LONG FillFIB (struct ExtFileLock *fl, struct FileInfoBlock *fib)
     D(bug("[NTFS] %s:\t\tname (len %ld) %s\n", __func__, len, fib->fib_FileName + 1));
 
     fib->fib_Protection = gl->protection;
-
-    fib->fib_Comment[0] = 0;
 
     return result;
 }
