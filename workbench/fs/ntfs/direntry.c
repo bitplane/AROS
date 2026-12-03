@@ -20,6 +20,7 @@
 #include "cache.h"
 
 #include "ntfs_fs.h"
+#include "journal.h"
 #include "ntfs_protos.h"
 #include "ntfs_record.h"
 
@@ -51,12 +52,15 @@ LONG InitDirHandle(struct FSData *fs_data, struct DirHandle *dh, BOOL reuse)
         FreeMFTAttrib(&dh->ioh.mft.attr);
         FreeVec(dh->idx_root_buf);
         FreeVec(dh->ioh.bitmap);
+        FreeVec(dh->listed_records);
     } else {
         dh->ioh.data = fs_data;
         dh->ioh.mft.cblock = NULL;
     }
     dh->index_stale = FALSE;
-    dh->cursor_record = ~(ULONG)0;
+    dh->listed_records = NULL;
+    dh->listed_bytes = 0;
+    dh->listing_reordered = FALSE;
     dh->idx_root_buf = NULL;
     dh->idx_root = NULL;
     dh->idx_root_len = 0;
@@ -195,6 +199,9 @@ LONG ReleaseDirHandle(struct DirHandle *dh)
     D(bug("[NTFS] %s: releasing dir handle (cluster %ld)\n", __func__, dh->ioh.first_cluster));
 
     RESET_DIRHANDLE(dh);
+    FreeVec(dh->listed_records);
+    dh->listed_records = NULL;
+
 
     if (dh->idx_attr.mft == &dh->ioh.mft) {
         FreeMFTAttrib(&dh->idx_attr);
@@ -249,16 +256,21 @@ void ReleaseDirEntry(const struct DirHandle *dir, struct DirEntry *entry)
 static LONG RefreshDirHandle(struct DirHandle *dir)
 {
     struct FSData *volume = dir->ioh.data;
-    ULONG cursor = dir->cur_no, record = dir->cursor_record;
+    ULONG cursor = dir->cur_no, listed_bytes = dir->listed_bytes;
+    UBYTE *listed_records = dir->listed_records;
+    BOOL listing_reordered = dir->listing_reordered;
     LONG err;
 
     if (!dir->index_stale)
         return 0;
+    dir->listed_records = NULL;
     ReleaseDirHandle(dir);
     err = InitDirHandle(volume, dir, FALSE);
     dir->index_stale = err != 0;
     dir->cur_no = cursor;
-    dir->cursor_record = record;
+    dir->listed_records = listed_records;
+    dir->listed_bytes = listed_bytes;
+    dir->listing_reordered = listing_reordered;
     return err;
 }
 
@@ -377,7 +389,19 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
 {
     LONG err;
 
+    struct FSData *volume = dh->ioh.data;
+
     D(bug("[NTFS] %s: looking for next entry after #%ld\n", __func__, dh->cur_no));
+
+    if (skipsys && !dh->listed_records && volume->timestamps &&
+        volume->journal_units == NTFS_JOURNAL_UNITS) {
+        UQUAD records = (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size;
+
+        dh->listed_bytes = (records + 7) / 8;
+        dh->listed_records = AllocVec(dh->listed_bytes, MEMF_CLEAR);
+        if (!dh->listed_records)
+            return ERROR_NO_FREE_STORE;
+    }
 
     while ((err = GetDirEntry(dh, dh->cur_no + 1, de)) == 0) {
         if (dh->ioh.first_cluster == (FILE_ROOT * dh->ioh.data->mft_size)) {
@@ -429,7 +453,17 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
 
         D(bug("[NTFS] %s: returning entry #%u\n", __func__, dh->cur_no));
 
-        dh->cursor_record = de->entry->mftrec_no;
+        if (skipsys && dh->listed_records) {
+            UQUAD record = de->entry->mftrec_no;
+            UQUAD byte = record / 8;
+            UBYTE bit = 1u << (record % 8);
+
+            if (byte < dh->listed_bytes) {
+                if (dh->listing_reordered && (dh->listed_records[byte] & bit))
+                    continue;
+                dh->listed_records[byte] |= bit;
+            }
+        }
         return 0;
     }
 

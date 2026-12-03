@@ -2414,13 +2414,17 @@ static LONG StoreNamespaceIndex(struct NamespaceIndex *namespace, struct Journal
     return err;
 }
 
-static void RebindIndexCursor(struct DirHandle *dir, UQUAD parent, const struct DirectoryGrowth *growth)
+static void RestartIndexListing(struct DirHandle *dir, UQUAD parent)
 {
     if (dir->ioh.first_cluster != parent)
         return;
+
+    /* Repacking can move any key past the old cursor in either direction.
+     * Scan the new order and suppress records already returned by this listing.
+     */
     dir->index_stale = TRUE;
-    if (dir->cur_no != ~(ULONG)0 && dir->cursor_record < growth->records)
-        dir->cur_no = growth->locations[dir->cursor_record].ordinal - 1;
+    dir->cur_no = ~(ULONG)0;
+    dir->listing_reordered = TRUE;
 }
 
 static void PublishDirectoryGrowth(UQUAD parent, const struct DirectoryGrowth *growth)
@@ -2437,7 +2441,7 @@ static void PublishDirectoryGrowth(UQUAD parent, const struct DirectoryGrowth *g
         volume->journal_limit[JOURNAL_ROOT_INDEX] = 0;
     }
     ForeachNode(&volume->info->root_lock.locks, node)
-        RebindIndexCursor(LOCKFROMNODE(node)->dir, parent, growth);
+        RestartIndexListing(LOCKFROMNODE(node)->dir, parent);
     ForeachNode(&volume->info->locks, global_lock) {
         ULONG id = global_lock->first_cluster / volume->mft_size;
         const struct IndexLocation *key = global_lock->dir_cluster == parent && id < growth->records ?
@@ -2453,7 +2457,7 @@ static void PublishDirectoryGrowth(UQUAD parent, const struct DirectoryGrowth *g
                 if (peer->entry->entry)
                     peer->entry->entry->index_vcn = key->vcn;
             }
-            RebindIndexCursor(peer->dir, parent, growth);
+            RestartIndexListing(peer->dir, parent);
         }
     }
     if (released <= volume->used_sectors)
