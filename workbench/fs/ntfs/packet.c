@@ -714,18 +714,12 @@ void ProcessPackets(void)
                       dfl != NULL ? dfl->dir->ioh.mft.mftrec_no : 0, dfl != NULL ? dfl->dir->cur_no : -1);
               RawPutChars(AROS_BSTR_ADDR(dname), AROS_BSTR_strlen(dname)); bug("'\n"));
 
-#if defined(NTFS_NO_METADATA_WRITES)
-            err = ERROR_DISK_WRITE_PROTECTED;
-            (void)sfl; // unused
-            (void)dfl; // unused
-            (void)sname; // unused
-            (void)dname; // unused
-#else
             if ((err = TestLock(sfl)) != 0 || (err = TestLock(dfl)) != 0)
                 break;
 
-            err = OpRenameFile(sfl, AROS_BSTR_ADDR(sname), AROS_BSTR_strlen(sname), dfl, AROS_BSTR_ADDR(dname), AROS_BSTR_strlen(dname));
-#endif
+            if ((err = OpRenameFile(sfl, AROS_BSTR_ADDR(sname), AROS_BSTR_strlen(sname),
+                                    dfl, AROS_BSTR_ADDR(dname), AROS_BSTR_strlen(dname))) == 0)
+                res = DOSTRUE;
             break;
         }
 

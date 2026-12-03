@@ -439,8 +439,12 @@ void FreeLock(struct ExtFileLock *fl)
     D(bug("[NTFS] %s: lock @ 0x%08x\n", __func__, fl));
 
     volume = fl->data;
-    if (fl->do_notify)
-        SendNotifyByLock(fl->dir->ioh.data, fl->gl);
+    if (fl->do_notify) {
+        if (volume->journal_units == NTFS_JOURNAL_UNITS && fl->entry && fl->entry->entry)
+            SendNotifyForDate(fl);
+        else
+            SendNotifyByLock(fl->dir->ioh.data, fl->gl);
+    }
 
     REMOVE(&fl->node);
 

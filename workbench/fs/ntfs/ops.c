@@ -149,25 +149,35 @@ LONG OpLockParent(struct ExtFileLock *lock, struct ExtFileLock **parent)
  * routine for DOS Open() (ie FINDINPUT/FINDOUTPUT/FINDUPDATE) and as such may
  * only return a lock on a file, never on a dir.
  */
+static LONG ResolveWriteParent(struct ExtFileLock *relative, UBYTE *path, ULONG length,
+                               ULONG *component, struct ExtFileLock **parent)
+{
+    ULONG prefix;
+
+    *parent = relative;
+    *component = length;
+    while (*component && path[*component - 1] != '/' && path[*component - 1] != ':')
+        --*component;
+    if (!*component)
+        return 0;
+    prefix = *component;
+    if (path[prefix - 1] == '/' && prefix > 1 && path[prefix - 2] != '/')
+        --prefix;
+    return LockFileByName(relative, path, prefix, SHARED_LOCK, parent);
+}
+
 static LONG CreateByPath(struct ExtFileLock *relative, UBYTE *path, ULONG length,
                          BOOL is_directory, struct ExtFileLock **created)
 {
-    struct ExtFileLock *parent = relative;
-    ULONG component = length, prefix;
+    struct ExtFileLock *parent;
+    ULONG component;
     LONG err;
 
     if (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS)
         return ERROR_DISK_WRITE_PROTECTED;
-    while (component && path[component - 1] != '/' && path[component - 1] != ':')
-        --component;
-    if (component) {
-        prefix = component;
-        if (path[component - 1] == '/' && component > 1 && path[component - 2] != '/')
-            --prefix;
-        err = LockFileByName(relative, path, prefix, SHARED_LOCK, &parent);
-        if (err)
-            return err;
-    }
+    err = ResolveWriteParent(relative, path, length, &component, &parent);
+    if (err)
+        return err;
     err = CreateJournalEntry(parent, path + component, length - component, is_directory, created);
     if (component)
         FreeLock(parent);
@@ -278,18 +288,27 @@ LONG OpDeleteFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen)
     return err;
 }
 
-LONG OpRenameFile(struct ExtFileLock *sdirlock, UBYTE *sname, ULONG snamelen, struct ExtFileLock *ddirlock, UBYTE *dname, ULONG dnamelen)
+LONG OpRenameFile(struct ExtFileLock *sdirlock, UBYTE *sname, ULONG snamelen,
+                  struct ExtFileLock *ddirlock, UBYTE *dname, ULONG dnamelen)
 {
-    LONG err = 0;
+    struct ExtFileLock *source, *destination;
+    ULONG component;
+    LONG err;
 
-    D(bug("[NTFS]: %s()\n", __func__));
-
-#if defined(NTFS_NO_METADATA_WRITES)
-    err = ERROR_DISK_WRITE_PROTECTED;
-#else
-
-#endif
-
+    if (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS)
+        return ERROR_DISK_WRITE_PROTECTED;
+    if (!snamelen || !dnamelen)
+        return ERROR_INVALID_COMPONENT_NAME;
+    err = ResolveWriteParent(ddirlock, dname, dnamelen, &component, &destination);
+    if (err)
+        return err;
+    err = LockFileByName(sdirlock, sname, snamelen, EXCLUSIVE_LOCK, &source);
+    if (!err) {
+        err = RenameJournalEntry(source, destination, dname + component, dnamelen - component);
+        FreeLock(source);
+    }
+    if (component)
+        FreeLock(destination);
     return err;
 }
 

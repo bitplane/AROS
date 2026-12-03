@@ -74,6 +74,7 @@ LONG RecheckOverwriteMFT(struct NTFSMFTEntry *);
 LONG OverwriteMFTData(struct NTFSMFTEntry *, UQUAD, UBYTE *, ULONG, ULONG *);
 BOOL JournalHomePages(struct FSData *, UQUAD mft_home);
 LONG DeleteJournalEntry(struct ExtFileLock *);
+LONG RenameJournalEntry(struct ExtFileLock *, struct ExtFileLock *, const UBYTE *, ULONG);
 LONG CreateJournalEntry(struct ExtFileLock *, UBYTE *, ULONG, BOOL, struct ExtFileLock **);
 LONG UpdateJournalFile(struct ExtFileLock *, const UBYTE *, ULONG, UQUAD size);
 LONG SetMFTDate(struct ExtFileLock *, const struct DateStamp *, BOOL *changed);
@@ -113,7 +114,9 @@ void FreeLock(struct ExtFileLock *);
 void SendNotify(struct NotifyRequest *);
 void SendNotifyByLock(struct FSData *, struct GlobalLock *);
 void SendNotifyForDate(struct ExtFileLock *);
+void NotifyEntryAdded(struct ExtFileLock *);
 void NotifyEntryRemoved(struct ExtFileLock *);
+void NotifyEntryMoved(struct ExtFileLock *, UQUAD, BOOL);
 void SendNotifyByDirEntry(struct FSData *, struct DirEntry *);
 void ProcessNotify(void); 
 
