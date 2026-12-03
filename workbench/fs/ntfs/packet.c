@@ -511,7 +511,7 @@ void ProcessPackets(void)
         }
 
         case ACTION_FLUSH:
-            err = glob->data && glob->data->journal_failed ? ERROR_UNKNOWN : FlushVolume();
+            err = glob->data && glob->data->journal_failed ? ERROR_UNKNOWN : FlushVolume(FALSE);
             if (err == 0)
                 res = DOSTRUE;
             break;
@@ -531,7 +531,7 @@ void ProcessPackets(void)
                     break;
                 }
                 if (glob->disk_inhibited == 0 && volume && !volume->journal_failed &&
-                    (err = FlushVolume()) != 0)
+                    (err = FlushVolume(TRUE)) != 0)
                     break;
                 glob->disk_inhibited++;
                 if (glob->disk_inhibited == 1)
@@ -563,7 +563,7 @@ void ProcessPackets(void)
                 break;
             }
 
-            if (glob->data && !glob->data->journal_failed && (err = FlushVolume()) != 0)
+            if (glob->data && !glob->data->journal_failed && (err = FlushVolume(TRUE)) != 0)
                 break;
 
             /* clear our message port from notification requests so DOS won't send
