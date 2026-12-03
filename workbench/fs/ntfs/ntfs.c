@@ -926,6 +926,306 @@ done:
     return err;
 }
 
+static UWORD FoldASCII(UWORD ch)
+{
+    return ch >= 'a' && ch <= 'z' ? ch - ('a' - 'A') : ch;
+}
+
+/* The first create path uses a single root leaf and the formatter's ASCII
+ * ordering. Reject unknown collation and DOS aliases before editing the leaf.
+ */
+static LONG FindRootInsertion(UBYTE *index, const UBYTE *name, ULONG length,
+                              ULONG *position, ULONG *ordinal, ULONG *used)
+{
+    UBYTE *header = index + 24;
+    ULONG first = NTFSGet32(header), allocated = NTFSGet32(header + 8);
+    ULONG pos, number = 0;
+    BOOL found = FALSE;
+
+    *used = NTFSGet32(header + 4);
+    if (NTFSGet64(index + 16) || header[12] || first < 16 || (first & 7) ||
+        first >= *used || *used > allocated || allocated > NTFS_JOURNAL_BYTES - 24 ||
+        first + 24 < NTFSGet16(index + 4) + 2u * NTFSGet16(index + 6))
+        return ERROR_OBJECT_WRONG_TYPE;
+
+    for (pos = first; *used - pos >= 16;) {
+        UBYTE *entry = header + pos, *key = entry + 16;
+        ULONG bytes = NTFSGet16(entry + 8), key_size = NTFSGet16(entry + 10);
+        ULONG flags = NTFSGet16(entry + 12), j;
+        LONG order;
+
+        if (bytes < 16 || (bytes & 7) || bytes > *used - pos)
+            return ERROR_OBJECT_WRONG_TYPE;
+        if (flags == INDEX_ENTRY_END) {
+            if (key_size || bytes != 16 || bytes != *used - pos)
+                return ERROR_OBJECT_WRONG_TYPE;
+            if (!found) {
+                *position = pos;
+                *ordinal = number;
+            }
+            return 0;
+        }
+        if (flags || NTFSGet16(entry + 4) || key_size < NTFS_FILE_NAME_FIXED ||
+            key_size > bytes - 16 || !key[64] || key[65] == 2 || key[65] > 3 ||
+            key_size != NTFS_FILE_NAME_FIXED + 2u * key[64])
+            return ERROR_NOT_IMPLEMENTED;
+        order = (LONG)length - key[64];
+        for (j = 0; j < key[64]; ++j) {
+            UWORD ch = NTFSGet16(key + NTFS_FILE_NAME_FIXED + 2 * j);
+
+            if (ch > 127)
+                return ERROR_NOT_IMPLEMENTED;
+        }
+        for (j = 0; j < length && j < key[64]; ++j) {
+            LONG difference = (LONG)FoldASCII(name[j]) -
+                FoldASCII(NTFSGet16(key + NTFS_FILE_NAME_FIXED + 2 * j));
+            if (difference) {
+                order = difference;
+                break;
+            }
+        }
+        if (!order)
+            return ERROR_OBJECT_EXISTS;
+        if (!found && order < 0) {
+            *position = pos;
+            *ordinal = number;
+            found = TRUE;
+        }
+        ++number;
+        pos += bytes;
+    }
+    return ERROR_OBJECT_WRONG_TYPE;
+}
+
+static UBYTE *CreateResidentAttribute(UBYTE **next, ULONG type, ULONG length, UWORD instance)
+{
+    UBYTE *attr = *next;
+    ULONG bytes = (24 + length + 7u) & ~7u;
+
+    NTFSPut32(attr, type);
+    NTFSPut32(attr + 4, bytes);
+    NTFSPut16(attr + 14, instance);
+    NTFSPut32(attr + 16, length);
+    NTFSPut16(attr + 20, 24);
+    attr[22] = type == AT_FILENAME;
+    *next += bytes;
+    return attr + 24;
+}
+
+/* Root index keys are addressed by ordinal in existing locks. Keep those
+ * ordinals in sync after insertion commits, before releasing the packet.
+ */
+static void PublishRootOrdinal(struct ExtFileLock *created, ULONG ordinal)
+{
+    struct GlobalLock *global_lock;
+    struct FSData *volume = created->data;
+
+    ForeachNode(&volume->info->locks, global_lock) {
+        struct MinNode *node;
+
+        if (global_lock->dir_cluster != created->gl->dir_cluster ||
+            global_lock->dir_entry == ~(ULONG)0)
+            continue;
+        if (global_lock == created->gl)
+            global_lock->dir_entry = ordinal;
+        else if (global_lock->dir_entry >= ordinal)
+            ++global_lock->dir_entry;
+        else
+            continue;
+        ForeachNode(&global_lock->locks, node) {
+            struct ExtFileLock *peer = LOCKFROMNODE(node);
+
+            if (peer->entry)
+                peer->entry->no = global_lock->dir_entry;
+        }
+    }
+}
+
+LONG CreateRootFile(struct ExtFileLock *relative, UBYTE *name, ULONG length, struct ExtFileLock **result)
+{
+    struct FSData *volume = glob->data;
+    struct NTFSMFTEntry root = { .data = volume, .mftrec_no = MFT_REC_ROOT };
+    struct DirEntry entry = { .data = volume, .no = 0xfffffffeUL, .entrytype = ATTR_ARCHIVE };
+    struct JournalImages images[JOURNAL_PAGES] = {0};
+    struct ExtFileLock *created = NULL;
+    struct DateStamp date;
+    UQUAD now, home;
+    UBYTE filename[256], *storage, *record, *index, *index_header, *next, *key, *info;
+    ULONG bytes, key_size, position, ordinal, used, index_length, id, end, j;
+    UWORD sequence, update;
+    LONG err;
+
+    if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS)
+        return ERROR_DISK_WRITE_PROTECTED;
+    if (relative && relative->gl != &volume->info->root_lock)
+        return ERROR_NOT_IMPLEMENTED;
+    if (!length || length >= sizeof(filename) || name[length - 1] == ' ' || name[length - 1] == '.')
+        return ERROR_INVALID_COMPONENT_NAME;
+    for (j = 0; j < length; ++j)
+        if (name[j] < 32 || name[j] >= 127 || strchr("<>:\"/\\|?*", name[j]))
+            return ERROR_INVALID_COMPONENT_NAME;
+    memcpy(filename, name, length);
+    filename[length] = 0;
+    entry.entryname = (char *)filename;
+    entry.cluster = MFT_REC_ROOT * volume->mft_size;
+
+    DateStamp(&date);
+    if (!DateStampToNTFS(&date, &now))
+        return ERROR_BAD_NUMBER;
+    bytes = volume->mft_size << SECTORSIZE_SHIFT;
+    storage = AllocVec((2 * JOURNAL_PAGES + 1) * NTFS_JOURNAL_BYTES + bytes, MEMF_ANY);
+    if (!storage)
+        return ERROR_NO_FREE_STORE;
+    for (j = 0; j < JOURNAL_PAGES; ++j) {
+        images[j].before = storage + 2 * j * NTFS_JOURNAL_BYTES;
+        images[j].after = images[j].before + NTFS_JOURNAL_BYTES;
+        images[j].kind = j;
+        images[j].sector = volume->journal_home[j];
+    }
+    index = storage + 2 * JOURNAL_PAGES * NTFS_JOURNAL_BYTES;
+    index_header = index + 24;
+    record = index + NTFS_JOURNAL_BYTES;
+
+    err = ERROR_UNKNOWN;
+    if (InitMFTEntry(&root, MFT_REC_ROOT) ||
+        AccessJournalBlock(volume, FALSE, images[JOURNAL_ROOT_INDEX].sector, images[JOURNAL_ROOT_INDEX].before) ||
+        AccessJournalBlock(volume, FALSE, images[JOURNAL_MFT_BITMAP].sector, images[JOURNAL_MFT_BITMAP].before))
+        goto done;
+    memcpy(index, images[JOURNAL_ROOT_INDEX].before, NTFS_JOURNAL_BYTES);
+    if (NTFSRestoreRecord(index, NTFS_JOURNAL_BYTES, "INDX"))
+        goto done;
+    err = FindRootInsertion(index, name, length, &position, &ordinal, &used);
+    if (err)
+        goto done;
+    key_size = NTFS_FILE_NAME_FIXED + 2 * length;
+    index_length = (16 + key_size + 7u) & ~7u;
+    if (index_length > NTFSGet32(index_header + 8) - used) {
+        err = ERROR_DISK_FULL;
+        goto done;
+    }
+
+    end = (volume->journal_limit[JOURNAL_MFT] - volume->mft_start) / volume->mft_size;
+    if (end > NTFS_JOURNAL_BYTES * 8)
+        end = NTFS_JOURNAL_BYTES * 8;
+    id = (images[JOURNAL_MFT].sector - volume->mft_start) / volume->mft_size;
+    for (; id < end; ++id)
+        if (!(images[JOURNAL_MFT_BITMAP].before[id / 8] & (1u << (id % 8))))
+            break;
+    if (id >= end) {
+        err = ERROR_DISK_FULL;
+        goto done;
+    }
+
+    home = volume->mft_start + (UQUAD)id * volume->mft_size;
+    images[JOURNAL_MFT].sector = home & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
+    err = ERROR_UNKNOWN;
+    if (AccessJournalBlock(volume, FALSE, images[JOURNAL_MFT].sector, images[JOURNAL_MFT].before))
+        goto done;
+    memcpy(images[JOURNAL_MFT].after, images[JOURNAL_MFT].before, NTFS_JOURNAL_BYTES);
+    next = images[JOURNAL_MFT].after + ((home - images[JOURNAL_MFT].sector) << SECTORSIZE_SHIFT);
+    memcpy(record, next, bytes);
+    if (NTFSRestoreRecord(record, bytes, "FILE") || NTFSGet16(record + 22) || NTFSGet32(record + 44) != id)
+        goto done;
+
+    sequence = NTFSGet16(record + 16) + 1;
+    update = NTFSGet16(record + NTFSGet16(record + 4));
+    if (!sequence)
+        sequence = 1;
+    memset(record, 0, bytes);
+    memcpy(record, "FILE", 4);
+    NTFSPut16(record + 4, 48);
+    NTFSPut16(record + 6, 3);
+    NTFSPut16(record + 16, sequence);
+    NTFSPut16(record + 18, 1);
+    NTFSPut16(record + 20, 56);
+    NTFSPut16(record + 22, FILERECORD_SEGMENT_IN_USE);
+    NTFSPut32(record + 28, bytes);
+    NTFSPut16(record + 40, 3);
+    NTFSPut32(record + 44, id);
+    NTFSPut16(record + 48, update);
+    {
+        UBYTE *attr = record + 56;
+
+        info = CreateResidentAttribute(&attr, AT_STANDARD_INFORMATION, 72, 0);
+        NTFSPut32(info + 32, ATTR_ARCHIVE);
+        /* The volume formatter assigns this descriptor to ordinary files. */
+        NTFSPut32(info + 52, 256);
+        key = CreateResidentAttribute(&attr, AT_FILENAME, key_size, 1);
+        NTFSPut64(key, ((UQUAD)NTFSGet16(root.buf + 16) << 48) | MFT_REC_ROOT);
+        for (j = 0; j < 4; ++j) {
+            memcpy(info + 8 * j, &now, sizeof(now));
+            memcpy(key + 8 + 8 * j, &now, sizeof(now));
+        }
+        NTFSPut32(key + 56, ATTR_ARCHIVE);
+        key[64] = length;
+        key[65] = 1; /* One Win32 name, with no separate DOS alias. */
+        for (j = 0; j < length; ++j)
+            NTFSPut16(key + NTFS_FILE_NAME_FIXED + 2 * j, name[j]);
+        CreateResidentAttribute(&attr, AT_DATA, 0, 2);
+        NTFSPut32(attr, 0xffffffffUL);
+        NTFSPut32(record + 24, attr + 8 - record);
+    }
+
+    {
+        UBYTE *at = index_header + position;
+
+        memmove(at + index_length, at, used - position);
+        memset(at, 0, index_length);
+        NTFSPut64(at, ((UQUAD)sequence << 48) | id);
+        NTFSPut16(at + 8, index_length);
+        NTFSPut16(at + 10, key_size);
+        memcpy(at + 16, key, key_size);
+        NTFSPut32(index_header + 4, used + index_length);
+    }
+    if (NTFSProtectRecord(record, next, bytes, "FILE") ||
+        NTFSProtectRecord(index, images[JOURNAL_ROOT_INDEX].after, NTFS_JOURNAL_BYTES, "INDX"))
+        goto done;
+    memcpy(images[JOURNAL_MFT_BITMAP].after, images[JOURNAL_MFT_BITMAP].before, NTFS_JOURNAL_BYTES);
+    images[JOURNAL_MFT_BITMAP].after[id / 8] |= 1u << (id % 8);
+
+    /* Reserve the open handle before publishing the directory entry. */
+    err = ERROR_NO_FREE_STORE;
+    entry.entry = AllocMem(sizeof(*entry.entry), MEMF_ANY | MEMF_CLEAR);
+    if (!entry.entry)
+        goto done;
+    entry.entry->data = volume;
+    entry.entry->mftrec_no = id;
+    entry.entry->indexed_sequence = sequence;
+    entry.entry->buf = AllocMem(bytes, MEMF_ANY);
+    if (!entry.entry->buf)
+        goto done;
+    memcpy(entry.entry->buf, next, bytes);
+    err = NTFSRestoreRecord(entry.entry->buf, bytes, "FILE");
+    if (err)
+        goto done;
+    err = LockFile(&entry, EXCLUSIVE_LOCK, &created);
+    if (err)
+        goto done;
+
+    err = CommitJournal(volume, images, (1u << JOURNAL_MFT) |
+        (1u << JOURNAL_ROOT_INDEX) | (1u << JOURNAL_MFT_BITMAP));
+    if (err) {
+        FreeLock(created);
+        goto done;
+    }
+    PublishRootOrdinal(created, ordinal);
+    created->can_overwrite = TRUE;
+    SendNotifyForDate(created);
+    *result = created;
+
+done:
+    if (entry.entry) {
+        if (entry.entry->buf)
+            FreeMem(entry.entry->buf, bytes);
+        FreeMem(entry.entry, sizeof(*entry.entry));
+    }
+    FreeMFTAttrib(&root.attr);
+    if (root.buf)
+        FreeMem(root.buf, bytes);
+    FreeVec(storage);
+    return err;
+}
+
 void FreeMFTAttrib(struct NTFSMFTAttr *at)
 {
     D(bug("[NTFS]: %s(NTFSMFTAttr @ 0x%p)\n", __func__, at));
