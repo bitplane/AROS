@@ -1027,15 +1027,14 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
         if (resident || !value || NTFSGet16(attr + 12) ||
             offset > value_bytes || bytes > value_bytes - offset)
             return 0;
-        change->attr_offset = pos;
-        change->value_offset = value - attr + offset;
         resident = value + offset;
     }
     if (!have_info || !resident || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
         return 0;
 
     change->reference = (uint64_t)NTFSGet16(mft + 16) << 48; /* base $MFT record */
-    change->before = resident;
+    change->before_record = record;
+    change->value_offset = resident - record;
     change->after = data;
     change->bytes = bytes;
     change->sectors_per_cluster = image->geometry.cluster_bytes / BOOT_SECTOR_BYTES;

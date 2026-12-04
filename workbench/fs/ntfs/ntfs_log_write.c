@@ -40,7 +40,7 @@ struct LogWriter {
 };
 
 _Static_assert(LOG_DATA + 5 * LOG_HEADER + LOG_CHECKPOINT_BYTES + LOG_OPEN_ATTRIBUTE_BYTES +
-               ALIGNED(ALIGNED(LOG_OPERATION_BYTES + LOG_FILE_RECORD_BYTES) + LOG_FILE_RECORD_BYTES) +
+               LOG_OPERATION_BYTES + 2 * LOG_FILE_RECORD_BYTES +
                2 * LOG_OPERATION_BYTES <= NTFS_WRITE_LOG_PAGE, "resident transaction must fit in one log page");
 
 static uint8_t *AppendRecord(struct LogPage *log, unsigned type, unsigned transaction,
@@ -158,26 +158,28 @@ static void BuildPreviousPage(uint8_t *page, uint64_t home, uint64_t sequence)
 
 static int AppendResidentUpdate(struct LogWriter *writer, const struct NTFSResidentWrite *change)
 {
-    unsigned undo_offset = ALIGNED(LOG_OPERATION_BYTES + change->bytes);
-    uint8_t *record = AppendOperation(writer, NTFS_LOG_UPDATE_RESIDENT, NTFS_LOG_UPDATE_RESIDENT,
-                                       ALIGNED(undo_offset + change->bytes), 0);
+    unsigned undo_offset = LOG_OPERATION_BYTES + LOG_FILE_RECORD_BYTES;
+    uint8_t *record = AppendOperation(writer, NTFS_LOG_INITIALIZE_FILE, NTFS_LOG_INITIALIZE_FILE,
+                                       undo_offset + LOG_FILE_RECORD_BYTES, 0);
 
     if (!record)
         return 0;
     NTFSPut64(record - LOG_HEADER + 16, writer->undo_head);
     writer->undo_head = writer->page.last;
-    NTFSPut16(record + 6, change->bytes);
+    NTFSPut16(record + 6, LOG_FILE_RECORD_BYTES);
     NTFSPut16(record + 8, undo_offset);
-    NTFSPut16(record + 10, change->bytes);
+    NTFSPut16(record + 10, LOG_FILE_RECORD_BYTES);
     NTFSPut16(record + 14, 1);
-    NTFSPut16(record + 16, change->attr_offset);
-    NTFSPut16(record + 18, change->value_offset);
     NTFSPut16(record + 20, change->sector_in_cluster);
     NTFSPut16(record + 22, LOG_FILE_RECORD_BYTES / NTFS_LOG_SECTOR_BYTES);
     NTFSPut64(record + 24, change->vcn);
     NTFSPut64(record + 32, change->lcn);
-    memcpy(record + LOG_OPERATION_BYTES, change->after, change->bytes);
-    memcpy(record + undo_offset, change->before, change->bytes);
+    /* Replay can replace the entire FILE record even if the home write
+     * interrupted its update sequence. Keep the full preimage for undo. */
+    memcpy(record + LOG_OPERATION_BYTES, change->before_record, LOG_FILE_RECORD_BYTES);
+    memcpy(record + LOG_OPERATION_BYTES + change->value_offset,
+           change->after, change->bytes);
+    memcpy(record + undo_offset, change->before_record, LOG_FILE_RECORD_BYTES);
     return 1;
 }
 
@@ -301,7 +303,7 @@ static int VerifyOverwrite(const struct NTFSLogImage *image, const struct NTFSLo
                             uint8_t *record)
 {
     unsigned first = NTFSGet16(original + 20);
-    unsigned start = change->attr_offset + change->value_offset, end = start + change->bytes;
+    unsigned start = change->value_offset, end = start + change->bytes;
     uint64_t at = (change->lcn * change->sectors_per_cluster + change->sector_in_cluster) *
         NTFS_LOG_SECTOR_BYTES;
 
@@ -370,7 +372,8 @@ int NTFSStageResidentWrites(const struct NTFSImageIO *io, const struct NTFSStage
                 goto done;
         if (!NTFSLogImageResidentWrite(image, &changes[i], original, writes[i].record,
                                        writes[i].offset, writes[i].data, writes[i].bytes) ||
-            !memcmp(changes[i].before, changes[i].after, changes[i].bytes))
+            !memcmp(original + changes[i].value_offset,
+                    changes[i].after, changes[i].bytes))
             goto done;
     }
     if (!BuildResidentWrites(&writer, scratch, scratch + NTFS_WRITE_LOG_PAGE, source->size, floor, changes, count) ||
