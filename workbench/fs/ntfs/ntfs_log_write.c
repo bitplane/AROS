@@ -117,7 +117,7 @@ static void BuildPreviousPage(uint8_t *page, uint64_t home, uint64_t sequence)
     FinishLogPage(&log);
 }
 
-/* Build an LFS 1.1 page on an erased log. The NTFS client uses its 1.0
+/* Build an LFS 1.1 page for a clean log. The NTFS client uses its 1.0
  * checkpoint and open-attribute format on this version of LFS as well. */
 static int BuildResidentWrite(uint8_t *restart, uint8_t *page, uint8_t *previous, uint64_t size,
                               const struct NTFSResidentWrite *change)
@@ -207,6 +207,40 @@ static int BuildResidentWrite(uint8_t *restart, uint8_t *page, uint8_t *previous
 }
 
 
+/* A clean restart can still coexist with a newer log page. Do
+ * not discard that history when starting a new sequence on the copy. */
+static int CleanWriteLogFloor(const struct NTFSLogSource *source, const uint8_t *header,
+                              uint8_t *scratch, uint32_t scratch_bytes, uint64_t *floor)
+{
+    struct NTFSLogRestart restart;
+    const uint64_t first = 2 * NTFS_WRITE_LOG_PAGE;
+    uint64_t home, at;
+
+    if (NTFSSelectLogRestart(source, header, scratch, scratch_bytes, &restart) != 1 ||
+        restart.size != source->size || restart.size % NTFS_WRITE_LOG_PAGE ||
+        restart.system_page != NTFS_WRITE_LOG_PAGE || restart.record_page != NTFS_WRITE_LOG_PAGE)
+        return 0;
+    home = first + (restart.major == 1 ? 2u : 32u) * NTFS_WRITE_LOG_PAGE;
+    for (at = first; at < source->size; at += NTFS_WRITE_LOG_PAGE) {
+        unsigned pos = 0;
+        uint64_t last;
+
+        if (!source->read(source->context, at, scratch, NTFS_WRITE_LOG_PAGE))
+            return 0;
+        while (pos < NTFS_WRITE_LOG_PAGE && NTFSGet32(scratch + pos) == UINT32_MAX)
+            pos += 4;
+        if (pos == NTFS_WRITE_LOG_PAGE)
+            continue;
+        if (!NTFSDecodeLogPage(scratch, &restart))
+            return 0;
+        last = restart.major == 1 && at < home ? NTFSGet64(scratch + 32) : NTFSGet64(scratch + 8);
+        if (last > restart.lsn || NTFSGet64(scratch + 32) > restart.lsn)
+            return 0;
+    }
+    *floor = restart.lsn;
+    return 1;
+}
+
 /* Author one committed transaction on a private volume image. The output
  * deliberately retains the log so the next mount can replay the change. */
 int NTFSStageResidentWrite(const struct NTFSImageIO *io, uint64_t id, unsigned offset,
@@ -217,26 +251,36 @@ int NTFSStageResidentWrite(const struct NTFSImageIO *io, uint64_t id, unsigned o
     const struct NTFSLogSource *source;
     struct NTFSResidentWrite change;
     uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL;
+    const uint32_t work_bytes = 3 * NTFS_WRITE_LOG_PAGE + LOG_FILE_RECORD_BYTES;
     uint32_t scratch_bytes;
-    int ok = 0;
+    uint64_t log_lsn = 0;
+    int reuse, ok = 0;
 
     if (!image || !NTFSLogImageCanRecover(image))
         goto done;
     source = NTFSLogImageSource(image);
     if (!source->read(source->context, 0, header, sizeof(header)) ||
-        memcmp(header, "\xff\xff\xff\xff", 4))
+        !(scratch_bytes = NTFSLogScratchBytes(header)))
         goto done;
-    scratch_bytes = NTFSLogScratchBytes(header);
-    if (scratch_bytes < 3 * NTFS_WRITE_LOG_PAGE + LOG_FILE_RECORD_BYTES ||
-        !(scratch = malloc(scratch_bytes)) ||
-        NTFSInspectLog(source, header, scratch, scratch_bytes) != NTFS_LOG_CLEAN ||
-        !NTFSLogImageResidentWrite(image, &change, scratch + 3 * NTFS_WRITE_LOG_PAGE,
+    if (scratch_bytes < work_bytes)
+        scratch_bytes = work_bytes;
+    scratch = malloc(scratch_bytes);
+    if (!scratch || NTFSInspectLog(source, header, scratch, scratch_bytes) != NTFS_LOG_CLEAN)
+        goto done;
+    reuse = !memcmp(header, "RSTR", 4);
+    if (reuse && !CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn))
+        goto done;
+    if (!NTFSLogImageResidentWrite(image, &change, scratch + 3 * NTFS_WRITE_LOG_PAGE,
                                    id, offset, data, bytes) ||
         !memcmp(change.before, change.after, change.bytes) ||
-        !NTFSLogImageWriteLSN(image, &change.lsn_floor) ||
-        !BuildResidentWrite(scratch, scratch + NTFS_WRITE_LOG_PAGE, scratch + 2 * NTFS_WRITE_LOG_PAGE,
+        !NTFSLogImageWriteLSN(image, &change.lsn_floor))
+        goto done;
+    if (change.lsn_floor < log_lsn)
+        change.lsn_floor = log_lsn;
+    if (!BuildResidentWrite(scratch, scratch + NTFS_WRITE_LOG_PAGE, scratch + 2 * NTFS_WRITE_LOG_PAGE,
                             source->size, &change) ||
-        !NTFSLogImageWriteLog(image, scratch, scratch + NTFS_WRITE_LOG_PAGE, scratch + 2 * NTFS_WRITE_LOG_PAGE))
+        !NTFSLogImageWriteLog(image, scratch, scratch + NTFS_WRITE_LOG_PAGE,
+                              scratch + 2 * NTFS_WRITE_LOG_PAGE, reuse))
         goto done;
     verify = NTFSPrepareLogRecovery(io, 128, NULL);
     if (verify) {

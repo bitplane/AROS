@@ -1056,8 +1056,33 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
     return 0;
 }
 
+/* A staged image starts a new sequence. Remove inactive pages from
+ * the previous log dialect before publishing the new restart pages. */
+static int ClearInactiveLog(const struct NTFSLogImage *image)
+{
+    uint64_t at = NTFS_WRITE_LOG_HOME + NTFS_WRITE_LOG_PAGE;
+    uint64_t end = image->log.size - NTFS_WRITE_LOG_PAGE;
+    uint8_t *buffer = malloc(CHECK_BUFFER_BYTES);
+    int ok = 1;
+
+    if (!buffer)
+        return 0;
+    memset(buffer, 0xff, CHECK_BUFFER_BYTES);
+    while (at < end) {
+        uint32_t bytes = end - at < CHECK_BUFFER_BYTES ? end - at : CHECK_BUFFER_BYTES;
+
+        if (!WriteStream(image, &image->log, at, buffer, bytes)) {
+            ok = 0;
+            break;
+        }
+        at += bytes;
+    }
+    free(buffer);
+    return ok;
+}
+
 int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restart, uint8_t *page,
-                         const uint8_t *previous)
+                         const uint8_t *previous, int reuse)
 {
     uint64_t start = image->log.runs[0].lcn * image->geometry.cluster_bytes;
     uint64_t lsn = NTFSGet64(page + 8);
@@ -1066,6 +1091,7 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
     if (image->log.count != 1 || image->log.size < NTFS_WRITE_LOG_HOME + 2 * NTFS_WRITE_LOG_PAGE ||
         OverlapsStream(image, &image->mft, start, image->log.size) ||
         OverlapsStream(image, &image->log, image->mirror * image->geometry.cluster_bytes, 4 * FILE_RECORD_BYTES) ||
+        (reuse && !ClearInactiveLog(image)) ||
         !NTFSLogImageWrite(image, start + image->log.size - NTFS_WRITE_LOG_PAGE, previous, NTFS_WRITE_LOG_PAGE))
         return 0;
 
