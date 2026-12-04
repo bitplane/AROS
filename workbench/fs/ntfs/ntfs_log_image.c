@@ -1031,7 +1031,12 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
         const struct DataRun *run = &image->mft.runs[i];
 
         if (vcn < run->clusters) {
-            if (image->geometry.cluster_bytes < FILE_RECORD_BYTES)
+            /* The recovery walker needs the sectors of one FILE record
+             * to be physically contiguous, even if they span clusters. */
+            uint64_t remaining = (run->clusters - vcn) * image->geometry.cluster_bytes -
+                vbo % image->geometry.cluster_bytes;
+
+            if (remaining < FILE_RECORD_BYTES)
                 return 0;
             change->lcn = run->lcn + vcn;
             return 1;
