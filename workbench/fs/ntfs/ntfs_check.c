@@ -643,6 +643,8 @@ static int CheckFile(struct Image *image, uint32_t id)
     struct Attribute a;
     struct FileState *state = &image->state[id];
     uint32_t pos, used, previous = 0;
+    const uint8_t *previous_name = NULL;
+    uint32_t previous_name_bytes = 0;
     unsigned names = 0, visible = 0, instance_count = 0;
     struct RecordName expected[FILE_NAMES_PER_RECORD];
     uint16_t seen[IMAGE_RECORD / 24];
@@ -701,6 +703,13 @@ static int CheckFile(struct Image *image, uint32_t id)
                 !a.value[64] || a.value[65] > 3 || a.size != FILE_NAME_FIXED + 2u * a.value[64] ||
                 names == FILE_NAMES_PER_RECORD)
                 break;
+            if (previous_name && NTFSCompareFileNameValues(previous_name, previous_name_bytes,
+                                                            a.value, a.size) > 0) {
+                fprintf(stderr, "$FILE_NAME attributes out of order at record %" PRIu32 "\n", id);
+                return 0;
+            }
+            previous_name = a.value;
+            previous_name_bytes = a.size;
             expected[names++] = (struct RecordName){ NTFSGet64(a.value), a.value[65] };
             if (a.value[65] != 2)
                 ++visible;

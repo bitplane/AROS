@@ -142,6 +142,8 @@ ULONG NTFSRestoreRecord(void *record, ULONG bytes, const char *magic)
 
 ULONG NTFSProtectRecord(void *record, void *disk_record, ULONG bytes, const char *magic)
 {
+    if (!memcmp(magic, "FILE", 4) && !NTFSOrderFileNames(record, disk_record, bytes))
+        return ERROR_OBJECT_WRONG_TYPE;
     return NTFSEncodeRecord(record, disk_record, bytes, magic) == NTFS_RECORD_OK ?
         0 : ERROR_OBJECT_WRONG_TYPE;
 }
@@ -4885,6 +4887,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     ULONG new_ordinal, position, used, index_bytes, i, alias_length = 0;
     ULONG mask = 1u << JOURNAL_MFT;
     BOOL directory = (lock->gl->attr & ATTR_DIRECTORY) != 0;
+    UWORD name_instance;
     LONG err;
 
     if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS)
@@ -5011,6 +5014,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         NTFSPut16(record + 18, 1);
     }
     attr = record + name_at;
+    name_instance = NTFSGet16(attr + 14);
     memmove(attr + new_length, attr + old_length, old_used - name_at - old_length);
     if (new_length < old_length)
         memset(record + old_used - (old_length - new_length), 0, old_length - new_length);
@@ -5061,7 +5065,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         lock->entry->no = lock->gl->dir_entry;
         /* Directory listings always track a directory by its record number. */
         if (alias_attr && !directory) {
-            struct ListedName listed = { reference, (id << 16) | NTFSGet16(attr + 14) };
+            struct ListedName listed = { reference, (id << 16) | name_instance };
 
             (void)UpdateLinkListings(volume, lock->gl->dir_cluster, listed, FALSE);
         }
