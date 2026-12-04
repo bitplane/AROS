@@ -10,6 +10,11 @@
 #include "ntfs_log_image.h"
 #include "ntfs_record.h"
 
+#if defined(NTFS_VOLUME_TOOL) || !defined(__AROS__)
+#define NTFS_STAGE_WRITE
+#include "ntfs_log_write.h"
+#endif
+
 #define BOOT_SECTOR_BYTES 512u
 #define FILE_RECORD_BYTES 1024u
 #define MAX_RUNS (FILE_RECORD_BYTES / 3)
@@ -17,6 +22,8 @@
 #define ATTRIBUTE_NAME 0x30u
 #define ATTRIBUTE_VOLUME_INFO 0x70u
 #define ATTRIBUTE_DATA 0x80u
+#define ATTRIBUTE_INDEX_ROOT 0x90u
+#define ATTRIBUTE_INDEX_ALLOCATION 0xa0u
 #define NTFS_REFERENCE_RECORD 0xffffffffffffULL
 #define NTFS_RECORD_IN_USE 0x01u
 #define NTFS_FLAG_ALLOWED 0x0081u
@@ -368,7 +375,51 @@ static int HibernationFile(const uint8_t *name, unsigned size)
     return 1;
 }
 
-static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buffer)
+struct LogLSNScan;
+
+#ifdef NTFS_STAGE_WRITE
+struct LogLSNScan {
+    struct DataStream stream;
+    uint8_t page[NTFS_WRITE_LOG_PAGE];
+    uint64_t newest;
+};
+
+static void IncludeLSN(struct LogLSNScan *scan, const uint8_t *record)
+{
+    uint64_t lsn = NTFSGet64(record + 8);
+
+    if (lsn > scan->newest)
+        scan->newest = lsn;
+}
+
+static int CheckIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan,
+                          const uint8_t *attr, unsigned bytes)
+{
+    uint64_t at;
+
+    if (!attr[8] || NTFSGet64(attr + 16))
+        return 0;
+    if (!NTFSGet64(attr + 48) && !NTFSGet64(attr + 56))
+        return 1; /* no initialized index blocks */
+    if (!DecodeStream(attr, bytes, image, &scan->stream) ||
+        scan->stream.size % sizeof(scan->page))
+        return 0;
+    for (at = 0; at < scan->stream.size; at += sizeof(scan->page)) {
+        if (!ReadStream(image, &scan->stream, at, scan->page, sizeof(scan->page)))
+            return 0;
+        if (!NTFSGet32(scan->page))
+            continue; /* unused, zero-initialized index block */
+        if (NTFSDecodeRecord(scan->page, sizeof(scan->page), "INDX") != NTFS_RECORD_OK)
+            return 0;
+        IncludeLSN(scan, scan->page);
+    }
+    return 1;
+}
+
+#endif
+
+static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buffer,
+                                 struct LogLSNScan *scan)
 {
     uint64_t at = 0;
     int version = 0;
@@ -389,15 +440,34 @@ static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buff
             unsigned first, used, size, pos;
             int volume = at + i == 3 * FILE_RECORD_BYTES;
 
-            if (!(NTFSGet16(record + 22) & NTFS_RECORD_IN_USE) && !volume)
+            if (!(NTFSGet16(record + 22) & NTFS_RECORD_IN_USE) && !volume) {
+#ifdef NTFS_STAGE_WRITE
+                if (scan && NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") == NTFS_RECORD_OK)
+                    IncludeLSN(scan, record);
+#endif
                 continue;
+            }
             if (NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") != NTFS_RECORD_OK ||
                 !FileBounds(record, &first, &used))
                 return 0;
+#ifdef NTFS_STAGE_WRITE
+            if (scan)
+                IncludeLSN(scan, record);
+#endif
             for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
                 const uint8_t *attr = record + pos, *value;
                 unsigned bytes, type = NTFSGet32(attr);
 
+#ifdef NTFS_STAGE_WRITE
+                if (scan && type == ATTRIBUTE_INDEX_ALLOCATION &&
+                    !CheckIndexLSNs(image, scan, attr, size))
+                    return 0;
+                if (scan && type == ATTRIBUTE_INDEX_ROOT) {
+                    value = ResidentValue(attr, size, &bytes);
+                    if (!value || bytes < 16 || NTFSGet32(value + 8) != sizeof(scan->page))
+                        return 0;
+                }
+#endif
                 if (type != ATTRIBUTE_NAME && !(volume && type == ATTRIBUTE_VOLUME_INFO))
                     continue;
                 value = ResidentValue(attr, size, &bytes);
@@ -411,7 +481,7 @@ static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buff
                 }
                 if (type == ATTRIBUTE_VOLUME_INFO) {
                     if (bytes < 12 || value[8] != 3 || value[9] != 1 ||
-                        (NTFSGet16(value + 10) & ~NTFS_FLAG_ALLOWED))
+                        (NTFSGet16(value + 10) & ~(scan ? 0x80u : NTFS_FLAG_ALLOWED)))
                         return 0;
                     version = 1;
                 }
@@ -443,11 +513,43 @@ int NTFSLogImageCanRecover(const struct NTFSLogImage *image)
 int NTFSLogImageCheckRecovery(const struct NTFSLogImage *image)
 {
     uint8_t *buffer = malloc(CHECK_BUFFER_BYTES);
-    int ok = buffer ? CheckRecoveredRecords(image, buffer) : 0;
+    int ok = buffer ? CheckRecoveredRecords(image, buffer, NULL) : 0;
 
     free(buffer);
     return ok;
 }
+
+#ifdef NTFS_STAGE_WRITE
+int NTFSLogImageWriteLSN(const struct NTFSLogImage *image, uint64_t *floor)
+{
+    uint8_t *buffer = malloc(CHECK_BUFFER_BYTES);
+    struct LogLSNScan *scan = malloc(sizeof(*scan));
+    uint64_t mirror = image->mirror * image->geometry.cluster_bytes;
+    unsigned i;
+    int ok = 0;
+
+    if (!buffer || !scan)
+        goto done;
+    scan->newest = 0;
+    if (CheckRecoveredRecords(image, buffer, scan) != 1 ||
+        !ReadAt(&image->io, mirror, buffer, 4 * FILE_RECORD_BYTES))
+        goto done;
+    for (i = 0; i < 4; ++i) {
+        uint8_t *record = buffer + i * FILE_RECORD_BYTES;
+
+        if (NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") != NTFS_RECORD_OK)
+            goto done;
+        IncludeLSN(scan, record);
+    }
+    *floor = scan->newest;
+    ok = 1;
+done:
+    free(scan);
+    free(buffer);
+    return ok;
+}
+
+#endif
 
 int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image)
 {
@@ -490,3 +592,87 @@ done:
     free(buffer);
     return ok;
 }
+
+#ifdef NTFS_STAGE_WRITE
+int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResidentWrite *change,
+                             uint8_t *record, uint64_t id, unsigned offset, const uint8_t *data,
+                             unsigned bytes)
+{
+    uint64_t vbo, vcn;
+    uint8_t mft[FILE_RECORD_BYTES];
+    unsigned first, used, i, pos, length;
+    const uint8_t *resident = NULL;
+    int have_info = 0;
+
+    if (image->log.count != 1 || id < 16 || id > UINT32_MAX || !bytes || bytes > FILE_RECORD_BYTES)
+        return 0;
+    vbo = id * FILE_RECORD_BYTES;
+    if (!ReadStream(image, &image->mft, 0, mft, sizeof(mft)) ||
+        NTFSDecodeRecord(mft, sizeof(mft), "FILE") != NTFS_RECORD_OK ||
+        !ReadStream(image, &image->mft, vbo, record, FILE_RECORD_BYTES) ||
+        NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") != NTFS_RECORD_OK ||
+        !FileBounds(record, &first, &used) || NTFSGet16(record + 22) != NTFS_RECORD_IN_USE ||
+        NTFSGet16(record + 18) != 1 || NTFSGet32(record + 44) != id || NTFSGet64(record + 32))
+        return 0;
+    for (pos = first; (length = AttributeSize(record + pos, used - pos)) != 0; pos += length) {
+        const uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr), value_bytes;
+        const uint8_t *value;
+
+        if (type == 0x20 || type == 0xc0) /* $ATTRIBUTE_LIST or $REPARSE_POINT */
+            return 0;
+        if (type == 0x10) { /* $STANDARD_INFORMATION */
+            const uint32_t unsupported = 0x7c045u; /* read-only, system, device and special streams */
+
+            value = ResidentValue(attr, length, &value_bytes);
+            if (have_info || !value || value_bytes < 36 || NTFSGet32(value + 32) & unsupported)
+                return 0;
+            have_info = 1;
+        }
+        if (type != ATTRIBUTE_DATA || attr[9])
+            continue;
+        value = ResidentValue(attr, length, &value_bytes);
+        if (resident || !value || NTFSGet16(attr + 12) ||
+            offset > value_bytes || bytes > value_bytes - offset)
+            return 0;
+        change->attr_offset = pos;
+        change->value_offset = value - attr + offset;
+        resident = value + offset;
+    }
+    if (!have_info || !resident || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return 0;
+
+    change->reference = (uint64_t)NTFSGet16(mft + 16) << 48; /* base $MFT record */
+    change->before = resident;
+    change->after = data;
+    change->bytes = bytes;
+    change->sectors_per_cluster = image->geometry.cluster_bytes / BOOT_SECTOR_BYTES;
+    change->sector_in_cluster = (vbo % image->geometry.cluster_bytes) / BOOT_SECTOR_BYTES;
+    vcn = vbo / image->geometry.cluster_bytes;
+    change->vcn = vcn;
+    for (i = 0; i < image->mft.count; ++i) {
+        const struct DataRun *run = &image->mft.runs[i];
+
+        if (vcn < run->clusters) {
+            if (image->geometry.cluster_bytes < FILE_RECORD_BYTES)
+                return 0;
+            change->lcn = run->lcn + vcn;
+            return 1;
+        }
+        vcn -= run->clusters;
+    }
+    return 0;
+}
+
+int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restart, const uint8_t *page)
+{
+    uint64_t start = image->log.runs[0].lcn * image->geometry.cluster_bytes;
+
+    return image->log.count == 1 && image->log.size >= NTFS_WRITE_LOG_HOME + NTFS_WRITE_LOG_PAGE &&
+        !OverlapsStream(image, &image->mft, start, image->log.size) &&
+        !OverlapsStream(image, &image->log, image->mirror * image->geometry.cluster_bytes, 4 * FILE_RECORD_BYTES) &&
+        NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_HOME, page, NTFS_WRITE_LOG_PAGE) &&
+        NTFSLogImageWrite(image, start, restart, NTFS_WRITE_LOG_PAGE) &&
+        NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE);
+}
+#endif
