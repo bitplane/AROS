@@ -33,6 +33,7 @@
 #include "journal.h"
 #include "ntfs_record.h"
 #include "ntfs_log.h"
+#include "ntfs_log_image.h"
 #include "ntfs_format.h"
 #include "charset.h"
 
@@ -6479,12 +6480,12 @@ static LONG ReadMountMFT(struct FSData *volume, UQUAD sector)
 LONG ReadBootSector(struct FSData *fs_data )
 {
     LONG err;
-    ULONG bsize = 1UL << SECTORSIZE_SHIFT;
+    ULONG bsize = 1UL << SECTORSIZE_SHIFT, initial_change;
     UQUAD partition_sectors, mirror_lcn;
     struct NTFSBootSector *boot;
     UQUAD volserial;
     BOOL invalid = FALSE, using_mirror = FALSE;
-    BOOL clean_volume = FALSE, hibernation_file = FALSE;
+    BOOL clean_volume = FALSE, hibernation_file = FALSE, known_change;
     struct JournalReplay replay = {0};
     int i;
 
@@ -6512,6 +6513,7 @@ LONG ReadBootSector(struct FSData *fs_data )
     if (!boot)
         return ERROR_NO_FREE_STORE;
 
+    known_change = NTFSReadChangeNumber(&initial_change);
     /*
      * Read the boot sector. We go direct because we don't have a cache yet,
      * and can't create one until we know the sector size, which is held in
@@ -6595,6 +6597,11 @@ LONG ReadBootSector(struct FSData *fs_data )
         fs_data->mft_mirror_sector = mirror_lcn * fs_data->cluster_sectors;
 
     volserial = AROS_LE2QUAD(boot->volume_serial_number);
+    if (known_change) {
+        err = MountNativeLogRecovery(fs_data, partition_sectors, initial_change);
+        if (err)
+            goto cleanup;
+    }
     fs_data->cache = Cache_CreateCache(fs_data, 64, 64);
     if (fs_data->cache == NULL) {
         D(bug("[NTFS] %s: failed to create cache\n", __func__));
@@ -6767,6 +6774,8 @@ void FreeBootSector(struct FSData *fs_data)
 
     D(bug("[NTFS] %s: removing NTFSBootsector from memory\n", __func__));
 
+    NTFSFreeLogRecovery(fs_data->native_replay);
+    fs_data->native_replay = NULL;
     FreeVec(fs_data->compressed);
     fs_data->compressed = NULL;
     FreeVec(fs_data->journal_mft_runs);

@@ -3,12 +3,10 @@
  * Distributed under the same terms as AROS itself.
  */
 
-#define _FILE_OFFSET_BITS 64
-#define _XOPEN_SOURCE 700
-
 #include <stdlib.h>
 #include <string.h>
 
+#include "ntfs_log_memory.h"
 #include "ntfs_log_image.h"
 #include "ntfs_record.h"
 
@@ -37,33 +35,17 @@ struct DataStream {
 
 struct NTFSLogImage {
     struct NTFSLogSource source;
-    FILE *file;
+    struct NTFSImageIO io;
     struct NTFSLogGeometry geometry;
     uint64_t mirror;
     struct DataStream mft;
     struct DataStream log;
 };
 
-static int ReadAt(FILE *file, uint64_t offset, void *out, uint32_t bytes)
+static int ReadAt(const struct NTFSImageIO *io, uint64_t offset, void *out, uint32_t bytes)
 {
-#ifdef __AROS__
-    if (fseeko64(file, offset, SEEK_SET) != 0)
-#else
-    if (fseeko(file, offset, SEEK_SET) != 0)
-#endif
-        return 0;
-    return fread(out, 1, bytes, file) == bytes;
-}
-
-static int WriteAt(FILE *file, uint64_t offset, const void *data, uint32_t bytes)
-{
-#ifdef __AROS__
-    if (fseeko64(file, offset, SEEK_SET) != 0)
-#else
-    if (fseeko(file, offset, SEEK_SET) != 0)
-#endif
-        return 0;
-    return fwrite(data, 1, bytes, file) == bytes;
+    return offset <= io->volume.size && bytes <= io->volume.size - offset &&
+        io->volume.read(io->volume.context, offset, out, bytes);
 }
 
 static uint64_t RunInteger(const uint8_t *p, unsigned bytes)
@@ -177,7 +159,7 @@ static int ReadStream(const struct NTFSLogImage *image, const struct DataStream 
             continue;
         }
         part = extent - offset < bytes ? extent - offset : bytes;
-        if (!ReadAt(image->file, run->lcn * image->geometry.cluster_bytes + offset, out, part))
+        if (!ReadAt(&image->io, run->lcn * image->geometry.cluster_bytes + offset, out, part))
             return 0;
         out += part;
         bytes -= part;
@@ -193,35 +175,28 @@ static int ReadLog(void *context, uint64_t offset, void *out, uint32_t bytes)
     return ReadStream(image, &image->log, offset, out, bytes);
 }
 
-struct NTFSLogImage *NTFSOpenLogImage(FILE *file)
+struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *io)
 {
     uint8_t boot[BOOT_SECTOR_BYTES], record[FILE_RECORD_BYTES];
     struct NTFSLogImage *image;
     uint64_t sectors, mft;
     unsigned sectors_per_cluster;
-    int64_t bytes;
 
-#ifdef __AROS__
-    if (fseeko64(file, 0, SEEK_END) != 0 || (bytes = ftello64(file)) < 0)
-#else
-    if (fseeko(file, 0, SEEK_END) != 0 || (bytes = ftello(file)) < 0)
-#endif
-        return NULL;
-    if (!ReadAt(file, 0, boot, sizeof(boot)) || memcmp(boot + 3, "NTFS    ", 8) ||
+    if (!ReadAt(io, 0, boot, sizeof(boot)) || memcmp(boot + 3, "NTFS    ", 8) ||
         NTFSGet16(boot + 11) != BOOT_SECTOR_BYTES || NTFSGet16(boot + 510) != 0xaa55)
         return NULL;
     sectors = NTFSGet64(boot + 40);
     mft = NTFSGet64(boot + 48);
     sectors_per_cluster = boot[13];
     if (!sectors_per_cluster || sectors_per_cluster > 8 || (sectors_per_cluster & (sectors_per_cluster - 1)) ||
-        !sectors || sectors > (uint64_t)bytes / BOOT_SECTOR_BYTES ||
+        !sectors || sectors > io->volume.size / BOOT_SECTOR_BYTES ||
         (boot[64] != 246 && (boot[64] > 2 || boot[64] * sectors_per_cluster != 2)))
         return NULL;
 
     image = malloc(sizeof(*image));
     if (!image)
         return NULL;
-    image->file = file;
+    image->io = *io;
     image->geometry.cluster_bytes = sectors_per_cluster * BOOT_SECTOR_BYTES;
     image->geometry.clusters = sectors / sectors_per_cluster;
     image->geometry.index_bytes = boot[68] <= 8 ? boot[68] * image->geometry.cluster_bytes :
@@ -229,7 +204,7 @@ struct NTFSLogImage *NTFSOpenLogImage(FILE *file)
     image->mirror = NTFSGet64(boot + 56);
 
     if (!mft || mft >= image->geometry.clusters ||
-        !ReadAt(file, mft * image->geometry.cluster_bytes, record, sizeof(record)) ||
+        !ReadAt(io, mft * image->geometry.cluster_bytes, record, sizeof(record)) ||
         !FindData(record, image, &image->mft) || image->mft.runs[0].lcn != mft ||
         !ReadStream(image, &image->mft, LOG_FILE_RECORD * FILE_RECORD_BYTES, record, sizeof(record)) ||
         !FindData(record, image, &image->log))
@@ -267,12 +242,13 @@ static int ImageBounds(const struct NTFSLogImage *image, uint64_t at, uint32_t b
 
 int NTFSLogImageRead(const struct NTFSLogImage *image, uint64_t at, void *data, uint32_t bytes)
 {
-    return ImageBounds(image, at, bytes) && ReadAt(image->file, at, data, bytes);
+    return ImageBounds(image, at, bytes) && ReadAt(&image->io, at, data, bytes);
 }
 
 int NTFSLogImageWrite(const struct NTFSLogImage *image, uint64_t at, const void *data, uint32_t bytes)
 {
-    return ImageBounds(image, at, bytes) && WriteAt(image->file, at, data, bytes);
+    return image->io.write && ImageBounds(image, at, bytes) &&
+        image->io.write(image->io.volume.context, at, data, bytes);
 }
 
 static int OverlapsStream(const struct NTFSLogImage *image, const struct DataStream *stream,
@@ -430,10 +406,8 @@ static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buff
                 if (type == ATTRIBUTE_NAME) {
                     if (bytes < 66 || bytes < 66u + 2u * value[64])
                         return 0;
-                    if (HibernationFile(value, bytes)) {
-                        fputs("Recovery is unavailable for images containing hiberfil.sys\n", stderr);
-                        return 0;
-                    }
+                    if (HibernationFile(value, bytes))
+                        return -1;
                 }
                 if (type == ATTRIBUTE_VOLUME_INFO) {
                     if (bytes < 12 || value[8] != 3 || value[9] != 1 ||
@@ -454,23 +428,25 @@ int NTFSLogImageCanRecover(const struct NTFSLogImage *image)
 {
     uint64_t sectors;
     uint8_t boot[BOOT_SECTOR_BYTES], backup[BOOT_SECTOR_BYTES];
-    int64_t bytes;
 
     if (!image->mirror || image->mirror >= image->geometry.clusters ||
-        image->geometry.index_bytes != 4096 || !ReadAt(image->file, 0, boot, sizeof(boot)))
-        return 0;
-#ifdef __AROS__
-    if (fseeko64(image->file, 0, SEEK_END) != 0 || (bytes = ftello64(image->file)) < 0)
-#else
-    if (fseeko(image->file, 0, SEEK_END) != 0 || (bytes = ftello(image->file)) < 0)
-#endif
+        image->geometry.index_bytes != 4096 || !ReadAt(&image->io, 0, boot, sizeof(boot)))
         return 0;
     sectors = NTFSGet64(boot + 40);
     /* A native volume image ends with its backup boot sector and has no
      * AROS journal tail. Recovery never clears the AROS journal. */
-    return (uint64_t)bytes / BOOT_SECTOR_BYTES == sectors + 1 &&
-        !(bytes % BOOT_SECTOR_BYTES) && ReadAt(image->file, sectors * BOOT_SECTOR_BYTES, backup, sizeof(backup)) &&
+    return image->io.volume.size / BOOT_SECTOR_BYTES == sectors + 1 &&
+        !(image->io.volume.size % BOOT_SECTOR_BYTES) && ReadAt(&image->io, sectors * BOOT_SECTOR_BYTES, backup, sizeof(backup)) &&
         !memcmp(boot, backup, sizeof(boot));
+}
+
+int NTFSLogImageCheckRecovery(const struct NTFSLogImage *image)
+{
+    uint8_t *buffer = malloc(CHECK_BUFFER_BYTES);
+    int ok = buffer ? CheckRecoveredRecords(image, buffer) : 0;
+
+    free(buffer);
+    return ok;
 }
 
 int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image)
@@ -482,7 +458,7 @@ int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image)
     unsigned i;
     int ok = 0;
 
-    if (!buffer || !mirror_stream || !CheckRecoveredRecords(image, buffer) ||
+    if (!buffer || !mirror_stream ||
         !ReadStream(image, &image->mft, FILE_RECORD_BYTES, buffer, FILE_RECORD_BYTES) ||
         !FindData(buffer, image, mirror_stream) ||
         !StreamPlacement(image, mirror_stream, 0, mirror, 4 * FILE_RECORD_BYTES) ||
@@ -508,7 +484,7 @@ int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image)
             left -= part;
         }
     }
-    ok = fflush(image->file) == 0;
+    ok = 1;
 done:
     free(mirror_stream);
     free(buffer);

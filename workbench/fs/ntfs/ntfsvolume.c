@@ -197,9 +197,24 @@ static int CountLogRedo(void *context, const struct NTFSLogTarget *target,
     return 1;
 }
 
+static int ReadImage(void *context, uint64_t offset, void *data, uint32_t bytes)
+{
+    FILE *file = context;
+
+#ifdef __AROS__
+    if (fseeko64(file, offset, SEEK_SET) != 0)
+#else
+    if (fseeko(file, offset, SEEK_SET) != 0)
+#endif
+        return 0;
+    return fread(data, 1, bytes, file) == bytes;
+}
+
 static int InspectImageLog(FILE *file)
 {
-    struct NTFSLogImage *image = NTFSOpenLogImage(file);
+    struct stat file_info;
+    struct NTFSImageIO io;
+    struct NTFSLogImage *image;
     const struct NTFSLogSource *source;
     struct NTFSLogWalk *walk;
     struct NTFSLogAnalysis analysis;
@@ -209,6 +224,10 @@ static int InspectImageLog(FILE *file)
     enum NTFSLogState state;
     int ok = 0;
 
+    if (fstat(fileno(file), &file_info) != 0 || file_info.st_size < 0)
+        return 0;
+    io = (struct NTFSImageIO){ .volume = { file, file_info.st_size, ReadImage } };
+    image = NTFSOpenLogImage(&io);
     if (!image) {
         fputs("Could not locate the native NTFS log in this image\n", stderr);
         return 0;
@@ -292,6 +311,9 @@ static int RecoverImage(const char *source, const char *path)
     char *directory = NULL, *temporary = NULL;
     FILE *in = NULL, *out = NULL;
     struct stat original, after;
+    struct NTFSImageIO io;
+    uint64_t applied[2];
+    int hibernated = 0;
     int ok = 0, reserved = 0;
 
     in = fopen(source, "rb");
@@ -314,8 +336,10 @@ static int RecoverImage(const char *source, const char *path)
         fputs("Could not make a stable copy of the source NTFS image\n", stderr);
         goto done;
     }
-    if (!NTFSRecoverLogImage(out)) {
-        fputs("Could not recover the native NTFS log on the image copy\n", stderr);
+    io = (struct NTFSImageIO){ .volume = { out, original.st_size, ReadImage }, .write = WriteImage };
+    if (!NTFSRecoverLogImage(&io, applied, &hibernated) || fflush(out) != 0) {
+        fputs(hibernated ? "Recovery is unavailable for images containing hiberfil.sys\n" :
+              "Could not recover the native NTFS log on the image copy\n", stderr);
         goto done;
     }
 #ifndef __AROS__
@@ -330,6 +354,9 @@ static int RecoverImage(const char *source, const char *path)
         ok = PublishImage(temporary, path);
     else
         perror(path);
+    if (ok)
+        printf("Applied %" PRIu64 " redo and %" PRIu64 " undo records to the image copy\n",
+               applied[0], applied[1]);
 done:
     if (out)
         fclose(out);

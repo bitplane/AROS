@@ -298,6 +298,7 @@ struct FSData {
     UQUAD			total_sectors;
     UQUAD			used_sectors;
     struct NTFSCompressionCache *compressed;
+    struct NTFSLogReplay        *native_replay;
 };
 
 struct Globals {
