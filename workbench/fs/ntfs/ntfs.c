@@ -5612,6 +5612,10 @@ IPTR ReadMFTAttribData(struct NTFSMFTAttr *at, struct MFTAttr *attrentry, UBYTE 
         return ~0;
     }
 
+    /* An encrypted stream requires EFS decryption before exposing its bytes. */
+    if (AROS_LE2WORD(attrentry->attrflags) & FLAG_ENCRYPTED)
+        return ERROR_READ_PROTECTED;
+
     if (attrentry->residentflag == ATTR_RESIDENT_FORM) {
         ULONG value_offset = AROS_LE2WORD(attrentry->data.resident.value_offset);
         ULONG value_length = AROS_LE2LONG(attrentry->data.resident.value_length);
