@@ -444,7 +444,7 @@ int main(int argc, char **argv)
               "       NTFSVolume format NEW_IMAGE LABEL [SIZE_MIB [START_SECTOR]]\n"
               "START_SECTOR binds the journal to its destination partition in 512-byte sectors (default 0).\n"
               "Recover takes an offline raw NTFS 3.1 volume image with an LFS 1.1 or 2.0 log.\n"
-              "Stage-overwrite requires an erased log and writes a pending resident-data update.\n"
+              "Stage-overwrite requires a clean log and writes a pending resident-data update.\n"
               "Use recover to apply the staged update. An ntfs-3g mount may discard it.\n",
               stderr);
         return 20;
