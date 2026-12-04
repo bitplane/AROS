@@ -1391,8 +1391,8 @@ static LONG ReadWriteIndexKey(struct ExtFileLock *lock, struct NTFSMFTEntry *ent
     return ReadWriteIndexBlock(volume, directory, vcn, scratch, index, image);
 }
 
-/* The DOS name can sort into a different index block from the long name.
- * Data and date updates leave the MFT bitmap journal slot available.
+/* If both names share a block, return the alias in the caller's buffer.
+ * Otherwise stage its block separately, using the unused MFT bitmap slot.
  */
 static LONG ReadAliasIndexKey(struct FSData *volume, const struct WriteIndex *long_index,
                               const UBYTE *name, ULONG size, UQUAD reference,
@@ -4449,24 +4449,26 @@ done:
     return err;
 }
 
-/* Only free streams whose allocations this write profile knows how to release. */
-static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL directory,
-                                      const struct MFTAttr **data, ULONG *name_size,
-                                      const UBYTE *alias)
+/* Namespace and metadata writers recognise these streams in a base record.
+ * For multiple names, selected is the visible value validated by FindTimestamp.
+ */
+static const UBYTE *GetSupportedEntryName(struct NTFSMFTEntry *entry, BOOL directory,
+                                         const struct MFTAttr **data, ULONG *name_size,
+                                         const UBYTE *selected)
 {
     const struct MFTRecordEntry *record = (const struct MFTRecordEntry *)entry->buf;
     struct NTFSMFTAttr at;
     const struct MFTAttr *protection, *metadata, *index = NULL, *bitmap = NULL;
     const UBYTE *name = NULL;
     UBYTE *pos, *end;
-    ULONG streams = 0;
-    BOOL have_alias = !alias;
+    ULONG streams = 0, names = 0;
+    UWORD links = AROS_LE2WORD(record->link_count);
 
     if (!ValidateMFTRecord((struct MFTRecordEntry *)entry->buf, entry->data->mft_size << SECTORSIZE_SHIFT) ||
         AROS_LE2WORD(record->flags) != (FILERECORD_SEGMENT_IN_USE |
                                       (directory ? FILERECORD_NAME_INDEX_PRESENT : 0)) ||
         !entry->indexed_sequence || entry->indexed_sequence != AROS_LE2WORD(record->sequence_number) ||
-        AROS_LE2WORD(record->link_count) != (alias ? 2 : 1) || NTFSGet64(entry->buf + 32))
+        (!selected && links != 1) || NTFSGet64(entry->buf + 32))
         return NULL;
 
     protection = ProtectionAttribute(entry);
@@ -4485,7 +4487,7 @@ static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL director
         ULONG type = AROS_LE2LONG(attr->type), value_length;
 
         if (type == 0xffffffffUL)
-            return streams == 3 && have_alias ? name : NULL;
+            return streams == 3 && names == links ? name : NULL;
         if (!NTFSAttributeFits(&at, attr))
             return NULL;
         if (attr->attrflags && !(directory && type == AT_INDEX_ROOT &&
@@ -4513,12 +4515,12 @@ static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL director
                 value = pos + AROS_LE2WORD(attr->data.resident.value_offset);
                 if (!value[64] || value[65] > 3 || value_length != NTFS_FILE_NAME_FIXED + 2u * value[64])
                     return NULL;
-                if (value == alias && value[65] == 2) {
-                    have_alias = TRUE;
+                ++names;
+                if (selected && value != selected) {
                     pos += AROS_LE2LONG(attr->length);
                     continue;
                 }
-                if (name || value[65] == 2 || (alias && value[65] != 1))
+                if (name || value[65] == 2)
                     return NULL;
                 name = value;
                 *name_size = value_length;
@@ -4640,7 +4642,8 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         name = entry->buf + fields.name;
         name_size = fields.name_size;
     } else {
-        name = GetSimpleEntryName(entry, directory, &data, &name_size, alias);
+        name = GetSupportedEntryName(entry, directory, &data, &name_size,
+                                     alias ? entry->buf + fields.name : NULL);
         if (!name || (!directory && !data))
             return ERROR_NOT_IMPLEMENTED;
     }
@@ -4813,7 +4816,7 @@ static LONG CheckMoveAncestry(struct FSData *volume, UQUAD source, UQUAD parent_
             return ERROR_OBJECT_WRONG_TYPE;
         err = InitMFTEntry(&entry, parent);
         if (!err)
-            name = GetSimpleEntryName(&entry, TRUE, &data, &name_size, NULL);
+            name = GetSupportedEntryName(&entry, TRUE, &data, &name_size, NULL);
         if (name)
             parent_reference = NTFSGet64(name);
         FreeMFTAttrib(&entry.attr);
@@ -4896,7 +4899,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         old_key_size = fields.name_size;
         name_attr = NameAttributeAtValue(entry->buf, fields.name);
     } else {
-        old_name = GetSimpleEntryName(entry, directory, &data, &old_key_size, NULL);
+        old_name = GetSupportedEntryName(entry, directory, &data, &old_key_size, NULL);
         name_attr = JournalAttribute(entry, AT_FILENAME, "");
     }
     if (!old_name || !name_attr || AROS_LE2WORD(name_attr->data.resident.value_offset) != 24)
@@ -5059,19 +5062,39 @@ done:
     return err;
 }
 
+static LONG FindMetadataName(struct ExtFileLock *lock, struct NTFSMFTEntry *entry,
+                             BOOL directory, const struct MFTAttr **data, struct TimestampFields *fields)
+{
+    const UBYTE *name, *selected = NULL;
+
+    if (!directory && NTFSGet16(entry->buf + 18) > 1) {
+        LONG err = FindTimestamp(lock, TRUE, fields);
+
+        if (err)
+            return err;
+        selected = entry->buf + fields->name;
+    }
+    name = GetSupportedEntryName(entry, directory, data, &fields->name_size, selected);
+    if (!name)
+        return ERROR_NOT_IMPLEMENTED;
+    fields->name = name - entry->buf;
+    return 0;
+}
+
 LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
 {
     struct FSData *volume = lock->data;
     struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;
-    struct JournalImages images[2] = {0};
+    struct JournalImages images[3] = {0};
+    struct TimestampFields fields = {0};
     struct JournalImages *file_page = &images[JOURNAL_MFT];
-    struct WriteIndex parent;
+    struct WriteIndex parent, alias_index = {0};
     const struct MFTAttr *unnamed = NULL, *saved, *standard, *position;
     const UBYTE *name;
-    UBYTE *storage, *record, *target, *key, *info, *attr;
-    UQUAD sector, id;
-    ULONG bytes, name_size, attributes, mask = 1u << JOURNAL_MFT;
-    BOOL directory = (lock->gl->attr & ATTR_DIRECTORY) != 0, key_changed;
+    UBYTE *storage, *record, *target, *key, *info, *attr, *alias_key = NULL, *alias_storage = NULL;
+    UQUAD sector, id, reference;
+    ULONG bytes, attributes, mask = 1u << JOURNAL_MFT;
+    BOOL directory = (lock->gl->attr & ATTR_DIRECTORY) != 0, key_changed, alias_changed = FALSE;
     LONG err;
 
     if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS)
@@ -5080,9 +5103,10 @@ LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
         return ERROR_OBJECT_WRONG_TYPE;
     if (lock->gl->protection == protection)
         return 0;
-    name = GetSimpleEntryName(entry, directory, &unnamed, &name_size, NULL);
-    if (!name)
-        return ERROR_NOT_IMPLEMENTED;
+    err = FindMetadataName(lock, entry, directory, &unnamed, &fields);
+    if (err)
+        return err;
+    name = entry->buf + fields.name;
     standard = JournalAttribute(entry, AT_STANDARD_INFORMATION, "");
     if (!standard || AROS_LE2LONG(standard->data.resident.value_length) <
                      STDINFO_FILE_ATTRIBUTES + sizeof(ULONG))
@@ -5092,6 +5116,7 @@ LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
     if (!position)
         return ERROR_NOT_IMPLEMENTED;
     id = entry->mftrec_no;
+    reference = ((UQUAD)entry->indexed_sequence << 48) | id;
     sector = JournalMFTRecordSector(volume, id);
     file_page->sector = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
     file_page->kind = JOURNAL_MFT;
@@ -5116,9 +5141,15 @@ LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
     err = ERROR_OBJECT_WRONG_TYPE;
     if (parent.reference != NTFSGet64(name))
         goto done;
-    key = IndexFileName(parent.header, name, name_size, ((UQUAD)entry->indexed_sequence << 48) | id);
+    key = IndexFileName(parent.header, name, fields.name_size, reference);
     if (!key)
         goto done;
+    if (fields.alias_size) {
+        err = ReadAliasIndexKey(volume, &parent, entry->buf + fields.alias, fields.alias_size,
+                                reference, &alias_index, &images[JOURNAL_MFT_BITMAP], &alias_storage, &alias_key);
+        if (err)
+            goto done;
+    }
     err = ERROR_UNKNOWN;
     if (AccessJournalBlock(volume, FALSE, file_page->sector, file_page->before))
         goto done;
@@ -5137,6 +5168,14 @@ LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
     key_changed = (NTFSGet32(key + 56) & ATTR_READ_ONLY) != attributes;
     if (key_changed)
         NTFSPut32(key + 56, (NTFSGet32(key + 56) & ~ATTR_READ_ONLY) | attributes);
+    if (alias_key) {
+        UBYTE *alias = record + fields.alias + 56;
+
+        NTFSPut32(alias, (NTFSGet32(alias) & ~ATTR_READ_ONLY) | attributes);
+        alias_changed = (NTFSGet32(alias_key + 56) & ATTR_READ_ONLY) != attributes;
+        if (alias_changed)
+            NTFSPut32(alias_key + 56, (NTFSGet32(alias_key + 56) & ~ATTR_READ_ONLY) | attributes);
+    }
     if (saved) {
         attr = record + ((const UBYTE *)saved - entry->buf);
         NTFSPut32(attr + AROS_LE2WORD(saved->data.resident.value_offset), protection);
@@ -5169,20 +5208,32 @@ LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
     err = NTFSRestoreRecord(record, bytes, "FILE");
     if (err)
         goto done;
-    if (key_changed) {
+    if (key_changed || (alias_changed && !alias_storage)) {
         err = StoreWriteIndex(&parent, images, NTFSGet32(parent.header + 4), &mask);
+        if (err)
+            goto done;
+    }
+    if (alias_changed && alias_storage) {
+        err = StoreWriteIndex(&alias_index, images, NTFSGet32(alias_index.header + 4), &mask);
         if (err)
             goto done;
     }
     err = CommitJournal(volume, images, mask);
     if (!err) {
-        lock->gl->attr = (lock->gl->attr & ~ATTR_READ_ONLY) | attributes;
-        lock->gl->protection = protection;
+        struct GlobalLock *peer;
+
+        ForeachNode(&volume->info->locks, peer) {
+            if (peer->first_cluster == lock->gl->first_cluster) {
+                peer->attr = (peer->attr & ~ATTR_READ_ONLY) | attributes;
+                peer->protection = protection;
+            }
+        }
         RefreshTimestampLocks(entry, record, bytes, FALSE);
         SendNotifyForDate(lock);
     }
 
 done:
+    FreeVec(alias_storage);
     FreeVec(storage);
     return err;
 }
@@ -5191,12 +5242,13 @@ LONG SetJournalMetadata(struct ExtFileLock *lock, const UBYTE *comment, ULONG le
 {
     struct FSData *volume = lock->data;
     struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;
+    struct TimestampFields fields = {0};
     struct JournalImages images[1] = {{ .kind = JOURNAL_MFT }};
     const struct MFTAttr *unnamed = NULL, *metadata, *at;
     const UBYTE *previous = NULL;
     UBYTE *storage, *record, *target, *attr;
     ULONG components = sizeof(DOS_METADATA_STREAM) - 1;
-    ULONG bytes, offset, used, name_size, retained_owner = 0, retained_length = 0;
+    ULONG bytes, offset, used, retained_owner = 0, retained_length = 0;
     ULONG old_bytes = 0, new_bytes = 0;
     UWORD instance;
     UQUAD sector, home;
@@ -5211,8 +5263,9 @@ LONG SetJournalMetadata(struct ExtFileLock *lock, const UBYTE *comment, ULONG le
         return ERROR_COMMENT_TOO_BIG;
     if (comment && memchr(comment, 0, length))
         return ERROR_INVALID_COMPONENT_NAME;
-    if (!GetSimpleEntryName(entry, directory, &unnamed, &name_size, NULL))
-        return ERROR_NOT_IMPLEMENTED;
+    err = FindMetadataName(lock, entry, directory, &unnamed, &fields);
+    if (err)
+        return err;
 
     metadata = MetadataAttribute(entry);
     if (metadata) {
