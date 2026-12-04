@@ -1778,6 +1778,8 @@ struct VolumeBitmap {
     struct JournalImages *images;
     UBYTE *read_buffer;
     UQUAD read_sector;
+    struct JournalRelease *releases;
+    ULONG release_count;
     ULONG changed_pages;
 };
 
@@ -1918,6 +1920,7 @@ static void ReleaseVolumeBitmap(struct VolumeBitmap *bitmap)
 
     for (i = JOURNAL_PAGES; i < JOURNAL_PAGES + bitmap->changed_pages; ++i)
         FreeVec(bitmap->images[i].before);
+    FreeVec(bitmap->releases);
     FreeVec(bitmap->read_buffer);
 }
 
@@ -1951,6 +1954,64 @@ static LONG CheckFileRun(struct VolumeBitmap *bitmap, const struct DataRun *run)
         while (first < last)
             if (!ClusterAllocated(before, first++))
                 return ERROR_OBJECT_WRONG_TYPE;
+    }
+    return 0;
+}
+
+static LONG ReleaseFileRun(struct VolumeBitmap *bitmap, UQUAD first, UQUAD length)
+{
+    UQUAD end = first + length;
+    ULONG pos;
+    struct JournalRelease *runs;
+    LONG err;
+
+    if (bitmap->volume->journal_units != NTFS_JOURNAL_UNITS ||
+        bitmap->volume->total_sectors < NTFS_BITMAP_IMAGE_MIB * (1024ULL * 1024 >> SECTORSIZE_SHIFT)) {
+        for (; first < end; ++first) {
+            err = ChangeVolumeCluster(bitmap, first, FALSE);
+            if (err)
+                return err;
+        }
+        return 0;
+    }
+
+    if (end > UINT32_MAX)
+        return ERROR_OBJECT_TOO_LARGE;
+    err = CheckFileRun(bitmap, &(struct DataRun){first, length});
+    if (err)
+        return err;
+    if (!bitmap->releases) {
+        bitmap->releases = AllocVec(JOURNAL_RELEASE_LIMIT * sizeof(*bitmap->releases), MEMF_ANY);
+        if (!bitmap->releases)
+            return ERROR_NO_FREE_STORE;
+    }
+    runs = bitmap->releases;
+    for (pos = 0; pos < bitmap->release_count &&
+            (UQUAD)runs[pos].first + runs[pos].count < first; ++pos)
+        ;
+    if (pos < bitmap->release_count && runs[pos].first < end) {
+        UQUAD stop = (UQUAD)runs[pos].first + runs[pos].count;
+
+        if (stop != first)
+            return ERROR_OBJECT_WRONG_TYPE;
+        if (pos + 1 < bitmap->release_count && runs[pos + 1].first < end)
+            return ERROR_OBJECT_WRONG_TYPE;
+        runs[pos].count += length;
+        if (pos + 1 < bitmap->release_count && runs[pos + 1].first == end) {
+            runs[pos].count += runs[pos + 1].count;
+            --bitmap->release_count;
+            memmove(runs + pos + 1, runs + pos + 2,
+                    (bitmap->release_count - pos - 1) * sizeof(*runs));
+        }
+    } else if (pos < bitmap->release_count && runs[pos].first == end) {
+        runs[pos].first = first;
+        runs[pos].count += length;
+    } else {
+        if (bitmap->release_count == JOURNAL_RELEASE_LIMIT)
+            return ERROR_NOT_IMPLEMENTED;
+        memmove(runs + pos + 1, runs + pos, (bitmap->release_count - pos) * sizeof(*runs));
+        runs[pos] = (struct JournalRelease){first, length};
+        ++bitmap->release_count;
     }
     return 0;
 }
@@ -1996,9 +2057,14 @@ static LONG PlanFileClusters(struct VolumeBitmap *bitmap, struct DataPlan *plan,
                 continue;
             }
         }
-        if (vcn >= clusters && !original) {
+        if (vcn >= clusters) {
             if (run_end <= vcn)
                 return ERROR_OBJECT_WRONG_TYPE;
+            if (original) {
+                err = ReleaseFileRun(bitmap, original, run_end - vcn);
+                if (err)
+                    return err;
+            }
             vcn = run_end;
             continue;
         }
@@ -2040,7 +2106,7 @@ static LONG PlanFileClusters(struct VolumeBitmap *bitmap, struct DataPlan *plan,
                 return ERROR_NOT_IMPLEMENTED;
         }
         if (original) {
-            err = ChangeVolumeCluster(bitmap, original, FALSE);
+            err = ReleaseFileRun(bitmap, original, 1);
             if (err)
                 return err;
         }
@@ -2305,12 +2371,10 @@ static LONG StageCompressedRange(struct VolumeBitmap *bitmap, struct DataPlan *p
                 if (!AppendDataRun(plan, lcn, count))
                     return ERROR_NOT_IMPLEMENTED;
             } else if (lcn) {
-                UQUAD current;
-                for (current = lcn; current - lcn < count; ++current) {
-                    LONG err = ChangeVolumeCluster(bitmap, current, FALSE);
-                    if (err)
-                        return err;
-                }
+                LONG err = ReleaseFileRun(bitmap, lcn, count);
+
+                if (err)
+                    return err;
             }
             first += count;
         }
@@ -2748,7 +2812,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         goto done;
 
     StageVolumeBitmap(&bitmap, &mask);
-    err = CommitJournal(volume, images, mask);
+    err = CommitJournalWithReleases(volume, images, mask, bitmap.releases, bitmap.release_count);
     if (!err) {
         mft->size = size;
         lock->gl->size = size;
@@ -4616,12 +4680,10 @@ static LONG ReleaseNamedDataStreams(struct NTFSMFTEntry *entry, struct VolumeBit
         } else {
             for (i = 0; i < plan.old_count && !err; ++i) {
                 const struct DataRun *run = &plan.old[i];
-                UQUAD j;
 
                 if (!run->lcn)
                     continue;
-                for (j = 0; j < run->clusters && !err; ++j)
-                    err = ChangeVolumeCluster(bitmap, run->lcn + j, FALSE);
+                err = ReleaseFileRun(bitmap, run->lcn, run->clusters);
                 *sectors += run->clusters * NTFS_JOURNAL_SECTORS;
             }
         }
@@ -4817,7 +4879,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         goto done;
     }
     StageVolumeBitmap(&bitmap, &mask);
-    err = CommitJournal(volume, images, mask);
+    err = CommitJournalWithReleases(volume, images, mask, bitmap.releases, bitmap.release_count);
     if (!err) {
         if (parent.tree)
             PublishDirectoryGrowth(lock->gl->dir_cluster, parent.tree);
@@ -6675,7 +6737,7 @@ LONG ReadBootSector(struct FSData *fs_data )
         }
         ReleaseJournalReplay(fs_data, &replay);
     }
-    /* Replay any existing transaction before making a large volume read-only. */
+    /* Resolve a published transaction before enforcing the write geometry. */
     if (fs_data->journal_units == NTFS_JOURNAL_UNITS &&
         fs_data->total_sectors >= (NTFS_FORMAT_MAX_BYTES >> SECTORSIZE_SHIFT))
         fs_data->timestamps = FALSE;
