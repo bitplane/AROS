@@ -4,7 +4,7 @@ include $(SRCDIR)/config/aros.cfg
 
 USER_LDFLAGS := -static
 
-FILES := startup main disk cache packet ntfs ntfs_record ntfs_format journal ops lock direntry charset names timer notify support
+FILES := startup main disk cache packet ntfs ntfs_record ntfs_log ntfs_format journal ops lock direntry charset names timer notify support
 
 DISABLEDFILES :=   file   
 
@@ -17,7 +17,7 @@ DISABLEDFILES :=   file
 
 USER_LDFLAGS :=
 
-VOLUME_FILES := ntfsvolume ntfs_check ntfs_format ntfs_record
+VOLUME_FILES := ntfsvolume ntfs_check ntfs_format ntfs_record ntfs_log
 
 %build_prog mmake=workbench-fs-ntfs-volume \
     progname=NTFSVolume targetdir=$(AROSDIR)/Storage files="$(VOLUME_FILES)" \
