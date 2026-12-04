@@ -77,6 +77,20 @@ static int WriteAt(const struct NTFSFormatOutput *out, uint64_t offset, const vo
     return out->write(out->context, offset, data, size);
 }
 
+static int ClearRange(const struct NTFSFormatOutput *out, uint64_t offset, uint64_t bytes)
+{
+    memset(out->buffer, 0, UPCASE_BYTES);
+    while (bytes) {
+        uint32_t size = bytes < UPCASE_BYTES ? bytes : UPCASE_BYTES;
+
+        if (!WriteAt(out, offset, out->buffer, size))
+            return 0;
+        offset += size;
+        bytes -= size;
+    }
+    return 1;
+}
+
 static void UTF16(uint8_t *out, const char *name)
 {
     while (*name) {
@@ -531,9 +545,9 @@ static int WriteSystemStreams(const struct NTFSFormatOutput *out, const struct L
             !WriteAt(out, offset + SDS_MIRROR, descriptor, sizeof(descriptor)))
             return 0;
     }
-    memset(buffer, 0, layout->records / 8);
+    memset(buffer, 0, IMAGE_CLUSTER);
     buffer[0] = buffer[1] = 255;
-    if (!WriteAt(out, MFT_BITMAP_LCN * IMAGE_CLUSTER, buffer, layout->records / 8) ||
+    if (!WriteAt(out, MFT_BITMAP_LCN * IMAGE_CLUSTER, buffer, IMAGE_CLUSTER) ||
         !WriteAttributeDefinitions(out, layout, buffer) || !WriteRoot(out, layout, buffer))
         return 0;
 
@@ -661,18 +675,16 @@ int FormatNTFS(const struct NTFSFormatOutput *out, uint64_t bytes, const char *l
     if (!WriteAt(out, 0, buffer, IMAGE_CLUSTER) || !out->flush(out->context))
         return 0;
     if (out->extend) {
-        if (!out->extend(out->context, end))
+        uint32_t bitmap_padding = ClustersFor(layout.bitmap_size) * IMAGE_CLUSTER - layout.bitmap_size;
+
+        if (!out->extend(out->context, end) ||
+            !ClearRange(out, IMAGE_CLUSTER, IMAGE_CLUSTER) ||
+            !ClearRange(out, (uint64_t)layout.bitmap * IMAGE_CLUSTER + layout.bitmap_size, bitmap_padding) ||
+            !ClearRange(out, (uint64_t)layout.secure * IMAGE_CLUSTER, ClustersFor(SDS_BYTES) * IMAGE_CLUSTER) ||
+            !ClearRange(out, bytes - IMAGE_CLUSTER, end - bytes + IMAGE_CLUSTER))
             return 0;
-    } else {
-        uint64_t offset;
-
-        for (offset = IMAGE_CLUSTER; offset < end;) {
-            uint32_t size = end - offset < UPCASE_BYTES ? end - offset : UPCASE_BYTES;
-
-            if (!WriteAt(out, offset, buffer, size))
-                return 0;
-            offset += size;
-        }
+    } else if (!ClearRange(out, IMAGE_CLUSTER, end - IMAGE_CLUSTER)) {
+        return 0;
     }
     return WriteRecords(out, &layout, label) && WriteSystemStreams(out, &layout, buffer) &&
         WriteBoot(out, &layout, buffer, partition_start);
