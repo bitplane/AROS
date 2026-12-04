@@ -307,14 +307,8 @@ static int SameSource(const struct stat *original, const struct stat *after)
         original->st_ctime == after->st_ctime;
 }
 
-struct StagedWrite {
-    uint64_t record;
-    unsigned offset;
-    unsigned bytes;
-    uint8_t data[1024];
-};
-
-static int EditImage(const char *source, const char *path, const struct StagedWrite *change)
+static int EditImage(const char *source, const char *path, const struct NTFSStagedWrite *changes,
+                     unsigned count)
 {
     char *directory = NULL, *temporary = NULL;
     FILE *in = NULL, *out = NULL;
@@ -345,12 +339,12 @@ static int EditImage(const char *source, const char *path, const struct StagedWr
         goto done;
     }
     io = (struct NTFSImageIO){ .volume = { out, original.st_size, ReadImage }, .write = WriteImage };
-    if (change)
-        edited = NTFSStageResidentWrite(&io, change->record, change->offset, change->data, change->bytes);
+    if (count)
+        edited = NTFSStageResidentWrites(&io, changes, count);
     else
         edited = NTFSRecoverLogImage(&io, applied, &hibernated);
     if (!edited || fflush(out) != 0) {
-        fputs(change ? "Could not stage the native NTFS write on the image copy\n" :
+        fputs(count ? "Could not stage the native NTFS transaction on the image copy\n" :
               hibernated ? "Recovery is unavailable for images containing hiberfil.sys\n" :
               "Could not recover the native NTFS log on the image copy\n", stderr);
         goto done;
@@ -367,9 +361,11 @@ static int EditImage(const char *source, const char *path, const struct StagedWr
         ok = PublishImage(temporary, path);
     else
         perror(path);
-    if (ok && change)
+    if (ok && count == 1)
         puts("Staged one NTFS overwrite in the native log for replay");
-    if (ok && !change)
+    else if (ok && count)
+        printf("Staged %u NTFS overwrites in one native transaction\n", count);
+    if (ok && !count)
         printf("Applied %" PRIu64 " redo and %" PRIu64 " undo records to the image copy\n",
                applied[0], applied[1]);
 done:
@@ -386,41 +382,63 @@ done:
     return ok;
 }
 
-static int StageImage(const char *source, const char *path, const char *record, const char *offset,
-                      const char *payload)
+static int ReadStagedWrite(struct NTFSStagedWrite *change, const char *record, const char *offset,
+                           const char *payload)
 {
-    struct StagedWrite change;
     unsigned long start;
     FILE *data;
     char *end;
     int ok;
 
     errno = 0;
-    change.record = strtoull(record, &end, 10);
-    if (errno || !*record || *end || change.record > UINT32_MAX || strspn(record, "0123456789") != strlen(record)) {
+    change->record = strtoull(record, &end, 10);
+    if (errno || !*record || *end || change->record > UINT32_MAX || strspn(record, "0123456789") != strlen(record)) {
         fputs("RECORD must be an unsigned 32-bit record number\n", stderr);
         return 0;
     }
+    errno = 0;
     start = strtoul(offset, &end, 10);
-    if (errno || !*offset || *end || start >= sizeof(change.data) || strspn(offset, "0123456789") != strlen(offset)) {
-        fprintf(stderr, "OFFSET must be between 0 and %u bytes\n", (unsigned)sizeof(change.data) - 1);
+    if (errno || !*offset || *end || start >= sizeof(change->data) || strspn(offset, "0123456789") != strlen(offset)) {
+        fprintf(stderr, "OFFSET must be between 0 and %u bytes\n", (unsigned)sizeof(change->data) - 1);
         return 0;
     }
-    change.offset = start;
+    change->offset = start;
     data = fopen(payload, "rb");
     if (!data) {
         perror(payload);
         return 0;
     }
-    change.bytes = fread(change.data, 1, sizeof(change.data), data);
-    ok = change.bytes && fgetc(data) == EOF && !ferror(data);
+    change->bytes = fread(change->data, 1, sizeof(change->data), data);
+    ok = change->bytes && fgetc(data) == EOF && !ferror(data);
     if (fclose(data) != 0)
         ok = 0;
     if (!ok) {
-        fprintf(stderr, "DATAFILE must contain 1 to %u bytes and be readable\n", (unsigned)sizeof(change.data));
+        fprintf(stderr, "DATAFILE must contain 1 to %u bytes and be readable\n", (unsigned)sizeof(change->data));
         return 0;
     }
-    return EditImage(source, path, &change);
+    return 1;
+}
+
+static int StageImage(const char *source, const char *path, unsigned count, char *const *args)
+{
+    struct NTFSStagedWrite *changes;
+    unsigned i;
+    int ok = 0;
+
+    if (count > NTFS_STAGE_MAX_WRITES) {
+        fprintf(stderr, "Stage-overwrite accepts up to %u records at once\n", NTFS_STAGE_MAX_WRITES);
+        return 0;
+    }
+    changes = malloc(count * sizeof(*changes));
+    if (!changes)
+        return 0;
+    for (i = 0; i < count; ++i)
+        if (!ReadStagedWrite(&changes[i], args[3 * i], args[3 * i + 1], args[3 * i + 2]))
+            goto done;
+    ok = EditImage(source, path, changes, count);
+done:
+    free(changes);
+    return ok;
 }
 
 int main(int argc, char **argv)
@@ -429,9 +447,9 @@ int main(int argc, char **argv)
     int ok;
 
     if (argc == 4 && !strcmp(argv[1], "recover"))
-        return EditImage(argv[2], argv[3], NULL) ? 0 : 20;
-    if (argc == 7 && !strcmp(argv[1], "stage-overwrite"))
-        return StageImage(argv[2], argv[3], argv[4], argv[5], argv[6]) ? 0 : 20;
+        return EditImage(argv[2], argv[3], NULL, 0) ? 0 : 20;
+    if (argc >= 7 && (argc - 4) % 3 == 0 && !strcmp(argv[1], "stage-overwrite"))
+        return StageImage(argv[2], argv[3], (argc - 4) / 3, argv + 4) ? 0 : 20;
 
     if (argc >= 4 && argc <= 6 && !strcmp(argv[1], "format"))
         return CreateImage(argv[2], argv[3], argc >= 5 ? argv[4] : "64", argc == 6 ? argv[5] : "0") ? 0 : 20;
@@ -440,12 +458,12 @@ int main(int argc, char **argv)
         fputs("Usage: NTFSVolume check IMAGE\n"
               "       NTFSVolume log IMAGE\n"
               "       NTFSVolume recover IMAGE NEW_IMAGE\n"
-              "       NTFSVolume stage-overwrite IMAGE NEW_IMAGE RECORD OFFSET DATAFILE\n"
+              "       NTFSVolume stage-overwrite IMAGE NEW_IMAGE RECORD OFFSET DATAFILE [RECORD OFFSET DATAFILE ...]\n"
               "       NTFSVolume format NEW_IMAGE LABEL [SIZE_MIB [START_SECTOR]]\n"
               "START_SECTOR binds the journal to its destination partition in 512-byte sectors (default 0).\n"
               "Recover takes an offline raw NTFS 3.1 volume image with an LFS 1.1 or 2.0 log.\n"
-              "Stage-overwrite requires a clean log and writes a pending resident-data update.\n"
-              "Use recover to apply the staged update. An ntfs-3g mount may discard it.\n",
+              "Stage-overwrite requires a clean log and writes one transaction for distinct resident records.\n"
+              "Use recover to apply the staged transaction. An ntfs-3g mount may discard it.\n",
               stderr);
         return 20;
     }
