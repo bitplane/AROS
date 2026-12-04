@@ -6507,7 +6507,9 @@ LONG ReadBootSector(struct FSData *fs_data )
         return err;
     fs_data->total_sectors = partition_sectors;
     fs_data->sectorsize = bsize;
-    fs_data->overwrite = MountControlIs("overwrite") && ProbeWriteMedia(fs_data);
+    fs_data->native_logging = MountControlIs("native-log");
+    fs_data->overwrite = (fs_data->native_logging || MountControlIs("overwrite")) &&
+        ProbeWriteMedia(fs_data);
     fs_data->utf8_names = MountControlIs("utf8");
     {
         struct DosEnvec *env = BADDR(glob->fssm->fssm_Environ);
@@ -6755,7 +6757,8 @@ LONG ReadBootSector(struct FSData *fs_data )
         fs_data->total_sectors >= (NTFS_FORMAT_MAX_BYTES >> SECTORSIZE_SHIFT))
         fs_data->timestamps = FALSE;
     ReadVolumeUsage(fs_data);
-    fs_data->overwrite = clean_volume && !hibernation_file && CheckWriteMedia(fs_data);
+    fs_data->overwrite = clean_volume && !hibernation_file && CheckWriteMedia(fs_data) &&
+        (!fs_data->native_logging || (known_change && partition_sectors == fs_data->total_sectors + 1));
     bug("[NTFS] %s: successfully detected NTFS Filesystem.\n", __func__);
 
     FreeMem(boot, bsize);

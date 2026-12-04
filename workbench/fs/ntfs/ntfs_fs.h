@@ -271,6 +271,7 @@ struct FSData {
     ULONG                       journal_units;
     BOOL                        timestamps;
     BOOL                        utf8_names;
+    BOOL                        native_logging;
     BOOL                        journal_failed;
 
     ULONG			sectorsize;

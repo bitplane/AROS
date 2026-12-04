@@ -11,10 +11,7 @@
 #include "ntfs_log_patch.h"
 #include "ntfs_record.h"
 
-#if defined(NTFS_VOLUME_TOOL) || !defined(__AROS__)
-#define NTFS_STAGE_WRITE
 #include "ntfs_log_write.h"
-#endif
 
 #define BOOT_SECTOR_BYTES 512u
 #define FILE_RECORD_BYTES 1024u
@@ -577,7 +574,6 @@ static int HibernationFile(const uint8_t *name, unsigned size)
 
 struct LogLSNScan;
 
-#ifdef NTFS_STAGE_WRITE
 struct LogLSNScan {
     struct DataStream stream;
     uint8_t page[NTFS_WRITE_LOG_PAGE];
@@ -616,7 +612,6 @@ static int CheckIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *s
     return 1;
 }
 
-#endif
 
 static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buffer,
                                  struct LogLSNScan *scan)
@@ -641,24 +636,19 @@ static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buff
             int volume = at + i == 3 * FILE_RECORD_BYTES;
 
             if (!(NTFSGet16(record + 22) & NTFS_RECORD_IN_USE) && !volume) {
-#ifdef NTFS_STAGE_WRITE
                 if (scan && NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") == NTFS_RECORD_OK)
                     IncludeLSN(scan, record);
-#endif
                 continue;
             }
             if (NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") != NTFS_RECORD_OK ||
                 !FileBounds(record, &first, &used))
                 return 0;
-#ifdef NTFS_STAGE_WRITE
             if (scan)
                 IncludeLSN(scan, record);
-#endif
             for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
                 const uint8_t *attr = record + pos, *value;
                 unsigned bytes, type = NTFSGet32(attr);
 
-#ifdef NTFS_STAGE_WRITE
                 if (scan && type == ATTRIBUTE_INDEX_ALLOCATION &&
                     !CheckIndexLSNs(image, scan, attr, size))
                     return 0;
@@ -667,7 +657,6 @@ static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buff
                     if (!value || bytes < 16 || NTFSGet32(value + 8) != sizeof(scan->page))
                         return 0;
                 }
-#endif
                 if (type != ATTRIBUTE_NAME && !(volume && type == ATTRIBUTE_VOLUME_INFO))
                     continue;
                 value = ResidentValue(attr, size, &bytes);
@@ -879,7 +868,6 @@ int NTFSLogImageCheckRecovery(const struct NTFSLogImage *image)
     return ok;
 }
 
-#ifdef NTFS_STAGE_WRITE
 int NTFSLogImageWriteLSN(const struct NTFSLogImage *image, uint64_t *floor)
 {
     uint8_t *buffer = malloc(CHECK_BUFFER_BYTES);
@@ -909,7 +897,6 @@ done:
     return ok;
 }
 
-#endif
 
 static int WriteStream(const struct NTFSLogImage *image, const struct DataStream *stream,
                        uint64_t offset, const uint8_t *data, uint32_t bytes)
@@ -985,7 +972,6 @@ done:
     return ok;
 }
 
-#ifdef NTFS_STAGE_WRITE
 int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResidentWrite *change,
                              uint8_t *record, uint64_t id, unsigned offset, const uint8_t *data,
                              unsigned bytes)
@@ -1079,6 +1065,19 @@ static int ClearInactiveLog(const struct NTFSLogImage *image, uint64_t at)
     return ok;
 }
 
+int NTFSLogImageFlush(const struct NTFSLogImage *image)
+{
+    return image->io.flush && image->io.flush(image->io.volume.context);
+}
+
+int NTFSLogImagePublishRestarts(const struct NTFSLogImage *image, const uint8_t *restart)
+{
+    /* Keep either the old or new restart readable at every barrier. */
+    return WriteStream(image, &image->log, NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE) &&
+        NTFSLogImageFlush(image) &&
+        WriteStream(image, &image->log, 0, restart, NTFS_WRITE_LOG_PAGE) && NTFSLogImageFlush(image);
+}
+
 int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restart, uint8_t *pages,
                          unsigned count, const uint8_t *previous, int reuse)
 {
@@ -1093,6 +1092,8 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
         image->log.size < end + NTFS_WRITE_LOG_PAGE ||
         OverlapsStream(image, &image->mft, start, image->log.size) ||
         OverlapsStream(image, &image->log, image->mirror * image->geometry.cluster_bytes, 4 * FILE_RECORD_BYTES) ||
+        (image->io.flush && OverlapsStream(image, &image->mft,
+            image->mirror * image->geometry.cluster_bytes, 4 * FILE_RECORD_BYTES)) ||
         (reuse && !ClearInactiveLog(image, end)) ||
         !NTFSLogImageWrite(image, start + image->log.size - NTFS_WRITE_LOG_PAGE, previous, NTFS_WRITE_LOG_PAGE))
         return 0;
@@ -1105,9 +1106,10 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
     tails_written = NTFSLogImageWrite(image, start + 2 * NTFS_WRITE_LOG_PAGE, page, NTFS_WRITE_LOG_PAGE) &&
         NTFSLogImageWrite(image, start + 3 * NTFS_WRITE_LOG_PAGE, page, NTFS_WRITE_LOG_PAGE);
     NTFSPut64(page + 8, lsn);
-    return tails_written &&
-        NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_HOME, pages, bytes) &&
-        NTFSLogImageWrite(image, start, restart, NTFS_WRITE_LOG_PAGE) &&
+    if (!tails_written || !NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_HOME, pages, bytes))
+        return 0;
+    if (image->io.flush)
+        return NTFSLogImageFlush(image) && NTFSLogImagePublishRestarts(image, restart);
+    return NTFSLogImageWrite(image, start, restart, NTFS_WRITE_LOG_PAGE) &&
         NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE);
 }
-#endif

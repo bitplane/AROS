@@ -32,6 +32,8 @@
 #include "journal.h"
 #include "ntfs_format.h"
 #include "ntfs_log_image.h"
+#include "ntfs_log_write.h"
+#include "ntfs_record.h"
 #include "cache.h"
 #include "support.h"
 
@@ -530,6 +532,84 @@ static int ReadNativeVolume(void *context, uint64_t at, void *data, uint32_t byt
 
     return !((at | bytes) & (sector_bytes - 1)) && SameWriteMedia(volume) &&
         !TransferDisk(volume, FALSE, at >> SECTORSIZE_SHIFT, bytes >> SECTORSIZE_SHIFT, data);
+}
+
+struct NativeWrite {
+    struct FSData *volume;
+    ULONG bytes_left, calls_left;
+    BOOL attempted;
+};
+
+static int ReadForNativeWrite(void *context, uint64_t at, void *data, uint32_t bytes)
+{
+    struct NativeWrite *write = context;
+
+    /* The budget applies to preflight, before any bytes are changed.
+     * After publication the writer only rereads the pending restarts. */
+    if (!write->attempted) {
+        if (bytes > write->bytes_left || !write->calls_left)
+            return 0;
+        write->bytes_left -= bytes;
+        --write->calls_left;
+    }
+    return ReadNativeVolume(write->volume, at, data, bytes);
+}
+
+static int WriteForNativeWrite(void *context, uint64_t at, const void *data, uint32_t bytes)
+{
+    struct NativeWrite *write = context;
+    struct FSData *volume = write->volume;
+    UQUAD sector = at >> SECTORSIZE_SHIFT;
+    ULONG count = bytes >> SECTORSIZE_SHIFT;
+
+    if (((at | bytes) & ((1u << SECTORSIZE_SHIFT) - 1)) || !count ||
+        sector >= volume->total_sectors || count > volume->total_sectors - sector ||
+        !CheckWriteMedia(volume))
+        return 0;
+    write->attempted = TRUE;
+    if (TransferDisk(volume, TRUE, sector, count, (UBYTE *)data))
+        return 0;
+    Cache_RefreshSectors(volume->cache, sector, count, data);
+    return 1;
+}
+
+static int FlushForNativeWrite(void *context)
+{
+    struct NativeWrite *write = context;
+
+    return FlushJournalDevice(write->volume);
+}
+
+LONG WriteNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data, ULONG bytes)
+{
+    struct FSData *volume = mft->data;
+    struct NativeWrite write = { .volume = volume, .bytes_left = 32u * 1024 * 1024, .calls_left = 8192 };
+    const struct NTFSImageIO io = {
+        .volume = { &write, (volume->total_sectors + 1) << SECTORSIZE_SHIFT, ReadForNativeWrite },
+        .write = WriteForNativeWrite,
+        .flush = FlushForNativeWrite
+    };
+    UBYTE committed[NTFS_NATIVE_FILE_BYTES];
+
+    if (!mft->buf || offset >= NTFS_NATIVE_FILE_BYTES || bytes > NTFS_NATIVE_FILE_BYTES - offset ||
+        volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
+        return ERROR_NOT_IMPLEMENTED;
+    if (!CheckWriteMedia(volume))
+        return ERROR_DEVICE_NOT_MOUNTED;
+    if (NTFSCommitResidentWrite(&io, mft->mftrec_no, mft->indexed_sequence, offset, data, bytes, committed) &&
+        CheckWriteMedia(volume) &&
+        NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") == NTFS_RECORD_OK) {
+        memcpy(mft->buf, committed, NTFS_NATIVE_FILE_BYTES);
+        return 0;
+    }
+    if (write.attempted) {
+        /* Media may contain a published commit or a partial home write.
+         * A remount has to recover it before any further access. */
+        volume->overwrite = FALSE;
+        volume->journal_failed = TRUE;
+        return ERROR_UNKNOWN;
+    }
+    return CheckWriteMedia(volume) ? ERROR_NOT_IMPLEMENTED : ERROR_DEVICE_NOT_MOUNTED;
 }
 
 LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULONG initial_change)
