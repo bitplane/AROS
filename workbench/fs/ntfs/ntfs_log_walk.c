@@ -150,7 +150,7 @@ struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *source, const st
     uint32_t scratch_bytes;
     struct NTFSLogWalk *walk;
 
-    if (source->size < sizeof(header) || !source->read(source->context, 0, header, sizeof(header)))
+    if (!NTFSReadLogHeader(source, header))
         return NULL;
     scratch_bytes = NTFSLogScratchBytes(header);
     if (!scratch_bytes || memcmp(header, "RSTR", 4))
@@ -162,7 +162,7 @@ struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *source, const st
     walk->limits = limits;
     walk->page = malloc(scratch_bytes);
     if (!walk->page ||
-        NTFSSelectLogRestart(source, header, walk->page, scratch_bytes, &walk->restart) != 1)
+        NTFSSelectRecoveryRestart(source, header, walk->page, scratch_bytes, &walk->restart) != 1)
         goto fail;
     {
         const struct NTFSLogRestart *r = &walk->restart;
@@ -184,6 +184,9 @@ struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *source, const st
     }
     if (!IndexPages(walk) || walk->restart.checkpoint > walk->newest ||
         walk->torn_last > walk->newest)
+        goto fail;
+    if (walk->restart.replay_floor &&
+        (walk->restart.replay_floor > walk->newest || NTFSLogHasIncompleteTail(walk)))
         goto fail;
     return walk;
 

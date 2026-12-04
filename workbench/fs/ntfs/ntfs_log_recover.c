@@ -402,7 +402,7 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     if (!image || !NTFSLogImageCanRecover(image))
         goto done;
     source = NTFSLogImageSource(image);
-    if (!source->read(source->context, 0, header, sizeof(header)) || memcmp(header, "RSTR", 4))
+    if (!NTFSReadLogHeader(source, header) || memcmp(header, "RSTR", 4))
         goto done;
     if (status)
         *status = NTFS_MOUNT_REPLAY_SKIPPED;
@@ -421,7 +421,7 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
             *status = NTFS_MOUNT_REPLAY_NONE;
         goto done;
     }
-    state = NTFSInspectLog(source, header, scratch, scratch_bytes);
+    state = NTFSInspectRecoveryLog(source, header, scratch, scratch_bytes);
     free(scratch);
     if (state != NTFS_LOG_PENDING) {
         if (status && state == NTFS_LOG_CLEAN)
