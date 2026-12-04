@@ -255,10 +255,102 @@ done:
     return ok;
 }
 
+static int CopyImage(FILE *in, FILE *out, uint64_t bytes)
+{
+    const unsigned capacity = 65536;
+    void *buffer = malloc(capacity);
+    int ok = 0;
+
+    if (!buffer)
+        return 0;
+    while (bytes) {
+        unsigned part = bytes < capacity ? bytes : capacity;
+
+        if (fread(buffer, 1, part, in) != part || fwrite(buffer, 1, part, out) != part)
+            goto done;
+        bytes -= part;
+    }
+    ok = fgetc(in) == EOF && !ferror(in) && fflush(out) == 0;
+done:
+    free(buffer);
+    return ok;
+}
+
+static int SameSource(const struct stat *original, const struct stat *after)
+{
+#if defined(__linux__) && !defined(__AROS__)
+    if (original->st_mtim.tv_nsec != after->st_mtim.tv_nsec ||
+        original->st_ctim.tv_nsec != after->st_ctim.tv_nsec)
+        return 0;
+#endif
+    return original->st_size == after->st_size && original->st_mtime == after->st_mtime &&
+        original->st_ctime == after->st_ctime;
+}
+
+static int RecoverImage(const char *source, const char *path)
+{
+    char *directory = NULL, *temporary = NULL;
+    FILE *in = NULL, *out = NULL;
+    struct stat original, after;
+    int ok = 0, reserved = 0;
+
+    in = fopen(source, "rb");
+    if (!in || fstat(fileno(in), &original) != 0 || !S_ISREG(original.st_mode) || original.st_size <= 0) {
+        fprintf(stderr, "Could not open a regular NTFS volume image at %s\n", source);
+        goto done;
+    }
+    if (stat(path, &after) == 0) {
+        errno = EEXIST;
+        perror(path);
+        goto done;
+    }
+    reserved = ReserveDirectory(path, &directory, &temporary);
+    if (!reserved || !(out = fopen(temporary, "w+b"))) {
+        perror(path);
+        goto done;
+    }
+    if (!CopyImage(in, out, original.st_size) || fstat(fileno(in), &after) != 0 ||
+        !SameSource(&original, &after)) {
+        fputs("Could not make a stable copy of the source NTFS image\n", stderr);
+        goto done;
+    }
+    if (!NTFSRecoverLogImage(out)) {
+        fputs("Could not recover the native NTFS log on the image copy\n", stderr);
+        goto done;
+    }
+#ifndef __AROS__
+    if (fsync(fileno(out)) != 0) {
+        perror(path);
+        goto done;
+    }
+#endif
+    ok = fclose(out) == 0;
+    out = NULL;
+    if (ok)
+        ok = PublishImage(temporary, path);
+    else
+        perror(path);
+done:
+    if (out)
+        fclose(out);
+    if (in)
+        fclose(in);
+    if (reserved) {
+        remove(temporary);
+        rmdir(directory);
+    }
+    free(temporary);
+    free(directory);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     FILE *image;
     int ok;
+
+    if (argc == 4 && !strcmp(argv[1], "recover"))
+        return RecoverImage(argv[2], argv[3]) ? 0 : 20;
 
     if (argc >= 4 && argc <= 6 && !strcmp(argv[1], "format"))
         return CreateImage(argv[2], argv[3], argc >= 5 ? argv[4] : "64", argc == 6 ? argv[5] : "0") ? 0 : 20;
@@ -266,8 +358,10 @@ int main(int argc, char **argv)
     if (argc != 3 || (strcmp(argv[1], "check") && strcmp(argv[1], "log"))) {
         fputs("Usage: NTFSVolume check IMAGE\n"
               "       NTFSVolume log IMAGE\n"
+              "       NTFSVolume recover IMAGE NEW_IMAGE\n"
               "       NTFSVolume format NEW_IMAGE LABEL [SIZE_MIB [START_SECTOR]]\n"
-              "START_SECTOR binds the journal to its destination partition in 512-byte sectors (default 0).\n",
+              "START_SECTOR binds the journal to its destination partition in 512-byte sectors (default 0).\n"
+              "Recover takes an offline raw NTFS 3.1 volume image with an LFS 2.0 log.\n",
               stderr);
         return 20;
     }
