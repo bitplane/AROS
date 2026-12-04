@@ -234,10 +234,10 @@ static int InspectImageLog(FILE *file)
         return 0;
     }
     source = NTFSLogImageSource(image);
-    if (!source->read(source->context, 0, header, sizeof(header)) ||
+    if (!NTFSReadLogHeader(source, header) ||
         !(bytes = NTFSLogScratchBytes(header)) || !(scratch = malloc(bytes)))
         goto done;
-    state = NTFSInspectLog(source, header, scratch, bytes);
+    state = NTFSInspectRecoveryLog(source, header, scratch, bytes);
     free(scratch);
     if (state == NTFS_LOG_CLEAN) {
         puts("The native NTFS log is clean");

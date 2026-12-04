@@ -949,7 +949,7 @@ int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image, uint64_t newest
     unsigned i;
     int ok = 0;
 
-    if (!mirror_stream || !ReadStream(image, &image->log, 0, header, sizeof(header)) ||
+    if (!mirror_stream || !NTFSReadLogHeader(&image->source, header) ||
         !(scratch_bytes = NTFSLogScratchBytes(header)))
         goto done;
     scratch_bytes *= 2;

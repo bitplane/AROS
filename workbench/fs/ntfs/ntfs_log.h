@@ -26,6 +26,7 @@ struct NTFSLogRestart {
     uint64_t lsn;
     uint64_t checkpoint;
     uint64_t size;
+    uint64_t replay_floor; /* nonzero when a pending restart lost its peer */
     uint32_t system_page;
     uint32_t restart_page_offset;
     uint32_t record_page;
@@ -41,6 +42,8 @@ struct NTFSLogRestart {
 
 /* The restart area can be selected, unreadable (0), or contradictory (-1). */
 int NTFSSelectLogRestart(const struct NTFSLogSource *, const uint8_t *, uint8_t *, uint32_t, struct NTFSLogRestart *);
+int NTFSSelectRecoveryRestart(const struct NTFSLogSource *, const uint8_t *, uint8_t *, uint32_t, struct NTFSLogRestart *);
+int NTFSReadLogHeader(const struct NTFSLogSource *, uint8_t *);
 uint32_t NTFSBuildCleanLogRestart(const struct NTFSLogSource *, const uint8_t *,
                                   uint8_t *, uint32_t, uint64_t, uint32_t);
 int NTFSDecodeLogPage(uint8_t *, const struct NTFSLogRestart *);
@@ -48,5 +51,6 @@ uint64_t NTFSLogOffset(uint64_t, uint32_t);
 
 uint32_t NTFSLogScratchBytes(const uint8_t *);
 enum NTFSLogState NTFSInspectLog(const struct NTFSLogSource *, const uint8_t *, void *, uint32_t);
+enum NTFSLogState NTFSInspectRecoveryLog(const struct NTFSLogSource *, const uint8_t *, void *, uint32_t);
 
 #endif
