@@ -31,7 +31,7 @@ struct NTFSLogReplay {
     unsigned blocks_limit;
     const struct NTFSLogGeometry *geometry;
     const struct NTFSLogImage *image;
-    uint64_t undo_lsn;
+    uint64_t newest;
     uint64_t applied[2];
     struct NTFSImageIO source;
 };
@@ -245,8 +245,16 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
                       vcn * replay->geometry->cluster_bytes + at, size, kind, target);
     if (!block)
         goto fail;
-    if (block->valid && !undo && NTFSGet64(block->data + 8) >= record->lsn)
-        return 1;
+    if (block->valid) {
+        uint64_t page_lsn = NTFSGet64(block->data + 8);
+
+        /* A reset log may start its sequence below still-valid home pages.
+         * An LSN outside this log cannot prove the update reached disk. */
+        if (page_lsn > replay->newest)
+            goto fail;
+        if (!undo && page_lsn >= record->lsn)
+            return 1;
+    }
     initialize = patch.bytes >= 4 &&
         (patch.operation == NTFS_LOG_INITIALIZE_FILE ||
          (kind == INDEX_RECORD && patch.operation == NTFS_LOG_UPDATE_NONRESIDENT &&
@@ -268,7 +276,7 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
         goto fail;
     if (patch.operation != NTFS_LOG_UPDATE_ROOT_DATA && patch.operation != NTFS_LOG_UPDATE_INDEX_DATA &&
         (undo || (patch.operation != NTFS_LOG_UPDATE_ROOT_NAME && patch.operation != NTFS_LOG_UPDATE_INDEX_NAME)))
-        NTFSPut64(block->data + 8, undo ? replay->undo_lsn : record->lsn);
+        NTFSPut64(block->data + 8, undo ? replay->newest : record->lsn);
     block->valid = block->changed = 1;
     ++replay->applied[undo];
     return 1;
@@ -401,9 +409,9 @@ struct NTFSLogReplay *NTFSPrepareLogRecovery(const struct NTFSImageIO *io, unsig
     replay->geometry = NTFSLogImageGeometry(image);
     replay->blocks_limit = block_limit;
     walk = NTFSOpenLogWalk(source);
-    if (!walk || NTFSLogNewest(walk) == UINT64_MAX)
+    if (!walk)
         goto done;
-    replay->undo_lsn = NTFSLogNewest(walk) + 1;
+    replay->newest = NTFSLogNewest(walk);
     if (!NTFSVisitLogUpdates(walk, &analysis, Apply, replay) || !EncodeUpdates(replay))
         goto done;
     overlay = (struct NTFSImageIO){ .volume = { replay, io->volume.size, ReadOverlay } };
