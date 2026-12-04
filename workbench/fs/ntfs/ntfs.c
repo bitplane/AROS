@@ -6590,22 +6590,18 @@ LONG ReadBootSector(struct FSData *fs_data )
             INIT_MFTATTRIB(&dir_entry.entry->attr, dir_entry.entry);
             attrentry = FindMFTAttrib(&dir_entry.entry->attr, AT_VOLUME_NAME);
             if ((attrentry) && (attrentry->residentflag == ATTR_RESIDENT_FORM) && (AROS_LE2LONG(attrentry->data.resident.value_length) > 0)) {
-                int i;
-                int name_len = AROS_LE2LONG(attrentry->data.resident.value_length) / 2;
-                fs_data->volume.name[0] = (UBYTE)(name_len + 1);
-                attrentry = (struct MFTAttr *)((IPTR)attrentry + AROS_LE2WORD(attrentry->data.resident.value_offset));
+                ULONG i, name_len = AROS_LE2LONG(attrentry->data.resident.value_length) / 2;
+                const UBYTE *name = (const UBYTE *)attrentry + AROS_LE2WORD(attrentry->data.resident.value_offset);
 
-                if (fs_data->volume.name[0] > 30)
-                    fs_data->volume.name[0] = 30;
+                if (name_len > NTFS_FORMAT_MAX_LABEL)
+                    name_len = NTFS_FORMAT_MAX_LABEL;
+                fs_data->volume.name[0] = name_len;
+                for (i = 0; i < name_len; ++i) {
+                    UWORD unicode_char = NTFSGet16(name + 2 * i);
 
-                for (i = 0; i < fs_data->volume.name[0] - 1; i++) {
-                    UWORD unicode_char = AROS_LE2WORD(*((UWORD *)((IPTR)attrentry + (i * 2))));
-                    if (unicode_char <= 65535 && glob->from_unicode)
-                        fs_data->volume.name[i + 1] = glob->from_unicode[unicode_char];
-                    else
-                        fs_data->volume.name[i + 1] = '?';
+                    fs_data->volume.name[i + 1] = glob->from_unicode ? glob->from_unicode[unicode_char] : '?';
                 }
-                fs_data->volume.name[fs_data->volume.name[0]] = '\0';
+                fs_data->volume.name[name_len + 1] = '\0';
 
                 D(bug("[NTFS] %s:\tVolumeLabel = '%s'\n", __func__, &fs_data->volume.name[1]));
             }
@@ -6621,7 +6617,7 @@ LONG ReadBootSector(struct FSData *fs_data )
 
         for (i = 0; i < 16; ++i)
             fs_data->volume.name[i + 1] = digits[(volserial >> (60 - i * 4)) & 15];
-        fs_data->volume.name[0] = 17;
+        fs_data->volume.name[0] = 16;
         fs_data->volume.name[17] = 0;
     }
 

@@ -695,15 +695,9 @@ void ProcessPackets(void)
             if (err != 0)
                 break;
 
-#ifdef AROS_FAST_BPTR
-            /* ReadFATSuper() sets a null byte after the
-             * string, so this should be fine */
-            CopyMem(glob->data->volume.name + 1, glob->data->doslist->dol_Name,
-                    glob->data->volume.name[0] + 1);
-#else
-            CopyMem(glob->data->volume.name, BADDR(glob->data->doslist->dol_Name),
-                    glob->data->volume.name[0] + 2);
-#endif
+            CopyMem(glob->data->volume.name + 1, AROS_BSTR_ADDR(glob->data->doslist->dol_Name),
+                    glob->data->volume.name[0]);
+            AROS_BSTR_setstrlen(glob->data->doslist->dol_Name, glob->data->volume.name[0]);
 
             SendEvent(IECLASS_DISKINSERTED);
 
