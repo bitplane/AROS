@@ -686,12 +686,21 @@ static int FlushFormatDevice(void *context)
     return FlushJournalDevice(&format->volume);
 }
 
+static int CheckFormatExtent(void *context, uint64_t bytes)
+{
+    const struct DeviceFormat *format = context;
+
+    return bytes == ((uint64_t)format->sectors << SECTORSIZE_SHIFT);
+}
+
 LONG FormatPartitionNTFS(const UBYTE *label, ULONG length)
 {
     const UQUAD tail = NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS;
     const UQUAD max = NTFS_FORMAT_MAX_PARTITION_BYTES >> SECTORSIZE_SHIFT;
     struct DeviceFormat format = { .error = ERROR_UNKNOWN };
-    struct NTFSFormatOutput output = { .context = &format, .write = WriteFormatDevice, .flush = FlushFormatDevice };
+    struct NTFSFormatOutput output = {
+        .context = &format, .write = WriteFormatDevice, .flush = FlushFormatDevice, .extend = CheckFormatExtent
+    };
     struct DateStamp date;
     UQUAD when;
     char name[NTFS_FORMAT_MAX_LABEL + 1];
