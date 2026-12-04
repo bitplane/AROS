@@ -19,8 +19,8 @@ struct NTFSStagedWrite {
 
 struct NTFSResidentWrite {
     uint64_t reference, vcn, lcn;
-    uint16_t sector_in_cluster, sectors_per_cluster, attr_offset, value_offset, bytes;
-    const uint8_t *before, *after;
+    uint16_t sector_in_cluster, sectors_per_cluster, value_offset, bytes;
+    const uint8_t *before_record, *after;
 };
 
 int NTFSStageResidentWrites(const struct NTFSImageIO *, const struct NTFSStagedWrite *, unsigned);
