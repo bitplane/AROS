@@ -7,6 +7,7 @@
 #define _XOPEN_SOURCE 700
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -20,6 +21,8 @@
 #include "volume_image.h"
 #include "ntfs_format.h"
 #include "ntfs_journal_disk.h"
+#include "ntfs_log_image.h"
+#include "ntfs_log_plan.h"
 
 /* Stage the image in an exclusively created sibling directory. AROS
  * open(O_EXCL) currently tests for existence before it opens a new file.
@@ -181,6 +184,77 @@ done:
     return ok;
 }
 
+static int CountLogRedo(void *context, const struct NTFSLogTarget *target,
+                        const struct NTFSLogRecord *record, const struct NTFSLogUpdate *update, int undo)
+{
+    uint64_t *redo = context;
+
+    (void)target;
+    (void)record;
+    (void)update;
+    if (!undo)
+        ++*redo;
+    return 1;
+}
+
+static int InspectImageLog(FILE *file)
+{
+    struct NTFSLogImage *image = NTFSOpenLogImage(file);
+    const struct NTFSLogSource *source;
+    struct NTFSLogWalk *walk;
+    struct NTFSLogAnalysis analysis;
+    uint8_t header[NTFS_LOG_SECTOR_BYTES];
+    uint32_t bytes;
+    void *scratch;
+    enum NTFSLogState state;
+    int ok = 0;
+
+    if (!image) {
+        fputs("Could not locate the native NTFS log in this image\n", stderr);
+        return 0;
+    }
+    source = NTFSLogImageSource(image);
+    if (!source->read(source->context, 0, header, sizeof(header)) ||
+        !(bytes = NTFSLogScratchBytes(header)) || !(scratch = malloc(bytes)))
+        goto done;
+    state = NTFSInspectLog(source, header, scratch, bytes);
+    free(scratch);
+    if (state == NTFS_LOG_CLEAN) {
+        puts("The native NTFS log is clean");
+        ok = 1;
+    } else if (state == NTFS_LOG_PENDING) {
+        walk = NTFSOpenLogWalk(source);
+        puts("The native NTFS log requires recovery");
+        if (walk) {
+            uint64_t redo = 0;
+            int matched = NTFSVisitLogUpdates(walk, &analysis, CountLogRedo, &redo);
+
+            if (!matched && !NTFSAnalyzeLog(walk, &analysis)) {
+                NTFSCloseLogWalk(walk);
+                goto done;
+            }
+            printf("Checkpoint LSN 0x%" PRIx64 ", last LSN 0x%" PRIx64 "\n"
+                   "Records to examine for redo from LSN 0x%" PRIx64 ": %" PRIu64 "\n"
+                   "Dirty pages at the checkpoint: %" PRIu32 "\n"
+                   "Unfinished transactions with undo work: %" PRIu32 " (%" PRIu64 " records)\n",
+                   analysis.checkpoint, analysis.newest, analysis.redo_start, analysis.records,
+                   analysis.dirty_pages, analysis.transactions, analysis.undo_records);
+            if (matched)
+                printf("Redo records with a matching dirty page: %" PRIu64 "\n", redo);
+            else
+                puts("Could not match the redo records to their targets");
+            ok = 1;
+        }
+        NTFSCloseLogWalk(walk);
+    }
+
+done:
+    if (!ok)
+        fputs("Could not analyze the native NTFS log\n", stderr);
+    NTFSCloseLogImage(image);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     FILE *image;
@@ -189,8 +263,9 @@ int main(int argc, char **argv)
     if (argc >= 4 && argc <= 6 && !strcmp(argv[1], "format"))
         return CreateImage(argv[2], argv[3], argc >= 5 ? argv[4] : "64", argc == 6 ? argv[5] : "0") ? 0 : 20;
 
-    if (argc != 3 || strcmp(argv[1], "check") != 0) {
+    if (argc != 3 || (strcmp(argv[1], "check") && strcmp(argv[1], "log"))) {
         fputs("Usage: NTFSVolume check IMAGE\n"
+              "       NTFSVolume log IMAGE\n"
               "       NTFSVolume format NEW_IMAGE LABEL [SIZE_MIB [START_SECTOR]]\n"
               "START_SECTOR binds the journal to its destination partition in 512-byte sectors (default 0).\n",
               stderr);
@@ -201,7 +276,7 @@ int main(int argc, char **argv)
         perror(argv[2]);
         return 20;
     }
-    ok = CheckVolumeImage(image);
+    ok = !strcmp(argv[1], "log") ? InspectImageLog(image) : CheckVolumeImage(image);
     if (fclose(image) != 0) {
         perror(argv[2]);
         return 20;

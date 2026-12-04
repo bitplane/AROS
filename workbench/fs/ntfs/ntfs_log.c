@@ -22,22 +22,6 @@
 #define LOG_CLEAN_DISMOUNT 2u
 #define LOG_NO_CLIENT 0xffffu
 
-struct LogRestart {
-    uint64_t lsn;
-    uint64_t checkpoint;
-    uint64_t size;
-    uint32_t system_page;
-    uint32_t record_page;
-    uint32_t sequence_bits;
-    uint16_t record_header;
-    uint16_t page_data;
-    uint16_t client;
-    uint16_t client_sequence;
-    uint16_t major;
-    int clean;
-    int ntfs_client;
-};
-
 static int LogPageSize(uint32_t bytes)
 {
     return bytes >= NTFS_LOG_SECTOR_BYTES && bytes <= LOG_MAX_PAGE_BYTES &&
@@ -73,7 +57,7 @@ uint32_t NTFSLogScratchBytes(const uint8_t *header)
 }
 
 static int DecodeLogRestart(uint8_t *page, uint32_t bytes, uint64_t stream_bytes,
-                            struct LogRestart *restart)
+                            struct NTFSLogRestart *restart)
 {
     uint32_t offset = NTFSGet16(page + 24), minor = NTFSGet16(page + 26);
     uint32_t fixups = NTFSGet16(page + 4), fixup_end = fixups + 2 * NTFSGet16(page + 6);
@@ -120,7 +104,7 @@ static int DecodeLogRestart(uint8_t *page, uint32_t bytes, uint64_t stream_bytes
     return 1;
 }
 
-static int LogGeometryMatches(const struct LogRestart *a, const struct LogRestart *b)
+static int LogGeometryMatches(const struct NTFSLogRestart *a, const struct NTFSLogRestart *b)
 {
     return a->major == b->major && a->system_page == b->system_page &&
         a->record_page == b->record_page && a->size == b->size &&
@@ -128,7 +112,7 @@ static int LogGeometryMatches(const struct LogRestart *a, const struct LogRestar
         a->record_header == b->record_header;
 }
 
-static int DecodeRecordPage(uint8_t *page, const struct LogRestart *restart)
+int NTFSDecodeLogPage(uint8_t *page, const struct NTFSLogRestart *restart)
 {
     uint32_t fixup = NTFSGet16(page + 4);
     uint32_t fixup_end = fixup + 2 * NTFSGet16(page + 6);
@@ -139,7 +123,7 @@ static int DecodeRecordPage(uint8_t *page, const struct LogRestart *restart)
         NTFSDecodeRecord(page, restart->record_page, "RCRD") == NTFS_RECORD_OK;
 }
 
-static uint64_t LogOffset(uint64_t lsn, uint32_t sequence_bits)
+uint64_t NTFSLogOffset(uint64_t lsn, uint32_t sequence_bits)
 {
     return (lsn << sequence_bits) >> (sequence_bits - 3);
 }
@@ -147,7 +131,7 @@ static uint64_t LogOffset(uint64_t lsn, uint32_t sequence_bits)
 /* Analysis starts at the checkpoint's start LSN. Here we can prove the
  * window is empty, or contains one in-page no-op followed by the checkpoint.
  */
-static int EmptyCheckpointWindow(const uint8_t *page, const struct LogRestart *restart,
+static int EmptyCheckpointWindow(const uint8_t *page, const struct NTFSLogRestart *restart,
                                  uint64_t home, uint32_t in_page, const uint8_t *checkpoint)
 {
     uint64_t start = NTFSGet64(checkpoint + 8), offset;
@@ -156,7 +140,7 @@ static int EmptyCheckpointWindow(const uint8_t *page, const struct LogRestart *r
 
     if (!start || start == restart->lsn)
         return 1;
-    offset = LogOffset(start, restart->sequence_bits);
+    offset = NTFSLogOffset(start, restart->sequence_bits);
     if (start >= restart->lsn || offset < home + restart->page_data ||
         offset >= home + in_page)
         return 0;
@@ -177,7 +161,7 @@ static int EmptyCheckpointWindow(const uint8_t *page, const struct LogRestart *r
 /* A checkpoint whose dirty-page and transaction tables are empty can still
  * be followed by writes. Read the home and tail pages before trusting it.
  */
-static int CheckpointClosesLog(const struct NTFSLogSource *source, const struct LogRestart *restart,
+static int CheckpointClosesLog(const struct NTFSLogSource *source, const struct NTFSLogRestart *restart,
                                uint8_t *page, uint8_t *saved)
 {
     uint32_t bytes = restart->record_page, header = restart->record_header;
@@ -193,13 +177,13 @@ static int CheckpointClosesLog(const struct NTFSLogSource *source, const struct 
         restart->page_data < LOG_RECORD_PAGE_HEADER_BYTES || restart->page_data >= bytes ||
         (restart->page_data & 7) || tail % bytes || restart->size % bytes)
         return 0;
-    offset = LogOffset(restart->checkpoint, restart->sequence_bits);
+    offset = NTFSLogOffset(restart->checkpoint, restart->sequence_bits);
     if (offset < first_record || offset >= restart->size)
         return 0;
     home = offset & ~((uint64_t)bytes - 1);
     in_page = (uint32_t)(offset - home);
     if (in_page < restart->page_data || in_page > bytes - header ||
-        !source->read(source->context, home, page, bytes) || !DecodeRecordPage(page, restart))
+        !source->read(source->context, home, page, bytes) || !NTFSDecodeLogPage(page, restart))
         return 0;
     end = NTFSGet16(page + 24);
     record = page + in_page;
@@ -224,7 +208,7 @@ static int CheckpointClosesLog(const struct NTFSLogSource *source, const struct 
             return 0;
         if (LogBytesErased(page, bytes))
             continue;
-        if (!DecodeRecordPage(page, restart) || NTFSGet64(page + 32) > restart->lsn)
+        if (!NTFSDecodeLogPage(page, restart) || NTFSGet64(page + 32) > restart->lsn)
             return 0;
         if (pos < first_record && restart->major == 1) {
             /* LFS 1.1 tail copies have the home byte offset at +8. */
@@ -243,12 +227,31 @@ static int CheckpointClosesLog(const struct NTFSLogSource *source, const struct 
     return 1;
 }
 
+int NTFSSelectLogRestart(const struct NTFSLogSource *source, const uint8_t *header,
+                         uint8_t *page, uint32_t scratch_bytes, struct NTFSLogRestart *latest)
+{
+    struct NTFSLogRestart a = {0}, b = {0};
+    uint32_t bytes = NTFSGet32(header + 16);
+
+    if (memcmp(header, "RSTR", 4) || !LogPageSize(bytes) || bytes > scratch_bytes ||
+        2 * bytes > source->size ||
+        !source->read(source->context, 0, page, bytes) || !DecodeLogRestart(page, bytes, source->size, &a) ||
+        !source->read(source->context, bytes, page, bytes) || !DecodeLogRestart(page, bytes, source->size, &b) ||
+        !LogGeometryMatches(&a, &b))
+        return 0;
+    if (a.lsn == b.lsn && (a.clean != b.clean || a.client != b.client ||
+                         a.client_sequence != b.client_sequence || a.checkpoint != b.checkpoint))
+        return -1;
+    *latest = a.lsn >= b.lsn ? a : b;
+    return 1;
+}
+
 enum NTFSLogState NTFSInspectLog(const struct NTFSLogSource *source, const uint8_t *header,
                                 void *scratch, uint32_t scratch_bytes)
 {
-    struct LogRestart a = {0}, b = {0};
-    const struct LogRestart *latest;
+    struct NTFSLogRestart latest;
     uint32_t required = NTFSLogScratchBytes(header), page_bytes;
+    int selected;
     uint8_t *page = scratch;
     uint64_t offset;
 
@@ -267,20 +270,13 @@ enum NTFSLogState NTFSInspectLog(const struct NTFSLogSource *source, const uint8
         return NTFS_LOG_CLEAN;
     }
 
-    required = NTFSGet32(header + 16);
-    if (2 * required > source->size ||
-        !source->read(source->context, 0, page, required) || !DecodeLogRestart(page, required, source->size, &a) ||
-        !source->read(source->context, required, page, required) || !DecodeLogRestart(page, required, source->size, &b) ||
-        !LogGeometryMatches(&a, &b))
+    selected = NTFSSelectLogRestart(source, header, page, scratch_bytes, &latest);
+    if (selected <= 0)
+        return selected ? NTFS_LOG_PENDING : NTFS_LOG_UNKNOWN;
+    page_bytes = latest.system_page > latest.record_page ? latest.system_page : latest.record_page;
+    if (page_bytes + latest.record_page > scratch_bytes)
         return NTFS_LOG_UNKNOWN;
-    page_bytes = a.system_page > a.record_page ? a.system_page : a.record_page;
-    if (page_bytes + a.record_page > scratch_bytes)
-        return NTFS_LOG_UNKNOWN;
-    if (a.lsn == b.lsn && (a.clean != b.clean || a.client != b.client ||
-                         a.client_sequence != b.client_sequence || a.checkpoint != b.checkpoint))
-        return NTFS_LOG_PENDING;
-    latest = a.lsn >= b.lsn ? &a : &b;
-    if (latest->clean || CheckpointClosesLog(source, latest, page, page + page_bytes))
+    if (latest.clean || CheckpointClosesLog(source, &latest, page, page + page_bytes))
         return NTFS_LOG_CLEAN;
     return NTFS_LOG_PENDING;
 }

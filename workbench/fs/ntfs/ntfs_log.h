@@ -22,6 +22,27 @@ enum NTFSLogState {
     NTFS_LOG_PENDING
 };
 
+struct NTFSLogRestart {
+    uint64_t lsn;
+    uint64_t checkpoint;
+    uint64_t size;
+    uint32_t system_page;
+    uint32_t record_page;
+    uint32_t sequence_bits;
+    uint16_t record_header;
+    uint16_t page_data;
+    uint16_t client;
+    uint16_t client_sequence;
+    uint16_t major;
+    int clean;
+    int ntfs_client;
+};
+
+/* The restart area can be selected, unreadable (0), or contradictory (-1). */
+int NTFSSelectLogRestart(const struct NTFSLogSource *, const uint8_t *, uint8_t *, uint32_t, struct NTFSLogRestart *);
+int NTFSDecodeLogPage(uint8_t *, const struct NTFSLogRestart *);
+uint64_t NTFSLogOffset(uint64_t, uint32_t);
+
 uint32_t NTFSLogScratchBytes(const uint8_t *);
 enum NTFSLogState NTFSInspectLog(const struct NTFSLogSource *, const uint8_t *, void *, uint32_t);
 
