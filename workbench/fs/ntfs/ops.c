@@ -307,7 +307,9 @@ LONG OpRead(struct ExtFileLock *lock, UBYTE *data, UQUAD want, UQUAD *read)
     }
 
     attr = MapMFTAttrib(&data_attr, lock->entry->entry, AT_DATA);
-    if (attr) {
+    if (attr && (AROS_LE2WORD(attr->attrflags) & FLAG_ENCRYPTED)) {
+        err = ERROR_READ_PROTECTED;
+    } else if (attr) {
         UQUAD initialized = want;
 
         /* Only the base extent supplies the initialized length of a stream. */
