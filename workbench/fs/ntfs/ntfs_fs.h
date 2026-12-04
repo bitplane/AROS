@@ -267,6 +267,7 @@ struct FSData {
     UQUAD                       upcase_sector;
     BOOL                        ascii_upcase;
     UQUAD                       journal_root_reserved;
+    ULONG                       journal_reclaimed_bitmap;
     ULONG                       journal_units;
     BOOL                        timestamps;
     BOOL                        utf8_names;

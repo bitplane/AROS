@@ -782,6 +782,16 @@ static BOOL LoadNameCollation(struct FSData *volume, const struct JournalRun *st
     return TRUE;
 }
 
+static BOOL SectorInRuns(UQUAD sector, const struct JournalRun *runs, ULONG count)
+{
+    ULONG i;
+
+    for (i = 0; i < count; ++i)
+        if (sector >= runs[i].sector && sector - runs[i].sector < runs[i].sectors)
+            return TRUE;
+    return FALSE;
+}
+
 BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
 {
     struct JournalRun mft, mirror, index = {0}, mft_bitmap, volume_bitmap;
@@ -866,16 +876,21 @@ BOOL JournalHomePages(struct FSData *volume, UQUAD mft_home)
         if (reserved && reserved < volume->total_sectors / NTFS_JOURNAL_SECTORS * NTFS_JOURNAL_SECTORS) {
             const struct JournalRun fixed[] = {mft, mirror, mft_bitmap, volume_bitmap};
 
-            for (i = 0; i < sizeof(fixed) / sizeof(fixed[0]); ++i)
-                if (reserved >= fixed[i].sector && reserved < fixed[i].sector + fixed[i].sectors)
-                    break;
-            if (i == sizeof(fixed) / sizeof(fixed[0])) {
-                for (i = 0; i < sizeof(streams) / sizeof(streams[0]); ++i)
-                    if (reserved >= streams[i].sector && reserved < streams[i].sector + streams[i].sectors)
-                        break;
-                if (i == sizeof(streams) / sizeof(streams[0]))
-                    volume->journal_root_reserved = reserved;
-            }
+            if (!SectorInRuns(reserved, fixed, sizeof(fixed) / sizeof(fixed[0])) &&
+                !SectorInRuns(reserved, streams, sizeof(streams) / sizeof(streams[0])))
+                volume->journal_root_reserved = reserved;
+        }
+        {
+            const UQUAD original = NTFS_FORMAT_MFT_BITMAP_LCN * NTFS_JOURNAL_SECTORS;
+            const struct JournalRun fixed[] = {mft, mirror, index, mft_bitmap, volume_bitmap};
+            struct JournalRun boot;
+
+            volume->journal_reclaimed_bitmap = 0;
+            if (!SectorInRuns(original, fixed, sizeof(fixed) / sizeof(fixed[0])) &&
+                !SectorInRuns(original, streams, sizeof(streams) / sizeof(streams[0])) &&
+                JournalRecordRun(volume, MFT_REC_BOOT, AT_DATA, "", &boot) &&
+                !SectorInRuns(original, &boot, 1))
+                volume->journal_reclaimed_bitmap = NTFS_FORMAT_MFT_BITMAP_LCN;
         }
         if (mft.sector + mft.sectors > end)
             end = mft.sector + mft.sectors;
@@ -1866,6 +1881,25 @@ static LONG FindFreeVolumeCluster(struct VolumeBitmap *bitmap, UQUAD *cursor, UQ
     return ERROR_DISK_FULL;
 }
 
+/* Keep normal streaming allocations contiguous. Use the former MFT
+ * bitmap cluster as a last resort for file data after it was relocated. */
+static LONG FindFreeFileCluster(struct VolumeBitmap *bitmap, UQUAD *cursor, UQUAD *lcn)
+{
+    UQUAD reclaimed = bitmap->volume->journal_reclaimed_bitmap;
+    LONG err = FindFreeVolumeCluster(bitmap, cursor, lcn);
+    BOOL used;
+
+    if (err != ERROR_DISK_FULL || !reclaimed || !JournalDataCluster(bitmap->volume, reclaimed))
+        return err;
+    err = VolumeClusterUsed(bitmap, reclaimed, &used);
+    if (err)
+        return err;
+    if (used)
+        return ERROR_DISK_FULL;
+    *lcn = reclaimed;
+    return 0;
+}
+
 static void StageVolumeBitmap(const struct VolumeBitmap *bitmap, ULONG *mask)
 {
     ULONG i;
@@ -1995,7 +2029,7 @@ static LONG PlanFileClusters(struct VolumeBitmap *bitmap, struct DataPlan *plan,
                 }
             }
             if (!replacement) {
-                err = FindFreeVolumeCluster(bitmap, &cursor, &replacement);
+                err = FindFreeFileCluster(bitmap, &cursor, &replacement);
                 if (err)
                     return err;
             }
@@ -2295,7 +2329,7 @@ static LONG StoreCompressedUnit(struct VolumeBitmap *bitmap, struct DataPlan *pl
 
     for (i = 0; i < clusters; ++i) {
         UQUAD lcn;
-        LONG err = FindFreeVolumeCluster(bitmap, cursor, &lcn);
+        LONG err = FindFreeFileCluster(bitmap, cursor, &lcn);
 
         if (err)
             return err;

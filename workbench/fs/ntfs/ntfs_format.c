@@ -14,7 +14,6 @@
 #include "ntfs_journal_disk.h"
 #include "ntfs_upcase.h"
 
-#define MFT_BITMAP_LCN 2u
 #define MFT_LCN 4u
 /* Reserve one sixteenth for records up to one page of MFT bitmap bits. */
 #define MFT_RECORDS_PER_MIB 64u
@@ -390,7 +389,7 @@ static int FileAttributes(struct Record *file, const struct Layout *layout, unsi
     switch (number) {
     case 0:
         return Nonresident(file, AT_DATA, "", MFT_LCN, layout->records * IMAGE_RECORD / IMAGE_CLUSTER,
-                           bytes, 0) && Nonresident(file, AT_BITMAP, "", MFT_BITMAP_LCN,
+                           bytes, 0) && Nonresident(file, AT_BITMAP, "", NTFS_FORMAT_MFT_BITMAP_LCN,
                                                     1, layout->records / 8, 0);
     case 1:
         return Nonresident(file, AT_DATA, "", layout->mirror, 1, bytes, 0);
@@ -547,7 +546,7 @@ static int WriteSystemStreams(const struct NTFSFormatOutput *out, const struct L
     }
     memset(buffer, 0, IMAGE_CLUSTER);
     buffer[0] = buffer[1] = 255;
-    if (!WriteAt(out, MFT_BITMAP_LCN * IMAGE_CLUSTER, buffer, IMAGE_CLUSTER) ||
+    if (!WriteAt(out, NTFS_FORMAT_MFT_BITMAP_LCN * IMAGE_CLUSTER, buffer, IMAGE_CLUSTER) ||
         !WriteAttributeDefinitions(out, layout, buffer) || !WriteRoot(out, layout, buffer))
         return 0;
 
