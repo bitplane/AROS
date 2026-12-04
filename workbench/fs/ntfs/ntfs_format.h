@@ -10,9 +10,10 @@
 #include "ntfs_journal_disk.h"
 
 #define NTFS_FORMAT_MIN_MIB 16u
-/* Each 4 KiB bitmap page covers 128 MiB. A final unlink can change
- * the entire bitmap in one transaction on a volume within this limit. */
-#define NTFS_FORMAT_MAX_MIB ((NTFS_JOURNAL_SLOTS - JOURNAL_PAGES) * 128u)
+/* An allocation bitmap page image covers 128 MiB. Larger volumes
+ * log releases as ranges so their old allocations fit in one commit. */
+#define NTFS_BITMAP_IMAGE_MIB ((NTFS_JOURNAL_SLOTS - JOURNAL_PAGES) * 128u)
+#define NTFS_FORMAT_MAX_MIB ((1u << 20) - 1u)
 #define NTFS_FORMAT_MIN_BYTES (NTFS_FORMAT_MIN_MIB * 1024u * 1024u)
 #define NTFS_FORMAT_MAX_BYTES (NTFS_FORMAT_MAX_MIB * UINT64_C(1024) * 1024)
 #define NTFS_FORMAT_MAX_PARTITION_BYTES \
