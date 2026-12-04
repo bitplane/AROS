@@ -315,12 +315,17 @@ static int VerifyTargets(const struct NTFSLogReplay *replay, const struct NTFSLo
     unsigned i;
 
     for (i = 0; i < replay->blocks_count; ++i) {
-        const struct Block *block = replay->blocks[i];
+        struct Block *block = replay->blocks[i];
 
-        if (block->changed && !NTFSLogImageTarget(updated, block->target.file, block->target.attribute,
-                                                  block->vbo, block->at, block->bytes)) {
+        if (!block->changed ||
+            NTFSLogImageTarget(updated, block->target.file, block->target.attribute,
+                               block->vbo, block->at, block->bytes))
+            continue;
+        if (block->kind != INDEX_RECORD ||
+            !NTFSLogImageRetiredIndex(replay->image, updated, block->target.file,
+                                     block->vbo, block->at, block->bytes))
             return 0;
-        }
+        block->changed = 0;
     }
     return 1;
 }

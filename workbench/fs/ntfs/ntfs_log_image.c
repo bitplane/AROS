@@ -22,6 +22,7 @@
 #define LOG_FILE_RECORD 2u
 #define VOLUME_FILE_RECORD 3u
 #define ROOT_FILE_RECORD 5u
+#define BITMAP_FILE_RECORD 6u
 #define MOUNT_ROOT_INDEX_PAGES 512u
 #define LOG_INDEX_BYTES 4096u
 #define ATTRIBUTE_LIST 0x20u
@@ -32,6 +33,7 @@
 #define ATTRIBUTE_INDEX_ALLOCATION 0xa0u
 #define NTFS_REFERENCE_RECORD 0xffffffffffffULL
 #define NTFS_RECORD_IN_USE 0x01u
+#define NTFS_RECORD_DIRECTORY 0x02u
 #define NTFS_FLAG_ALLOWED 0x0081u
 #define CHECK_BUFFER_BYTES 32768u
 #define ATTRIBUTE_LIST_ENTRY_BYTES 26u
@@ -475,6 +477,61 @@ int NTFSLogImageTarget(const struct NTFSLogImage *image, uint64_t reference, uin
         matched = TargetInList(image, reference, &target, list, list_size, stream);
     free(stream);
     return matched;
+}
+
+/* A retired directory's old index contents no longer matter. Dropping
+ * the change is safe only when the original mapping is verified and the
+ * recovered allocation bitmap says the entire block is now free. */
+int NTFSLogImageRetiredIndex(const struct NTFSLogImage *original, const struct NTFSLogImage *updated,
+                            uint64_t reference, uint64_t at, uint64_t physical, unsigned bytes)
+{
+    uint8_t record[FILE_RECORD_BYTES];
+    uint64_t id = reference & NTFS_REFERENCE_RECORD;
+    unsigned first, used, count, i, read_bytes;
+    uint16_t sequence = reference >> 48, retired = sequence + 1;
+    uint32_t cluster_bytes = updated->geometry.cluster_bytes;
+    uint64_t lcn = physical / cluster_bytes, bitmap_at, last_byte;
+    struct DataStream *bitmap;
+    int free_block = 0;
+
+    if (id <= ROOT_FILE_RECORD || !sequence || cluster_bytes != original->geometry.cluster_bytes ||
+        !bytes || bytes != updated->geometry.index_bytes || bytes % cluster_bytes ||
+        bytes > LOG_INDEX_BYTES || physical % cluster_bytes ||
+        lcn >= updated->geometry.clusters || bytes / cluster_bytes > updated->geometry.clusters - lcn ||
+        !ReadFileRecord(original, reference, record, &first, &used) ||
+        !(NTFSGet16(record + 22) & NTFS_RECORD_DIRECTORY) ||
+        !NTFSLogImageTarget(original, reference, ATTRIBUTE_INDEX_ALLOCATION, at, physical, bytes))
+        return 0;
+    if (!ReadStream(updated, &updated->mft, id * FILE_RECORD_BYTES, record, sizeof(record)) ||
+        NTFSDecodeRecord(record, sizeof(record), "FILE") != NTFS_RECORD_OK ||
+        !FileBounds(record, &first, &used) || (NTFSGet16(record + 22) & NTFS_RECORD_IN_USE) ||
+        NTFSGet64(record + 32) || (NTFSGet16(record + 16) != sequence &&
+                                  NTFSGet16(record + 16) != (retired ? retired : 1)))
+        return 0;
+
+    bitmap = malloc(sizeof(*bitmap));
+    if (!bitmap)
+        return 0;
+    count = bytes / cluster_bytes;
+    bitmap_at = (lcn / 8) & ~(uint64_t)(BOOT_SECTOR_BYTES - 1u);
+    last_byte = (lcn + count - 1) / 8;
+    read_bytes = last_byte - bitmap_at < BOOT_SECTOR_BYTES ? BOOT_SECTOR_BYTES : 2 * BOOT_SECTOR_BYTES;
+    if (!ReadStream(updated, &updated->mft, BITMAP_FILE_RECORD * FILE_RECORD_BYTES, record, sizeof(record)) ||
+        !FindData(record, updated, bitmap) || last_byte >= bitmap->size)
+        goto done;
+    bitmap->size = bitmap_at + read_bytes; /* allow reading the final sector */
+    if (!ReadStream(updated, bitmap, bitmap_at, record, read_bytes))
+        goto done;
+    for (i = 0; i < count; ++i) {
+        uint64_t bit = lcn + i;
+
+        if (record[bit / 8 - bitmap_at] & (1u << (bit % 8)))
+            goto done;
+    }
+    free_block = 1;
+done:
+    free(bitmap);
+    return free_block;
 }
 
 int NTFSLogImageRange(const struct NTFSLogImage *image, uint64_t at, unsigned bytes)
