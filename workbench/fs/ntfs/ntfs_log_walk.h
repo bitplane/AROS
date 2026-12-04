@@ -32,6 +32,7 @@ const struct NTFSLogLimits *NTFSLogWalkLimits(const struct NTFSLogWalk *);
 void NTFSCloseLogWalk(struct NTFSLogWalk *);
 uint64_t NTFSLogCheckpoint(const struct NTFSLogWalk *);
 uint64_t NTFSLogNewest(const struct NTFSLogWalk *);
+int NTFSLogHasIncompleteTail(const struct NTFSLogWalk *);
 /* The record data stays available until the next call on this walk. */
 int NTFSReadLogRecord(struct NTFSLogWalk *, uint64_t, struct NTFSLogRecord *);
 

@@ -32,6 +32,7 @@ struct NTFSLogReplay {
     const struct NTFSLogGeometry *geometry;
     const struct NTFSLogImage *image;
     uint64_t newest;
+    uint32_t newest_bytes;
     uint64_t applied[2];
     struct NTFSImageIO source;
 };
@@ -438,7 +439,7 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     replay->geometry = NTFSLogImageGeometry(image);
     replay->blocks_limit = block_limit;
     walk = NTFSOpenLogWalk(source, limits);
-    if (!walk)
+    if (!walk || (!limits && NTFSLogHasIncompleteTail(walk)))
         goto done;
     replay->newest = NTFSLogNewest(walk);
     if (!NTFSVisitLogUpdates(walk, &analysis, Apply, replay) || !EncodeUpdates(replay, limits != NULL))
@@ -448,6 +449,13 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     if (!updated || !NTFSLogImageSameStream(image, updated) ||
         !VerifyTargets(replay, updated))
         goto done;
+    if (!limits) {
+        struct NTFSLogRecord last;
+
+        if (!NTFSReadLogRecord(walk, replay->newest, &last))
+            goto done;
+        replay->newest_bytes = last.bytes;
+    }
     checked = limits ? NTFSLogImageCheckMount(updated) : NTFSLogImageCheckRecovery(updated);
     if (hibernated)
         *hibernated = checked < 0;
@@ -552,7 +560,7 @@ int NTFSRecoverLogImage(const struct NTFSImageIO *io, uint64_t applied[2], int *
             goto done;
     }
     updated = NTFSOpenLogImage(io);
-    ok = updated && NTFSLogImageFinishRecovery(updated);
+    ok = updated && NTFSLogImageFinishRecovery(updated, replay->newest, replay->newest_bytes);
     NTFSCloseLogImage(updated);
     if (ok) {
         applied[0] = replay->applied[0];

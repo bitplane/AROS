@@ -29,6 +29,7 @@ struct NTFSLogWalk {
     struct TailPage tails[LOG2_TAIL_PAGES];
     uint64_t first;
     uint64_t newest;
+    uint64_t last_page_lsn;
     uint64_t torn_last;
     uint64_t cached_home;
     uint64_t cached_last;
@@ -122,6 +123,8 @@ static int IndexPages(struct NTFSLogWalk *walk)
             continue;
         }
         last = at < walk->first ? TailLSN(walk, walk->page) : NTFSGet64(walk->page + 8);
+        if (last > walk->last_page_lsn)
+            walk->last_page_lsn = last;
         end = NTFSGet64(walk->page + 32);
         record_end = (NTFSGet32(walk->page + 16) & LOG_PAGE_RECORD_END) != 0;
         if (record_end && end > walk->newest)
@@ -211,6 +214,11 @@ uint64_t NTFSLogCheckpoint(const struct NTFSLogWalk *walk)
 uint64_t NTFSLogNewest(const struct NTFSLogWalk *walk)
 {
     return walk->newest;
+}
+
+int NTFSLogHasIncompleteTail(const struct NTFSLogWalk *walk)
+{
+    return walk->last_page_lsn > walk->newest;
 }
 
 int NTFSReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogRecord *record)

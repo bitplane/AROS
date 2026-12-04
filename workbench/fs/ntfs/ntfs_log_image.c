@@ -911,42 +911,74 @@ done:
 
 #endif
 
-int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image)
+static int WriteStream(const struct NTFSLogImage *image, const struct DataStream *stream,
+                       uint64_t offset, const uint8_t *data, uint32_t bytes)
 {
-    uint8_t *buffer = malloc(CHECK_BUFFER_BYTES);
+    uint64_t cluster_bytes = image->geometry.cluster_bytes;
+    unsigned i;
+
+    if (offset > stream->size || bytes > stream->size - offset)
+        return 0;
+    for (i = 0; bytes && i < stream->count; ++i) {
+        const struct DataRun *run = &stream->runs[i];
+        uint64_t extent = run->clusters * cluster_bytes;
+        uint32_t part;
+
+        if (offset >= extent) {
+            offset -= extent;
+            continue;
+        }
+        part = extent - offset < bytes ? extent - offset : bytes;
+        if (!NTFSLogImageWrite(image, run->lcn * cluster_bytes + offset, data, part))
+            return 0;
+        data += part;
+        bytes -= part;
+        offset = 0;
+    }
+    return !bytes;
+}
+
+/* The caller must discard its private copy if any write fails. */
+int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image, uint64_t newest, uint32_t newest_bytes)
+{
+    uint8_t header[BOOT_SECTOR_BYTES], *buffer = NULL;
     uint64_t cluster_bytes = image->geometry.cluster_bytes;
     uint64_t mirror = image->mirror * cluster_bytes;
     struct DataStream *mirror_stream = malloc(sizeof(*mirror_stream));
+    uint32_t scratch_bytes, page_bytes;
     unsigned i;
     int ok = 0;
 
-    if (!buffer || !mirror_stream ||
+    if (!mirror_stream || !ReadStream(image, &image->log, 0, header, sizeof(header)) ||
+        !(scratch_bytes = NTFSLogScratchBytes(header)))
+        goto done;
+    scratch_bytes *= 2;
+    if (scratch_bytes < 4 * FILE_RECORD_BYTES)
+        scratch_bytes = 4 * FILE_RECORD_BYTES;
+    buffer = malloc(scratch_bytes);
+    if (!buffer ||
         !ReadStream(image, &image->mft, FILE_RECORD_BYTES, buffer, FILE_RECORD_BYTES) ||
         !FindData(buffer, image, mirror_stream) ||
         !StreamPlacement(image, mirror_stream, 0, mirror, 4 * FILE_RECORD_BYTES) ||
         OverlapsStream(image, &image->mft, mirror, 4 * FILE_RECORD_BYTES) ||
-        OverlapsStream(image, &image->log, mirror, 4 * FILE_RECORD_BYTES) ||
-        !ReadStream(image, &image->mft, 0, buffer, 4 * FILE_RECORD_BYTES) ||
+        OverlapsStream(image, &image->log, mirror, 4 * FILE_RECORD_BYTES))
+        goto done;
+
+    for (i = 0; i < image->log.count; ++i) {
+        const struct DataRun *run = &image->log.runs[i];
+
+        if (OverlapsStream(image, &image->mft, run->lcn * cluster_bytes, run->clusters * cluster_bytes))
+            goto done;
+    }
+    if (!ReadStream(image, &image->mft, 0, buffer, 4 * FILE_RECORD_BYTES) ||
         !NTFSLogImageWrite(image, mirror, buffer, 4 * FILE_RECORD_BYTES))
         goto done;
 
-    memset(buffer, 0xff, CHECK_BUFFER_BYTES);
-    for (i = 0; i < image->log.count; ++i) {
-        uint64_t at = image->log.runs[i].lcn * cluster_bytes;
-        uint64_t left = image->log.runs[i].clusters * cluster_bytes;
-
-        if (OverlapsStream(image, &image->mft, at, left))
-            goto done;
-        while (left) {
-            unsigned part = left < CHECK_BUFFER_BYTES ? left : CHECK_BUFFER_BYTES;
-
-            if (!NTFSLogImageWrite(image, at, buffer, part))
-                goto done;
-            at += part;
-            left -= part;
-        }
-    }
-    ok = 1;
+    /* Keep the native log's sequence and history. An erased log could
+     * restart below LSNs that are already stamped on metadata pages. */
+    page_bytes = NTFSBuildCleanLogRestart(&image->source, header, buffer, scratch_bytes, newest, newest_bytes);
+    ok = page_bytes && WriteStream(image, &image->log, page_bytes, buffer, page_bytes) &&
+        WriteStream(image, &image->log, 0, buffer, page_bytes);
 done:
     free(mirror_stream);
     free(buffer);
