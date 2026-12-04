@@ -268,14 +268,8 @@ static int ReadCheckpoint(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *anal
             if (i == 0) {
                 unsigned id = TABLE_HEADER_BYTES + j * table.bytes;
 
-                /* The legacy table can store a logical slot separately
-                 * from the on-disk stride of its checkpoint entries. */
-                if (*legacy) {
-                    id = NTFSGet32(entry + 4);
-                    if (id != TABLE_HEADER_BYTES + j * OPEN_ATTRIBUTE_BYTES &&
-                        id != TABLE_HEADER_BYTES + j * attribute_bytes)
-                        return 0;
-                }
+                /* The old entry's word at +4 is a saved pointer. Its
+                 * table position, like the modern entry, supplies the ID. */
                 if (!IndexAttribute(tables, id, entry, *legacy))
                     return 0;
             } else if (i == 2) {
