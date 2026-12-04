@@ -39,6 +39,8 @@ BOOL CheckWriteMedia(struct FSData *);
 LONG FlushVolume(BOOL discard_stale);
 void UpdateDisk(void);
 void Probe_64bit_support(void);
+BOOL NTFSReadChangeNumber(ULONG *);
+LONG MountNativeLogRecovery(struct FSData *, UQUAD partition_sectors, ULONG initial_change);
 ULONG AccessDisk(struct FSData *, BOOL, UQUAD, ULONG, UBYTE *);
 
 /* info.c */

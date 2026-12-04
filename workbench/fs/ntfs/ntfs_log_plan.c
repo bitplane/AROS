@@ -5,6 +5,7 @@
 
 #include <stdlib.h>
 
+#include "ntfs_log_memory.h"
 #include "ntfs_log_plan.h"
 #include "ntfs_record.h"
 

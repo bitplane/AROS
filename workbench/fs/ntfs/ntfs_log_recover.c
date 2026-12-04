@@ -3,10 +3,10 @@
  * Distributed under the same terms as AROS itself.
  */
 
-#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "ntfs_log_memory.h"
 #include "ntfs_log_image.h"
 #include "ntfs_log_patch.h"
 #include "ntfs_record.h"
@@ -24,14 +24,16 @@ struct Block {
     uint8_t data[];
 };
 
-struct Replay {
+struct NTFSLogReplay {
     struct Block **blocks;
     unsigned blocks_count;
     unsigned blocks_capacity;
+    unsigned blocks_limit;
     const struct NTFSLogGeometry *geometry;
     const struct NTFSLogImage *image;
     uint64_t undo_lsn;
     uint64_t applied[2];
+    struct NTFSImageIO source;
 };
 
 static const char *BlockMagic(enum Kind kind)
@@ -39,7 +41,7 @@ static const char *BlockMagic(enum Kind kind)
     return kind == FILE_RECORD ? "FILE" : "INDX";
 }
 
-static struct Block *LoadBlock(struct Replay *replay, uint64_t at, uint64_t vbo,
+static struct Block *LoadBlock(struct NTFSLogReplay *replay, uint64_t at, uint64_t vbo,
                                uint32_t bytes, enum Kind kind, const struct NTFSLogTarget *target)
 {
     unsigned high = replay->blocks_count, low = 0;
@@ -65,7 +67,7 @@ static struct Block *LoadBlock(struct Replay *replay, uint64_t at, uint64_t vbo,
         unsigned capacity = replay->blocks_capacity ? replay->blocks_capacity * 2 : 128;
         struct Block **blocks;
 
-        if (capacity > 32768)
+        if (capacity > replay->blocks_limit)
             return NULL;
         blocks = realloc(replay->blocks, capacity * sizeof(*blocks));
         if (!blocks)
@@ -129,7 +131,7 @@ static int OperationKind(unsigned op, const struct NTFSLogTarget *target, enum K
     }
 }
 
-static int PatchRaw(struct Replay *replay, const uint8_t *lcns, unsigned count, unsigned at, uint64_t virtual_base,
+static int PatchRaw(struct NTFSLogReplay *replay, const uint8_t *lcns, unsigned count, unsigned at, uint64_t virtual_base,
                      const struct NTFSLogPatch *patch, const struct NTFSLogTarget *target)
 {
     uint64_t start = at, end;
@@ -189,7 +191,7 @@ static int PatchRaw(struct Replay *replay, const uint8_t *lcns, unsigned count, 
 static int Apply(void *context, const struct NTFSLogTarget *target,
                  const struct NTFSLogRecord *record, const struct NTFSLogUpdate *update, int undo)
 {
-    struct Replay *replay = context;
+    struct NTFSLogReplay *replay = context;
     const uint8_t *body = record->data, *lcns = body + 32;
     unsigned at = NTFSGet16(body + 20) * 512u, count = NTFSGet16(body + 14);
     unsigned size, first, n;
@@ -271,19 +273,16 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
     ++replay->applied[undo];
     return 1;
 fail:
-    fprintf(stderr, "Could not apply NTFS %s operation 0x%x at LSN 0x%" PRIx64 "\n",
-            undo ? "undo" : "redo", patch.operation, record->lsn);
     return 0;
 }
 
-static int WriteUpdates(const struct Replay *replay)
+static int EncodeUpdates(const struct NTFSLogReplay *replay)
 {
     uint8_t storage[4096];
     unsigned i;
 
     for (i = 0; i < replay->blocks_count; ++i) {
         struct Block *block = replay->blocks[i];
-        const uint8_t *data = block->data;
 
         if (!block->changed)
             continue;
@@ -294,15 +293,13 @@ static int WriteUpdates(const struct Replay *replay)
                 return 0;
             if (NTFSEncodeRecord(block->data, storage, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK)
                 return 0;
-            data = storage;
+            memcpy(block->data, storage, block->bytes);
         }
-        if (!NTFSLogImageWrite(replay->image, block->at, data, block->bytes))
-            return 0;
     }
     return 1;
 }
 
-static int VerifyTargets(const struct Replay *replay, const struct NTFSLogImage *updated)
+static int VerifyTargets(const struct NTFSLogReplay *replay, const struct NTFSLogImage *updated)
 {
     unsigned i;
 
@@ -311,60 +308,151 @@ static int VerifyTargets(const struct Replay *replay, const struct NTFSLogImage 
 
         if (block->changed && !NTFSLogImageTarget(updated, block->target.file, block->target.attribute,
                                                   block->vbo, block->at, block->bytes)) {
-            fprintf(stderr, "Could not verify the recovered stream at image byte 0x%" PRIx64 "\n",
-                    block->at);
             return 0;
         }
     }
     return 1;
 }
 
-/* The caller owns this private copy and discards it on any failure. */
-int NTFSRecoverLogImage(FILE *file)
+void NTFSOverlayLogRecovery(const struct NTFSLogReplay *replay, uint64_t at, void *data, uint32_t bytes)
 {
-    struct Replay replay = {0};
-    struct NTFSLogImage *image = NTFSOpenLogImage(file), *updated = NULL;
+    unsigned low = 0, high = replay->blocks_count;
+    uint64_t end = at + bytes;
+
+    while (low < high) {
+        unsigned mid = low + (high - low) / 2;
+        const struct Block *block = replay->blocks[mid];
+
+        if (block->at + block->bytes <= at)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    for (; low < replay->blocks_count; ++low) {
+        const struct Block *block = replay->blocks[low];
+        uint64_t first = at > block->at ? at : block->at;
+        uint64_t stop = block->at + block->bytes;
+
+        if (block->at >= end)
+            break;
+        if (block->changed)
+            memcpy((uint8_t *)data + first - at, block->data + first - block->at,
+                   (stop < end ? stop : end) - first);
+    }
+}
+
+static int ReadOverlay(void *context, uint64_t at, void *data, uint32_t bytes)
+{
+    struct NTFSLogReplay *replay = context;
+    const struct NTFSLogSource *source = &replay->source.volume;
+
+    if (!source->read(source->context, at, data, bytes))
+        return 0;
+    NTFSOverlayLogRecovery(replay, at, data, bytes);
+    return 1;
+}
+
+void NTFSFreeLogRecovery(struct NTFSLogReplay *replay)
+{
+    unsigned i;
+
+    if (!replay)
+        return;
+    for (i = 0; i < replay->blocks_count; ++i)
+        free(replay->blocks[i]);
+    free(replay->blocks);
+    free(replay);
+}
+
+struct NTFSLogReplay *NTFSPrepareLogRecovery(const struct NTFSImageIO *io, unsigned block_limit,
+                                                int *hibernated)
+{
+    struct NTFSLogReplay *replay = NULL;
+    struct NTFSLogImage *image = NTFSOpenLogImage(io), *updated = NULL;
     struct NTFSLogWalk *walk = NULL;
     struct NTFSLogAnalysis analysis;
     uint8_t header[NTFS_LOG_SECTOR_BYTES];
     const struct NTFSLogSource *source;
+    struct NTFSImageIO overlay;
     uint32_t scratch_bytes;
     void *scratch;
     enum NTFSLogState state;
-    unsigned i;
-    int ok = 0;
+    int ok = 0, checked;
 
+    if (hibernated)
+        *hibernated = 0;
     if (!image || !NTFSLogImageCanRecover(image))
         goto done;
     source = NTFSLogImageSource(image);
     if (!source->read(source->context, 0, header, sizeof(header)) ||
-        !(scratch_bytes = NTFSLogScratchBytes(header)) || !(scratch = malloc(scratch_bytes)))
+        memcmp(header, "RSTR", 4) || !(scratch_bytes = NTFSLogScratchBytes(header)) ||
+        !(scratch = malloc(scratch_bytes)))
         goto done;
     state = NTFSInspectLog(source, header, scratch, scratch_bytes);
     free(scratch);
     if (state != NTFS_LOG_PENDING)
         goto done;
-    replay.image = image;
-    replay.geometry = NTFSLogImageGeometry(image);
+
+    replay = calloc(1, sizeof(*replay));
+    if (!replay)
+        goto done;
+    replay->source = *io;
+    replay->image = image;
+    replay->geometry = NTFSLogImageGeometry(image);
+    replay->blocks_limit = block_limit;
     walk = NTFSOpenLogWalk(source);
     if (!walk || NTFSLogNewest(walk) == UINT64_MAX)
         goto done;
-    replay.undo_lsn = NTFSLogNewest(walk) + 1;
-    if (!NTFSVisitLogUpdates(walk, &analysis, Apply, &replay) || !WriteUpdates(&replay))
+    replay->undo_lsn = NTFSLogNewest(walk) + 1;
+    if (!NTFSVisitLogUpdates(walk, &analysis, Apply, replay) || !EncodeUpdates(replay))
         goto done;
-    updated = NTFSOpenLogImage(file);
+    overlay = (struct NTFSImageIO){ .volume = { replay, io->volume.size, ReadOverlay } };
+    updated = NTFSOpenLogImage(&overlay);
     if (!updated || !NTFSLogImageSameStream(image, updated) ||
-        !VerifyTargets(&replay, updated) || !NTFSLogImageFinishRecovery(updated))
+        !VerifyTargets(replay, updated))
         goto done;
-    printf("Applied %" PRIu64 " redo and %" PRIu64 " undo records to the image copy\n",
-           replay.applied[0], replay.applied[1]);
-    ok = 1;
+    checked = NTFSLogImageCheckRecovery(updated);
+    if (hibernated)
+        *hibernated = checked < 0;
+    ok = checked > 0;
 done:
     NTFSCloseLogWalk(walk);
     NTFSCloseLogImage(updated);
     NTFSCloseLogImage(image);
-    for (i = 0; i < replay.blocks_count; ++i)
-        free(replay.blocks[i]);
-    free(replay.blocks);
+    if (!ok) {
+        NTFSFreeLogRecovery(replay);
+        return NULL;
+    }
+    /* Only the prepared sector contents are used after returning. */
+    replay->image = NULL;
+    replay->geometry = NULL;
+    return replay;
+}
+
+/* The caller owns a private copy and discards it if updating it fails. */
+int NTFSRecoverLogImage(const struct NTFSImageIO *io, uint64_t applied[2], int *hibernated)
+{
+    struct NTFSLogReplay *replay;
+    struct NTFSLogImage *updated;
+    unsigned i;
+    int ok = 0;
+
+    if (!io->write || !(replay = NTFSPrepareLogRecovery(io, 32768, hibernated)))
+        return 0;
+    for (i = 0; i < replay->blocks_count; ++i) {
+        const struct Block *block = replay->blocks[i];
+
+        if (block->changed && !io->write(io->volume.context, block->at, block->data, block->bytes))
+            goto done;
+    }
+    updated = NTFSOpenLogImage(io);
+    ok = updated && NTFSLogImageFinishRecovery(updated);
+    NTFSCloseLogImage(updated);
+    if (ok) {
+        applied[0] = replay->applied[0];
+        applied[1] = replay->applied[1];
+    }
+done:
+    NTFSFreeLogRecovery(replay);
     return ok;
 }

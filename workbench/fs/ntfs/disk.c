@@ -31,6 +31,7 @@
 #include "ntfs_protos.h"
 #include "journal.h"
 #include "ntfs_format.h"
+#include "ntfs_log_image.h"
 #include "cache.h"
 #include "support.h"
 
@@ -336,7 +337,7 @@ void ProcessDiskChange(void)
     D(bug("[NTFS] %s: Done\n", __func__));
 }
 
-static BOOL ReadChangeNumber(ULONG *number)
+BOOL NTFSReadChangeNumber(ULONG *number)
 {
     struct IOStdReq *io = &glob->diskioreq->iotd_Req;
 
@@ -389,7 +390,7 @@ static BOOL ProbeFixedWriteMedia(struct FSData *volume, ULONG *device_sectors)
 
     if (device_sectors)
         *device_sectors = geometry.dg_TotalSectors;
-    volume->write_media_checked = ReadChangeNumber(&volume->media_change);
+    volume->write_media_checked = NTFSReadChangeNumber(&volume->media_change);
     return volume->write_media_checked;
 }
 
@@ -402,7 +403,7 @@ static BOOL SameWriteMedia(struct FSData *volume)
 {
     ULONG current;
 
-    return glob->disk_inserted && ReadChangeNumber(&current) &&
+    return glob->disk_inserted && NTFSReadChangeNumber(&current) &&
         current == volume->media_change;
 }
 
@@ -522,8 +523,41 @@ static ULONG TransferDisk(struct FSData *volume, BOOL do_write, UQUAD sector, UL
     return io->io_Actual == bytes ? 0 : IOERR_BADLENGTH;
 }
 
+static int ReadNativeVolume(void *context, uint64_t at, void *data, uint32_t bytes)
+{
+    struct FSData *volume = context;
+    ULONG sector_bytes = 1u << SECTORSIZE_SHIFT;
+
+    return !((at | bytes) & (sector_bytes - 1)) && SameWriteMedia(volume) &&
+        !TransferDisk(volume, FALSE, at >> SECTORSIZE_SHIFT, bytes >> SECTORSIZE_SHIFT, data);
+}
+
+LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULONG initial_change)
+{
+    const unsigned block_limit = 2048;
+    struct NTFSImageIO io = { .volume = {
+        volume, partition_sectors << SECTORSIZE_SHIFT, ReadNativeVolume
+    } };
+
+    /* The replay stays private to this mount. The Windows journal
+     * remains available for the next system to recover the volume. */
+    if (partition_sectors != volume->total_sectors + 1)
+        return 0;
+    volume->media_change = initial_change;
+    if (!SameWriteMedia(volume))
+        return ERROR_DEVICE_NOT_MOUNTED;
+    volume->native_replay = NTFSPrepareLogRecovery(&io, block_limit, NULL);
+    if (volume->native_replay) {
+        volume->write_media_checked = TRUE;
+        volume->overwrite = volume->timestamps = FALSE;
+    }
+    return SameWriteMedia(volume) ? 0 : ERROR_DEVICE_NOT_MOUNTED;
+}
+
 ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nblocks, UBYTE *data)
 {
+    ULONG error;
+
     if (nblocks == 0)
         return 0;
     if (sector >= volume->total_sectors || nblocks > volume->total_sectors - sector ||
@@ -531,12 +565,21 @@ ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nbloc
         return IOERR_BADADDRESS;
 
     if (do_write) {
+        if (volume->native_replay)
+            return TDERR_WriteProt;
         if (volume != glob->data || !CheckWriteMedia(volume))
             return TDERR_DiskChanged;
         /* An incomplete transfer may also have changed the device cache. */
         volume->needs_update = TRUE;
     }
-    return TransferDisk(volume, do_write, sector, nblocks, data);
+    error = TransferDisk(volume, do_write, sector, nblocks, data);
+    if (!error && !do_write && volume->native_replay) {
+        if (!SameWriteMedia(volume))
+            return TDERR_DiskChanged;
+        NTFSOverlayLogRecovery(volume->native_replay, sector << SECTORSIZE_SHIFT,
+                               data, nblocks << SECTORSIZE_SHIFT);
+    }
+    return error;
 }
 
 /* Used before enabling writes, after mount geometry has bounded the tail. */

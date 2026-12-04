@@ -5,18 +5,22 @@
 #ifndef NTFS_LOG_IMAGE_H
 #define NTFS_LOG_IMAGE_H
 
-#include <stdio.h>
-
 #include "ntfs_log.h"
 
+struct NTFSImageIO {
+    struct NTFSLogSource volume;
+    int (*write)(void *, uint64_t, const void *, uint32_t);
+};
+
 struct NTFSLogImage;
+struct NTFSLogReplay;
 struct NTFSLogGeometry {
     uint64_t clusters;
     uint32_t cluster_bytes;
     uint32_t index_bytes;
 };
 
-struct NTFSLogImage *NTFSOpenLogImage(FILE *);
+struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *);
 void NTFSCloseLogImage(struct NTFSLogImage *);
 const struct NTFSLogSource *NTFSLogImageSource(const struct NTFSLogImage *);
 
@@ -29,6 +33,11 @@ int NTFSLogImageSameStream(const struct NTFSLogImage *, const struct NTFSLogImag
 int NTFSLogImageCanRecover(const struct NTFSLogImage *);
 int NTFSLogImageFinishRecovery(const struct NTFSLogImage *);
 
-int NTFSRecoverLogImage(FILE *);
+/* Returns -1 for hibernation, 0 for invalid metadata, 1 for supported data. */
+int NTFSLogImageCheckRecovery(const struct NTFSLogImage *);
+struct NTFSLogReplay *NTFSPrepareLogRecovery(const struct NTFSImageIO *, unsigned, int *hibernated);
+void NTFSFreeLogRecovery(struct NTFSLogReplay *);
+void NTFSOverlayLogRecovery(const struct NTFSLogReplay *, uint64_t, void *, uint32_t);
+int NTFSRecoverLogImage(const struct NTFSImageIO *, uint64_t applied[2], int *hibernated);
 
 #endif
