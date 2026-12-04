@@ -6625,18 +6625,23 @@ LONG ReadBootSector(struct FSData *fs_data )
             INIT_MFTATTRIB(&dir_entry.entry->attr, dir_entry.entry);
             attrentry = FindMFTAttrib(&dir_entry.entry->attr, AT_VOLUME_NAME);
             if ((attrentry) && (attrentry->residentflag == ATTR_RESIDENT_FORM) && (AROS_LE2LONG(attrentry->data.resident.value_length) > 0)) {
-                ULONG i, name_len = AROS_LE2LONG(attrentry->data.resident.value_length) / 2;
+                ULONG units = AROS_LE2LONG(attrentry->data.resident.value_length) / 2;
                 const UBYTE *name = (const UBYTE *)attrentry + AROS_LE2WORD(attrentry->data.resident.value_offset);
+                char *label;
+                ULONG name_len;
 
-                if (name_len > NTFS_FORMAT_MAX_LABEL)
-                    name_len = NTFS_FORMAT_MAX_LABEL;
-                fs_data->volume.name[0] = name_len;
-                for (i = 0; i < name_len; ++i) {
-                    UWORD unicode_char = NTFSGet16(name + 2 * i);
-
-                    fs_data->volume.name[i + 1] = glob->from_unicode ? glob->from_unicode[unicode_char] : '?';
+                if (units > NTFS_MAX_NAME_UNITS)
+                    units = NTFS_MAX_NAME_UNITS;
+                label = NTFSNameFromDisk(fs_data, name, units);
+                if (!label) {
+                    err = ERROR_NO_FREE_STORE;
+                    break;
                 }
+                name_len = NTFSNamePrefix(fs_data, label, strlen(label), NTFS_FORMAT_MAX_LABEL);
+                fs_data->volume.name[0] = name_len;
+                memcpy(fs_data->volume.name + 1, label, name_len);
                 fs_data->volume.name[name_len + 1] = '\0';
+                FreeVec(label);
 
                 D(bug("[NTFS] %s:\tVolumeLabel = '%s'\n", __func__, &fs_data->volume.name[1]));
             }
