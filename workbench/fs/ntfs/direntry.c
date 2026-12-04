@@ -416,6 +416,53 @@ static struct ListedName *ListedNameSlot(struct ListedName *names, ULONG limit,
     return names + slot;
 }
 
+static LONG RememberListedName(struct DirHandle *dir, struct ListedName name, BOOL *seen)
+{
+    struct ListedName *slot;
+
+    *seen = FALSE;
+    if (dir->listed_name_limit) {
+        slot = ListedNameSlot(dir->listed_names, dir->listed_name_limit, name);
+        if (slot->reference) {
+            *seen = TRUE;
+            return 0;
+        }
+    }
+    if (dir->listed_name_count >= dir->listed_name_limit / 2) {
+        ULONG limit = dir->listed_name_limit ? 2 * dir->listed_name_limit : 8, i;
+        struct ListedName *names;
+
+        if (limit <= dir->listed_name_limit || limit > UINT32_MAX / sizeof(*names))
+            return ERROR_NO_FREE_STORE;
+        names = AllocVec(limit * sizeof(*names), MEMF_CLEAR);
+        if (!names)
+            return ERROR_NO_FREE_STORE;
+        for (i = 0; i < dir->listed_name_limit; ++i) {
+            struct ListedName previous = dir->listed_names[i];
+
+            if (previous.reference)
+                *ListedNameSlot(names, limit, previous) = previous;
+        }
+        FreeVec(dir->listed_names);
+        dir->listed_names = names;
+        dir->listed_name_limit = limit;
+    }
+    *ListedNameSlot(dir->listed_names, dir->listed_name_limit, name) = name;
+    ++dir->listed_name_count;
+    return 0;
+}
+
+LONG RememberOriginalLink(struct DirHandle *dir, UQUAD parent, struct ListedName name)
+{
+    UQUAD record = name.reference & MFTREF_MASK;
+    BOOL seen;
+
+    if (dir->ioh.first_cluster == parent && record / 8 < dir->listed_bytes &&
+        (dir->listed_records[record / 8] & (1u << (record % 8))))
+        return RememberListedName(dir, name, &seen);
+    return 0;
+}
+
 static LONG TrackListedName(struct DirHandle *dir, const struct DirEntry *entry, BOOL *seen)
 {
     UQUAD record = entry->entry->mftrec_no;
@@ -423,39 +470,12 @@ static LONG TrackListedName(struct DirHandle *dir, const struct DirEntry *entry,
     *seen = FALSE;
     if (!(entry->entrytype & ATTR_DIRECTORY) && NTFSGet16(entry->entry->buf + 18) > 1) {
         struct ListedName name = { .reference = record | ((UQUAD)entry->entry->indexed_sequence << 48) };
-        struct ListedName *slot;
 
         if (!name.reference || !GetIndexNameInstance(dir, entry, &name.instance))
             return 0;
-        if (dir->listed_name_limit) {
-            slot = ListedNameSlot(dir->listed_names, dir->listed_name_limit, name);
-            if (slot->reference) {
-                *seen = TRUE;
-                return 0;
-            }
-        }
-        if (dir->listed_name_count >= dir->listed_name_limit / 2) {
-            ULONG limit = dir->listed_name_limit ? 2 * dir->listed_name_limit : 8, i;
-            struct ListedName *names;
-
-            if (limit <= dir->listed_name_limit || limit > UINT32_MAX / sizeof(*names))
-                return ERROR_NO_FREE_STORE;
-            names = AllocVec(limit * sizeof(*names), MEMF_CLEAR);
-            if (!names)
-                return ERROR_NO_FREE_STORE;
-            for (i = 0; i < dir->listed_name_limit; ++i) {
-                struct ListedName previous = dir->listed_names[i];
-
-                if (previous.reference)
-                    *ListedNameSlot(names, limit, previous) = previous;
-            }
-            FreeVec(dir->listed_names);
-            dir->listed_names = names;
-            dir->listed_name_limit = limit;
-        }
-        *ListedNameSlot(dir->listed_names, dir->listed_name_limit, name) = name;
-        ++dir->listed_name_count;
-    } else if (record / 8 < dir->listed_bytes) {
+        return RememberListedName(dir, name, seen);
+    }
+    if (record / 8 < dir->listed_bytes) {
         UBYTE bit = 1u << (record % 8);
 
         *seen = (dir->listed_records[record / 8] & bit) != 0;

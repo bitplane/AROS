@@ -760,6 +760,32 @@ void ProcessPackets(void)
             break;
         }
 
+        case ACTION_MAKE_LINK: {
+            struct ExtFileLock *relative = BADDR(pkt->dp_Arg1);
+            UBYTE *name = BADDR(pkt->dp_Arg2);
+            struct ExtFileLock *target;
+
+            if (pkt->dp_Arg4 != LINK_HARD) {
+                err = ERROR_ACTION_NOT_KNOWN;
+                break;
+            }
+            target = BADDR(pkt->dp_Arg3);
+            if (!name || !target) {
+                err = ERROR_REQUIRED_ARG_MISSING;
+                break;
+            }
+            if (target->fl_Task != glob->ourport) {
+                err = ERROR_RENAME_ACROSS_DEVICES;
+                break;
+            }
+            if ((err = TestLock(relative)) || (err = TestLock(target)))
+                break;
+            err = OpMakeHardLink(relative, AROS_BSTR_ADDR(name), AROS_BSTR_strlen(name), target);
+            if (!err)
+                res = DOSTRUE;
+            break;
+        }
+
         case ACTION_CREATE_DIR: {
             struct ExtFileLock *fl = BADDR(pkt->dp_Arg1);
             UBYTE *name = BADDR(pkt->dp_Arg2);
