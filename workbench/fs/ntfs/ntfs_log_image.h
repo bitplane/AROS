@@ -14,6 +14,14 @@ struct NTFSImageIO {
 
 struct NTFSLogImage;
 struct NTFSLogReplay;
+
+#define NTFS_MOUNT_LOG_BYTES (16u * 1024 * 1024)
+
+enum NTFSMountReplayStatus {
+    NTFS_MOUNT_REPLAY_NONE,
+    NTFS_MOUNT_REPLAY_SKIPPED,
+    NTFS_MOUNT_REPLAY_READY
+};
 struct NTFSLogGeometry {
     uint64_t clusters;
     uint32_t cluster_bytes;
@@ -35,7 +43,10 @@ int NTFSLogImageFinishRecovery(const struct NTFSLogImage *);
 
 /* Returns -1 for hibernation, 0 for invalid metadata, 1 for supported data. */
 int NTFSLogImageCheckRecovery(const struct NTFSLogImage *);
+int NTFSLogImageCheckMount(const struct NTFSLogImage *);
+int NTFSLogImageCheckMountRecord(const uint8_t *, uint64_t);
 struct NTFSLogReplay *NTFSPrepareLogRecovery(const struct NTFSImageIO *, unsigned, int *hibernated);
+struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *, enum NTFSMountReplayStatus *);
 void NTFSFreeLogRecovery(struct NTFSLogReplay *);
 void NTFSOverlayLogRecovery(const struct NTFSLogReplay *, uint64_t, void *, uint32_t);
 int NTFSRecoverLogImage(const struct NTFSImageIO *, uint64_t applied[2], int *hibernated);

@@ -284,7 +284,7 @@ fail:
     return 0;
 }
 
-static int EncodeUpdates(const struct NTFSLogReplay *replay)
+static int EncodeUpdates(const struct NTFSLogReplay *replay, int mount)
 {
     uint8_t storage[4096];
     unsigned i;
@@ -295,6 +295,9 @@ static int EncodeUpdates(const struct NTFSLogReplay *replay)
         if (!block->changed)
             continue;
         if (block->kind != RAW) {
+            if (mount && block->kind == FILE_RECORD &&
+                NTFSLogImageCheckMountRecord(block->data, block->vbo) <= 0)
+                return 0;
             if (block->kind == INDEX_RECORD &&
                 (!NTFSLogValidateIndex(block->data, block->bytes) ||
                  NTFSGet64(block->data + 16) != block->vbo / replay->geometry->cluster_bytes))
@@ -372,8 +375,9 @@ void NTFSFreeLogRecovery(struct NTFSLogReplay *replay)
     free(replay);
 }
 
-struct NTFSLogReplay *NTFSPrepareLogRecovery(const struct NTFSImageIO *io, unsigned block_limit,
-                                                int *hibernated)
+static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, unsigned block_limit,
+                                                 const struct NTFSLogLimits *limits, int *hibernated,
+                                                 enum NTFSMountReplayStatus *status)
 {
     struct NTFSLogReplay *replay = NULL;
     struct NTFSLogImage *image = NTFSOpenLogImage(io), *updated = NULL;
@@ -392,13 +396,33 @@ struct NTFSLogReplay *NTFSPrepareLogRecovery(const struct NTFSImageIO *io, unsig
     if (!image || !NTFSLogImageCanRecover(image))
         goto done;
     source = NTFSLogImageSource(image);
-    if (!source->read(source->context, 0, header, sizeof(header)) ||
-        memcmp(header, "RSTR", 4) || !(scratch_bytes = NTFSLogScratchBytes(header)) ||
-        !(scratch = malloc(scratch_bytes)))
+    if (!source->read(source->context, 0, header, sizeof(header)) || memcmp(header, "RSTR", 4))
         goto done;
+    if (status)
+        *status = NTFS_MOUNT_REPLAY_SKIPPED;
+    scratch_bytes = NTFSLogScratchBytes(header);
+    if (!scratch_bytes || !(scratch = malloc(scratch_bytes)))
+        goto done;
+    if (limits && source->size > NTFS_MOUNT_LOG_BYTES) {
+        struct NTFSLogRestart restart;
+
+        /* A clean restart flag is cheap to check. An active checkpoint
+         * on a large log needs the offline tool, even if it proves clean. */
+        state = NTFSSelectLogRestart(source, header, scratch, scratch_bytes, &restart) == 1 &&
+            restart.clean ? NTFS_LOG_CLEAN : NTFS_LOG_PENDING;
+        free(scratch);
+        if (status && state == NTFS_LOG_CLEAN)
+            *status = NTFS_MOUNT_REPLAY_NONE;
+        goto done;
+    }
     state = NTFSInspectLog(source, header, scratch, scratch_bytes);
     free(scratch);
-    if (state != NTFS_LOG_PENDING)
+    if (state != NTFS_LOG_PENDING) {
+        if (status && state == NTFS_LOG_CLEAN)
+            *status = NTFS_MOUNT_REPLAY_NONE;
+        goto done;
+    }
+    if (limits && NTFSLogImageCheckMount(image) < 0)
         goto done;
 
     replay = calloc(1, sizeof(*replay));
@@ -408,18 +432,18 @@ struct NTFSLogReplay *NTFSPrepareLogRecovery(const struct NTFSImageIO *io, unsig
     replay->image = image;
     replay->geometry = NTFSLogImageGeometry(image);
     replay->blocks_limit = block_limit;
-    walk = NTFSOpenLogWalk(source);
+    walk = NTFSOpenLogWalk(source, limits);
     if (!walk)
         goto done;
     replay->newest = NTFSLogNewest(walk);
-    if (!NTFSVisitLogUpdates(walk, &analysis, Apply, replay) || !EncodeUpdates(replay))
+    if (!NTFSVisitLogUpdates(walk, &analysis, Apply, replay) || !EncodeUpdates(replay, limits != NULL))
         goto done;
     overlay = (struct NTFSImageIO){ .volume = { replay, io->volume.size, ReadOverlay } };
     updated = NTFSOpenLogImage(&overlay);
     if (!updated || !NTFSLogImageSameStream(image, updated) ||
         !VerifyTargets(replay, updated))
         goto done;
-    checked = NTFSLogImageCheckRecovery(updated);
+    checked = limits ? NTFSLogImageCheckMount(updated) : NTFSLogImageCheckRecovery(updated);
     if (hibernated)
         *hibernated = checked < 0;
     ok = checked > 0;
@@ -434,6 +458,75 @@ done:
     /* Only the prepared sector contents are used after returning. */
     replay->image = NULL;
     replay->geometry = NULL;
+    replay->source = (struct NTFSImageIO){0};
+    if (status)
+        *status = NTFS_MOUNT_REPLAY_READY;
+    return replay;
+}
+
+struct NTFSLogReplay *NTFSPrepareLogRecovery(const struct NTFSImageIO *io, unsigned block_limit,
+                                             int *hibernated)
+{
+    return PrepareLogRecovery(io, block_limit, NULL, hibernated, NULL);
+}
+
+struct MountReads {
+    const struct NTFSLogSource *source;
+    uint32_t bytes_left, calls_left;
+    int limited;
+};
+
+static int ReadForMountReplay(void *context, uint64_t at, void *data, uint32_t bytes)
+{
+    struct MountReads *reads = context;
+
+    if (reads->limited || bytes > reads->bytes_left || !reads->calls_left) {
+        reads->limited = 1;
+        return 0;
+    }
+    reads->bytes_left -= bytes;
+    --reads->calls_left;
+    return reads->source->read(reads->source->context, at, data, bytes);
+}
+
+struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
+                                                  enum NTFSMountReplayStatus *status)
+{
+    /* Bound reads and peak scratch memory separately from the overlay.
+     * Offline recovery retains its larger limits. */
+    static const struct NTFSLogLimits limits = {
+        .record_bytes = 128u * 1024,
+        .record_reads = 32768,
+        .transactions = 256,
+        .dirty_clusters = 16384,
+        .undo_records = 8192
+    };
+    struct MountReads reads = { .source = &io->volume, .bytes_left = 32u * 1024 * 1024, .calls_left = 8192 };
+    struct NTFSImageIO bounded = { .volume = { &reads, io->volume.size, ReadForMountReplay } };
+    struct NTFSLogReplay *replay;
+
+    /* The handler separately verifies an explicitly writable mount when
+     * no native replay is available or applicable. */
+    *status = NTFS_MOUNT_REPLAY_NONE;
+    replay = PrepareLogRecovery(&bounded, 1024, &limits, NULL, status);
+    if (reads.limited) {
+        NTFSFreeLogRecovery(replay);
+        *status = NTFS_MOUNT_REPLAY_SKIPPED;
+        return NULL;
+    }
+    if (replay) {
+        unsigned i, kept = 0;
+
+        for (i = 0; i < replay->blocks_count; ++i) {
+            struct Block *block = replay->blocks[i];
+
+            if (block->changed)
+                replay->blocks[kept++] = block;
+            else
+                free(block);
+        }
+        replay->blocks_count = kept;
+    }
     return replay;
 }
 

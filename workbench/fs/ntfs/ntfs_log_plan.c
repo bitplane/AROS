@@ -38,6 +38,7 @@ struct Transactions {
     struct Transaction *entries;
     unsigned count;
     unsigned capacity;
+    unsigned limit;
 };
 
 struct DirtyCluster {
@@ -56,14 +57,15 @@ struct ReplayTables {
     size_t undo_count;
     size_t undo_capacity;
     unsigned attribute_stride;
+    size_t dirty_limit, undo_limit;
 };
 
-static void *GrowArray(void *array, size_t *capacity, size_t bytes)
+static void *GrowArray(void *array, size_t *capacity, size_t bytes, size_t limit)
 {
     size_t count = *capacity ? *capacity * 2 : 64;
     void *allocated;
 
-    if (count > SIZE_MAX / bytes || count > 1048576)
+    if (count > SIZE_MAX / bytes || count > limit)
         return NULL;
     allocated = realloc(array, count * bytes);
     if (allocated)
@@ -78,7 +80,7 @@ static int IndexDirtyCluster(struct ReplayTables *tables, uint16_t id, uint64_t 
         return 1;
     if (tables->dirty_count == tables->dirty_capacity) {
         struct DirtyCluster *entries = GrowArray(tables->dirty, &tables->dirty_capacity,
-                                                  sizeof(*entries));
+                                                  sizeof(*entries), tables->dirty_limit);
 
         if (!entries)
             return 0;
@@ -193,7 +195,7 @@ static struct Transaction *AddTransaction(struct Transactions *transactions, uin
         struct Transaction *entries;
 
         /* Recovery analysis is optional. Bound memory and lookup cost. */
-        if (capacity > 4096)
+        if (capacity > transactions->limit)
             return NULL;
         entries = realloc(transactions->entries, capacity * sizeof(*entries));
         if (!entries)
@@ -364,7 +366,7 @@ static int CountUndo(struct NTFSLogWalk *walk, const struct Transactions *transa
                 if (tables) {
                     if (tables->undo_count == tables->undo_capacity) {
                         uint64_t *entries = GrowArray(tables->undo, &tables->undo_capacity,
-                                                      sizeof(*entries));
+                                                      sizeof(*entries), tables->undo_limit);
 
                         if (!entries)
                             return 0;
@@ -386,7 +388,8 @@ static int AnalyzeLog(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analysis
                       struct ReplayTables *tables)
 {
     struct NTFSLogAnalysis result = {0};
-    struct Transactions transactions = {0};
+    const struct NTFSLogLimits *limits = NTFSLogWalkLimits(walk);
+    struct Transactions transactions = { .limit = limits ? limits->transactions : 4096 };
     uint64_t lsn;
     int ok = 0, legacy;
 
@@ -548,7 +551,11 @@ static int VisitUpdate(const struct ReplayTables *tables, const struct NTFSLogRe
 int NTFSVisitLogUpdates(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analysis,
                         NTFSVisitLogUpdate visit, void *context)
 {
-    struct ReplayTables tables = {0};
+    const struct NTFSLogLimits *limits = NTFSLogWalkLimits(walk);
+    struct ReplayTables tables = {
+        .dirty_limit = limits ? limits->dirty_clusters : 1048576,
+        .undo_limit = limits ? limits->undo_records : 1048576
+    };
     uint64_t lsn;
     size_t i;
     int ok = 0;

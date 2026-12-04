@@ -20,5 +20,7 @@ int NTFSLogPatchFile(uint8_t *, unsigned, const struct NTFSLogPatch *);
 int NTFSLogPatchIndex(uint8_t *, unsigned, const struct NTFSLogPatch *);
 
 int NTFSLogValidateIndex(uint8_t *, unsigned);
+typedef int (*NTFSVisitIndexKey)(void *, const uint8_t *, unsigned, const uint8_t *);
+int NTFSLogVisitIndexKeys(uint8_t *, unsigned, int resident, NTFSVisitIndexKey, void *);
 
 #endif
