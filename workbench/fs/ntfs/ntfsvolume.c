@@ -361,7 +361,7 @@ int main(int argc, char **argv)
               "       NTFSVolume recover IMAGE NEW_IMAGE\n"
               "       NTFSVolume format NEW_IMAGE LABEL [SIZE_MIB [START_SECTOR]]\n"
               "START_SECTOR binds the journal to its destination partition in 512-byte sectors (default 0).\n"
-              "Recover takes an offline raw NTFS 3.1 volume image with an LFS 2.0 log.\n",
+              "Recover takes an offline raw NTFS 3.1 volume image with an LFS 1.1 or 2.0 log.\n",
               stderr);
         return 20;
     }

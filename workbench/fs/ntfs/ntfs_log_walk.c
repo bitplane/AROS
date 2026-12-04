@@ -9,6 +9,7 @@
 #include "ntfs_log_walk.h"
 #include "ntfs_record.h"
 
+#define LOG1_TAIL_PAGES 2u
 #define LOG2_TAIL_PAGES 32u
 #define LOG_RECORD_HEADER_BYTES 48u
 #define LOG_PAGE_RECORD_END 1u
@@ -41,6 +42,11 @@ static int ReadPage(struct NTFSLogWalk *walk, uint64_t offset, uint8_t *page)
         NTFSDecodeLogPage(page, &walk->restart);
 }
 
+static uint64_t TailLSN(const struct NTFSLogWalk *walk, const uint8_t *page)
+{
+    return NTFSGet64(page + (walk->restart.major == 1 ? 32u : 8u));
+}
+
 /* Select the newest checked copy that can hold the requested LSN. */
 static int ChoosePage(struct NTFSLogWalk *walk, uint64_t home, uint64_t lsn)
 {
@@ -62,8 +68,10 @@ static int ChoosePage(struct NTFSLogWalk *walk, uint64_t home, uint64_t lsn)
             (tail->last == last && at_home))
             continue;
         if (!ReadPage(walk, tail->source, walk->candidate) ||
-            NTFSGet64(walk->candidate + 8) != tail->last)
+            TailLSN(walk, walk->candidate) != tail->last)
             return 0;
+        if (walk->restart.major == 1)
+            NTFSPut64(walk->candidate + 8, tail->last);
         if (tail->last == last) {
             if (memcmp(walk->page, walk->candidate, walk->restart.record_page))
                 ambiguous = 1;
@@ -102,7 +110,7 @@ static int IndexPages(struct NTFSLogWalk *walk)
 
         if (!walk->source.read(walk->source.context, at, walk->page, page_bytes))
             return 0;
-        last = NTFSGet64(walk->page + 8);
+        last = at < walk->first ? TailLSN(walk, walk->page) : NTFSGet64(walk->page + 8);
         if (!NTFSDecodeLogPage(walk->page, restart)) {
             /* A newer torn record page can hide changes after the last
              * complete record we can read. Do not treat that as the end. */
@@ -110,17 +118,19 @@ static int IndexPages(struct NTFSLogWalk *walk)
                 walk->torn_last = last;
             continue;
         }
-        last = NTFSGet64(walk->page + 8);
+        last = at < walk->first ? TailLSN(walk, walk->page) : NTFSGet64(walk->page + 8);
         end = NTFSGet64(walk->page + 32);
         record_end = (NTFSGet32(walk->page + 16) & LOG_PAGE_RECORD_END) != 0;
         if (record_end && end > walk->newest)
             walk->newest = end;
         if (at < walk->first && last) {
-            /* LFS 2.0 records the destination page's stream offset.
-             * A continuation's last LSN can refer to an earlier page. */
-            uint64_t home = NTFSGet32(walk->page + 60);
+            /* LFS 1.1 puts the destination in place of LastLsn and
+             * uses LastEndLsn to identify the staged version. */
+            uint64_t home = restart->major == 1 ? NTFSGet64(walk->page + 8) :
+                NTFSGet32(walk->page + 60);
 
-            if (home < walk->first || home >= restart->size || home % page_bytes)
+            if ((restart->major == 1 && !record_end) || home < walk->first ||
+                home >= restart->size || home % page_bytes)
                 return 0;
             walk->tails[walk->tail_count++] = (struct TailPage){ at, home, last };
         }
@@ -151,8 +161,9 @@ struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *source)
         const struct NTFSLogRestart *r = &walk->restart;
         uint32_t both = r->record_page > r->system_page ? r->record_page : r->system_page;
 
-        walk->first = 2u * r->system_page + LOG2_TAIL_PAGES * r->record_page;
-        if (r->major != 2 || r->record_page != 4096 || !r->ntfs_client ||
+        walk->first = 2u * r->system_page +
+            (r->major == 1 ? LOG1_TAIL_PAGES : LOG2_TAIL_PAGES) * r->record_page;
+        if (r->record_page != 4096 || !r->ntfs_client ||
             !r->checkpoint || r->size != source->size ||
             r->sequence_bits < 3 || r->sequence_bits >= 64 ||
             NTFSLogOffset(UINT64_MAX, r->sequence_bits) < r->size - 8 ||

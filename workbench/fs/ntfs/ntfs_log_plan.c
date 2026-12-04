@@ -15,6 +15,7 @@
 #define UPDATE_HEADER_BYTES 32u
 #define TABLE_HEADER_BYTES 24u
 #define OPEN_ATTRIBUTE_BYTES 40u
+#define LEGACY_OPEN_ATTRIBUTE_BYTES 44u
 #define DIRTY_PAGE_BYTES 32u
 #define TRANSACTION_BYTES 40u
 #define TRANSACTION_ACTIVE 1u
@@ -53,6 +54,7 @@ struct ReplayTables {
     size_t dirty_capacity;
     size_t undo_count;
     size_t undo_capacity;
+    unsigned attribute_stride;
 };
 
 static void *GrowArray(void *array, size_t *capacity, size_t bytes)
@@ -85,17 +87,18 @@ static int IndexDirtyCluster(struct ReplayTables *tables, uint16_t id, uint64_t 
     return 1;
 }
 
-static int IndexAttribute(struct ReplayTables *tables, unsigned id, const uint8_t *entry)
+static int IndexAttribute(struct ReplayTables *tables, unsigned id, const uint8_t *entry,
+                          int legacy)
 {
-    uint64_t reference = NTFSGet64(entry + 16);
-    uint32_t type = NTFSGet32(entry + 8);
+    uint64_t reference = NTFSGet64(entry + (legacy ? 8 : 16));
+    uint32_t type = NTFSGet32(entry + (legacy ? 28 : 8));
     struct NTFSLogTarget *target;
 
     if (!tables)
         return 1;
-    if (id < TABLE_HEADER_BYTES || id > UINT16_MAX || id % 8 || !type)
+    if (id < TABLE_HEADER_BYTES || id > UINT16_MAX || id % tables->attribute_stride || !type)
         return 0;
-    target = &tables->attributes[id / 8];
+    target = &tables->attributes[id / tables->attribute_stride];
     /* Later references would be ambiguous if two streams shared a slot. */
     if (target->attribute && (type != target->attribute || reference != target->file))
         return 0;
@@ -203,20 +206,29 @@ static struct Transaction *AddTransaction(struct Transactions *transactions, uin
 }
 
 static int ReadCheckpoint(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analysis,
-                          struct Transactions *transactions, struct ReplayTables *tables)
+                          struct Transactions *transactions, struct ReplayTables *tables, int *legacy)
 {
     struct NTFSLogRecord record;
     struct NTFSLogUpdate update;
     struct RestartTable table;
     uint64_t locations[4];
     uint32_t lengths[4];
-    unsigned i, j;
+    unsigned i, j, dirty_bytes, attribute_bytes;
 
     analysis->checkpoint = NTFSLogCheckpoint(walk);
     analysis->newest = NTFSLogNewest(walk);
     if (!NTFSReadLogRecord(walk, analysis->checkpoint, &record) || record.type != CLIENT_CHECKPOINT ||
-        record.bytes < CHECKPOINT_BYTES || NTFSGet32(record.data) != 1)
+        record.bytes < CHECKPOINT_BYTES || NTFSGet32(record.data) > 1 || NTFSGet32(record.data + 4))
         return 0;
+    *legacy = NTFSGet32(record.data) == 0;
+    dirty_bytes = DIRTY_PAGE_BYTES + (*legacy ? 4 : 0);
+    attribute_bytes = *legacy ? LEGACY_OPEN_ATTRIBUTE_BYTES : OPEN_ATTRIBUTE_BYTES;
+    if (tables) {
+        tables->attribute_stride = *legacy ? 4 : 8;
+        tables->attributes = calloc(UINT16_MAX / tables->attribute_stride + 1u, sizeof(*tables->attributes));
+        if (!tables->attributes)
+            return 0;
+    }
     analysis->start = NTFSGet64(record.data + 8);
     if (!analysis->start)
         analysis->start = analysis->checkpoint;
@@ -239,9 +251,9 @@ static int ReadCheckpoint(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *anal
             continue;
         if (!DecodeTable(&update, &table))
             return 0;
-        if (i == 0 && table.bytes != OPEN_ATTRIBUTE_BYTES)
+        if (i == 0 && table.bytes != attribute_bytes)
             return 0;
-        if (i == 2 && table.bytes < DIRTY_PAGE_BYTES + 8)
+        if (i == 2 && table.bytes < dirty_bytes + 8)
             return 0;
         if (i == 3 && table.bytes < TRANSACTION_BYTES)
             return 0;
@@ -251,20 +263,30 @@ static int ReadCheckpoint(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *anal
             if (NTFSGet32(entry) != UINT32_MAX)
                 continue;
             if (i == 0) {
-                if (!IndexAttribute(tables, TABLE_HEADER_BYTES + j * table.bytes, entry))
+                unsigned id = TABLE_HEADER_BYTES + j * table.bytes;
+
+                /* The legacy table can store a logical slot separately
+                 * from the on-disk stride of its checkpoint entries. */
+                if (*legacy) {
+                    id = NTFSGet32(entry + 4);
+                    if (id != TABLE_HEADER_BYTES + j * OPEN_ATTRIBUTE_BYTES &&
+                        id != TABLE_HEADER_BYTES + j * attribute_bytes)
+                        return 0;
+                }
+                if (!IndexAttribute(tables, id, entry, *legacy))
                     return 0;
             } else if (i == 2) {
-                uint64_t oldest = NTFSGet64(entry + 24);
+                uint64_t oldest = NTFSGet64(entry + dirty_bytes - 8);
                 uint32_t clusters = NTFSGet32(entry + 12);
                 uint32_t id = NTFSGet32(entry + 4), n;
-                uint64_t vcn = NTFSGet64(entry + 16);
+                uint64_t vcn = NTFSGet64(entry + dirty_bytes - 16);
 
                 if (!oldest || oldest >= analysis->checkpoint || !clusters ||
-                    clusters > (table.bytes - DIRTY_PAGE_BYTES) / 8u ||
+                    clusters > (table.bytes - dirty_bytes) / 8u ||
                     vcn > UINT64_MAX - (clusters - 1u) || id > UINT16_MAX)
                     return 0;
                 for (n = 0; n < clusters && tables; ++n)
-                    if (!IndexDirtyCluster(tables, id, vcn + n, oldest, NTFSGet64(entry + 32 + 8 * n)))
+                    if (!IndexDirtyCluster(tables, id, vcn + n, oldest, NTFSGet64(entry + dirty_bytes + 8 * n)))
                         return 0;
                 ++analysis->dirty_pages;
                 if (oldest < analysis->redo_start)
@@ -287,7 +309,7 @@ static int ReadCheckpoint(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *anal
 }
 
 static int TrackTransaction(struct Transactions *transactions, const struct NTFSLogRecord *record,
-                            const struct NTFSLogUpdate *update)
+                            const struct NTFSLogUpdate *update, int legacy)
 {
     struct Transaction *transaction = FindTransaction(transactions, record->transaction);
 
@@ -301,7 +323,7 @@ static int TrackTransaction(struct Transactions *transactions, const struct NTFS
         /* Prepared and committed transactions require their own state transitions. */
         return 0;
     case NTFS_LOG_OPEN_ATTRIBUTE:
-        if (update->redo_present < OPEN_ATTRIBUTE_BYTES)
+        if (update->redo_present < (legacy ? LEGACY_OPEN_ATTRIBUTE_BYTES : OPEN_ATTRIBUTE_BYTES))
             return 0;
         break;
     }
@@ -365,9 +387,9 @@ static int AnalyzeLog(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analysis
     struct NTFSLogAnalysis result = {0};
     struct Transactions transactions = {0};
     uint64_t lsn;
-    int ok = 0;
+    int ok = 0, legacy;
 
-    if (!ReadCheckpoint(walk, &result, &transactions, tables))
+    if (!ReadCheckpoint(walk, &result, &transactions, tables, &legacy))
         goto done;
 
     lsn = result.redo_start;
@@ -379,7 +401,7 @@ static int AnalyzeLog(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analysis
             goto done;
         if (record.type == CLIENT_OPERATION) {
             if (!NTFSLogUpdate(&record, &update) ||
-                (lsn >= result.start && !TrackTransaction(&transactions, &record, &update)))
+                (lsn >= result.start && !TrackTransaction(&transactions, &record, &update, legacy)))
                 goto done;
             if (tables && lsn >= result.start) {
                 uint16_t id = NTFSGet16(record.data + 12);
@@ -388,7 +410,7 @@ static int AnalyzeLog(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analysis
                 unsigned n;
 
                 if (update.redo == NTFS_LOG_OPEN_ATTRIBUTE) {
-                    if (!IndexAttribute(tables, id, update.redo_data))
+                    if (!IndexAttribute(tables, id, update.redo_data, legacy))
                         goto done;
                 } else if (clusters) {
                     if (vcn > UINT64_MAX - (clusters - 1u))
@@ -517,9 +539,9 @@ static int VisitUpdate(const struct ReplayTables *tables, const struct NTFSLogRe
     }
     if (!should_apply)
         return 1;
-    if (id % 8 || !tables->attributes[id / 8].attribute)
+    if (id % tables->attribute_stride || !tables->attributes[id / tables->attribute_stride].attribute)
         return 0;
-    return visit(context, &tables->attributes[id / 8], record, &update, undo);
+    return visit(context, &tables->attributes[id / tables->attribute_stride], record, &update, undo);
 }
 
 int NTFSVisitLogUpdates(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analysis,
@@ -530,8 +552,7 @@ int NTFSVisitLogUpdates(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analys
     size_t i;
     int ok = 0;
 
-    tables.attributes = calloc(UINT16_MAX / 8u + 1u, sizeof(*tables.attributes));
-    if (!tables.attributes || !AnalyzeLog(walk, analysis, &tables) ||
+    if (!AnalyzeLog(walk, analysis, &tables) ||
         !MergeDirtyClusters(&tables))
         goto done;
     lsn = analysis->redo_start;
