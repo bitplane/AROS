@@ -243,7 +243,41 @@ int NTFSSelectLogRestart(const struct NTFSLogSource *source, const uint8_t *head
                          a.client_sequence != b.client_sequence || a.checkpoint != b.checkpoint))
         return -1;
     *latest = a.lsn >= b.lsn ? a : b;
+    latest->restart_page_offset = a.lsn >= b.lsn ? 0 : bytes;
     return 1;
+}
+
+uint32_t NTFSBuildCleanLogRestart(const struct NTFSLogSource *source, const uint8_t *header,
+                                  uint8_t *scratch, uint32_t scratch_bytes, uint64_t lsn,
+                                  uint32_t record_bytes)
+{
+    struct NTFSLogRestart restart;
+    uint32_t bytes;
+    uint8_t *area, *client;
+
+    if (NTFSSelectLogRestart(source, header, scratch, scratch_bytes, &restart) != 1 ||
+        restart.clean || !restart.ntfs_client || restart.client != 0 || lsn < restart.lsn)
+        return 0;
+    bytes = restart.system_page;
+    if (bytes > scratch_bytes / 2 ||
+        !source->read(source->context, restart.restart_page_offset, scratch, bytes) ||
+        !DecodeLogRestart(scratch, bytes, source->size, &restart) || !restart.ntfs_client)
+        return 0;
+    area = scratch + NTFSGet16(scratch + 24);
+    if (NTFSGet16(area + 8) != 1)
+        return 0;
+    client = area + NTFSGet16(area + 22);
+    NTFSPut64(area, lsn);
+    NTFSPut16(area + 10, 0); /* the only client returns to the free list */
+    NTFSPut16(area + 12, LOG_NO_CLIENT);
+    NTFSPut16(area + 14, NTFSGet16(area + 14) | LOG_CLEAN_DISMOUNT);
+    NTFSPut32(area + 32, record_bytes);
+    NTFSPut64(client, 0);
+    NTFSPut64(client + 8, 0);
+    if (NTFSEncodeRecord(scratch, scratch + bytes, bytes, "RSTR") != NTFS_RECORD_OK)
+        return 0;
+    memcpy(scratch, scratch + bytes, bytes);
+    return bytes;
 }
 
 enum NTFSLogState NTFSInspectLog(const struct NTFSLogSource *source, const uint8_t *header,

@@ -27,6 +27,7 @@ struct NTFSLogRestart {
     uint64_t checkpoint;
     uint64_t size;
     uint32_t system_page;
+    uint32_t restart_page_offset;
     uint32_t record_page;
     uint32_t sequence_bits;
     uint16_t record_header;
@@ -40,6 +41,8 @@ struct NTFSLogRestart {
 
 /* The restart area can be selected, unreadable (0), or contradictory (-1). */
 int NTFSSelectLogRestart(const struct NTFSLogSource *, const uint8_t *, uint8_t *, uint32_t, struct NTFSLogRestart *);
+uint32_t NTFSBuildCleanLogRestart(const struct NTFSLogSource *, const uint8_t *,
+                                  uint8_t *, uint32_t, uint64_t, uint32_t);
 int NTFSDecodeLogPage(uint8_t *, const struct NTFSLogRestart *);
 uint64_t NTFSLogOffset(uint64_t, uint32_t);
 
