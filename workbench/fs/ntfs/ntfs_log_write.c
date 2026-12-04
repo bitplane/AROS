@@ -20,7 +20,9 @@
 #define LOG_RECORD_END 1u
 #define LOG_CHECKPOINT_BYTES 112u
 #define LOG_OPEN_ATTRIBUTE_BYTES 80u
-#define LOG_OPERATION_BYTES 40u
+#define LOG_OPERATION_HEADER_BYTES 32u
+#define LOG_OPERATION_BYTES (LOG_OPERATION_HEADER_BYTES + 8u)
+#define LOG_FILE_SECTORS (NTFS_NATIVE_FILE_BYTES / NTFS_LOG_SECTOR_BYTES)
 
 struct LogPage {
     uint8_t *page;
@@ -41,7 +43,7 @@ struct LogWriter {
 };
 
 _Static_assert(LOG_DATA + 5 * LOG_HEADER + 2 * LOG_CHECKPOINT_BYTES + LOG_OPEN_ATTRIBUTE_BYTES +
-               LOG_OPERATION_BYTES + 2 * NTFS_NATIVE_FILE_BYTES +
+               LOG_OPERATION_HEADER_BYTES + LOG_FILE_SECTORS * 8u + 2 * NTFS_NATIVE_FILE_BYTES +
                2 * LOG_OPERATION_BYTES <= NTFS_WRITE_LOG_PAGE, "resident transaction must fit in one log page");
 
 static unsigned LogOffsetBits(uint64_t size)
@@ -168,31 +170,36 @@ static void BuildPreviousPage(uint8_t *page, uint64_t home, uint64_t sequence)
 
 static int AppendResidentUpdate(struct LogWriter *writer, const struct NTFSResidentWrite *change)
 {
-    unsigned undo_offset = LOG_OPERATION_BYTES + NTFS_NATIVE_FILE_BYTES;
+    unsigned clusters = (change->sector_in_cluster + LOG_FILE_SECTORS +
+        change->sectors_per_cluster - 1) / change->sectors_per_cluster;
+    unsigned redo_offset = LOG_OPERATION_HEADER_BYTES + clusters * 8u;
+    unsigned undo_offset = redo_offset + NTFS_NATIVE_FILE_BYTES;
     uint8_t *record = AppendOperation(writer, NTFS_LOG_INITIALIZE_FILE, NTFS_LOG_INITIALIZE_FILE,
                                        undo_offset + NTFS_NATIVE_FILE_BYTES, 0);
+    uint8_t *redo;
+    unsigned i;
 
     if (!record)
         return 0;
     NTFSPut64(record - LOG_HEADER + 16, writer->undo_head);
     writer->undo_head = writer->page.last;
+    NTFSPut16(record + 4, redo_offset);
     NTFSPut16(record + 6, NTFS_NATIVE_FILE_BYTES);
     NTFSPut16(record + 8, undo_offset);
     NTFSPut16(record + 10, NTFS_NATIVE_FILE_BYTES);
-    NTFSPut16(record + 14, 1);
+    NTFSPut16(record + 14, clusters);
     NTFSPut16(record + 20, change->sector_in_cluster);
-    NTFSPut16(record + 22, NTFS_NATIVE_FILE_BYTES / NTFS_LOG_SECTOR_BYTES);
+    NTFSPut16(record + 22, LOG_FILE_SECTORS);
     NTFSPut64(record + 24, change->vcn);
-    NTFSPut64(record + 32, change->lcn);
+    for (i = 0; i < clusters; ++i)
+        NTFSPut64(record + LOG_OPERATION_HEADER_BYTES + i * 8u, change->lcn + i);
     /* Replay can replace the entire FILE record even if the home write
      * interrupted its update sequence. Keep the full preimage for undo. */
-    memcpy(record + LOG_OPERATION_BYTES, change->before_record, NTFS_NATIVE_FILE_BYTES);
-    memcpy(record + LOG_OPERATION_BYTES + change->value_offset,
-           change->after, change->bytes);
+    redo = record + redo_offset;
+    memcpy(redo, change->before_record, NTFS_NATIVE_FILE_BYTES);
+    memcpy(redo + change->value_offset, change->after, change->bytes);
     memcpy(record + undo_offset, change->before_record, NTFS_NATIVE_FILE_BYTES);
     if (writer->home) {
-        uint8_t *redo = record + LOG_OPERATION_BYTES;
-
         /* Encode the exact image logged for redo, with the same FILE LSN
          * and update sequence that replay would put on disk. */
         NTFSPut64(redo + 8, writer->page.last);
