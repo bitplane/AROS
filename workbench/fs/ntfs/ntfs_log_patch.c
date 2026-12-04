@@ -110,6 +110,11 @@ static int ChangeEntry(uint8_t *block, unsigned pos, unsigned length, const stru
             return 0;
         return Store(block, pos + length, pos + length - 8, patch->data, 8);
     case NTFS_LOG_UPDATE_ROOT_NAME:
+        /* Windows captures use the whole duplicated-information field.
+         * The position of a short root update is unverified. */
+        if (patch->bytes != 56)
+            return 0;
+        /* Fall through. */
     case NTFS_LOG_UPDATE_INDEX_NAME:
         bytes = NTFSGet16(block + pos + 10);
         if (bytes < 8 || patch->bytes > bytes - 8)
@@ -384,9 +389,12 @@ int NTFSLogPatchFile(uint8_t *file, unsigned size, const struct NTFSLogPatch *pa
     used = NTFSGet32(file + 24);
     if (first < FILE_HEADER || first > used || used > size)
         return 0;
-    if (patch->operation == NTFS_LOG_ZERO_RECORD_TAIL)
-        return at + patch->attribute_offset >= first &&
-            Store(file, size, at + patch->attribute_offset, patch->data, patch->bytes);
+    if (patch->operation == NTFS_LOG_ZERO_RECORD_TAIL) {
+        unsigned start = at + patch->attribute_offset;
+
+        return start >= first && start <= size && patch->bytes == size - start &&
+            Store(file, size, start, patch->data, patch->bytes);
+    }
     if (!FindAttribute(file, first, used, at, &length))
         return 0;
     if (patch->operation == NTFS_LOG_CREATE_ATTRIBUTE) {
