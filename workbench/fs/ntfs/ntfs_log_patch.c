@@ -12,6 +12,7 @@
 #define INDEX_HEADER 24u
 #define ATTRIBUTE_END UINT32_MAX
 #define ATTRIBUTE_INDEX_ROOT 0x90u
+#define ATTRIBUTE_COMPRESSED 1u
 #define INDEX_ENTRY_HEADER 16u
 #define INDEX_ENTRY_CHILD 1u
 #define INDEX_ENTRY_END 2u
@@ -257,7 +258,19 @@ static int WriteResident(uint8_t *file, unsigned size, unsigned used, unsigned a
         return Store(attr, length, offset, patch->data, patch->bytes);
     value = NTFSGet16(attr + 20);
     value_bytes = NTFSGet32(attr + 16);
-    if (value < 24 || !Fits(value, value_bytes, length) || offset < value || offset > value + value_bytes)
+    if (value < 24 || !Fits(value, value_bytes, length))
+        return 0;
+
+    /* Windows logs the resident index header when changing a directory's
+     * inherited compression setting. Only the compression bit may change. */
+    if (!offset && NTFSGet32(attr) == ATTRIBUTE_INDEX_ROOT &&
+        patch->bytes == 24 && patch->replaced == 24 &&
+        !memcmp(attr, patch->data, 12) && !memcmp(attr + 14, patch->data + 14, 10) &&
+        !((NTFSGet16(attr + 12) ^ NTFSGet16(patch->data + 12)) & ~ATTRIBUTE_COMPRESSED)) {
+        NTFSPut16(attr + 12, NTFSGet16(patch->data + 12));
+        return 1;
+    }
+    if (offset < value || offset > value + value_bytes)
         return 0;
 
     end = offset + patch->bytes;
