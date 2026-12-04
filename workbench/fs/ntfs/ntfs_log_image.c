@@ -967,13 +967,26 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
     return 0;
 }
 
-int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restart, const uint8_t *page)
+int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restart, uint8_t *page,
+                         const uint8_t *previous)
 {
     uint64_t start = image->log.runs[0].lcn * image->geometry.cluster_bytes;
+    uint64_t lsn = NTFSGet64(page + 8);
+    int tails_written;
 
-    return image->log.count == 1 && image->log.size >= NTFS_WRITE_LOG_HOME + NTFS_WRITE_LOG_PAGE &&
-        !OverlapsStream(image, &image->mft, start, image->log.size) &&
-        !OverlapsStream(image, &image->log, image->mirror * image->geometry.cluster_bytes, 4 * FILE_RECORD_BYTES) &&
+    if (image->log.count != 1 || image->log.size < NTFS_WRITE_LOG_HOME + 2 * NTFS_WRITE_LOG_PAGE ||
+        OverlapsStream(image, &image->mft, start, image->log.size) ||
+        OverlapsStream(image, &image->log, image->mirror * image->geometry.cluster_bytes, 4 * FILE_RECORD_BYTES) ||
+        !NTFSLogImageWrite(image, start + image->log.size - NTFS_WRITE_LOG_PAGE, previous, NTFS_WRITE_LOG_PAGE))
+        return 0;
+
+    /* The 1.1 tail copies carry the home offset where the home page
+     * carries its LSN. This field is outside the protected trailers. */
+    NTFSPut64(page + 8, NTFS_WRITE_LOG_HOME);
+    tails_written = NTFSLogImageWrite(image, start + 2 * NTFS_WRITE_LOG_PAGE, page, NTFS_WRITE_LOG_PAGE) &&
+        NTFSLogImageWrite(image, start + 3 * NTFS_WRITE_LOG_PAGE, page, NTFS_WRITE_LOG_PAGE);
+    NTFSPut64(page + 8, lsn);
+    return tails_written &&
         NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_HOME, page, NTFS_WRITE_LOG_PAGE) &&
         NTFSLogImageWrite(image, start, restart, NTFS_WRITE_LOG_PAGE) &&
         NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE);
