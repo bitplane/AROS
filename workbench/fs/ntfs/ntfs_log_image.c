@@ -8,6 +8,7 @@
 
 #include "ntfs_log_memory.h"
 #include "ntfs_log_image.h"
+#include "ntfs_log_patch.h"
 #include "ntfs_record.h"
 
 #if defined(NTFS_VOLUME_TOOL) || !defined(__AROS__)
@@ -19,6 +20,10 @@
 #define FILE_RECORD_BYTES 1024u
 #define MAX_RUNS (FILE_RECORD_BYTES / 3)
 #define LOG_FILE_RECORD 2u
+#define VOLUME_FILE_RECORD 3u
+#define ROOT_FILE_RECORD 5u
+#define MOUNT_ROOT_INDEX_PAGES 512u
+#define LOG_INDEX_BYTES 4096u
 #define ATTRIBUTE_LIST 0x20u
 #define ATTRIBUTE_NAME 0x30u
 #define ATTRIBUTE_VOLUME_INFO 0x70u
@@ -646,6 +651,166 @@ int NTFSLogImageCanRecover(const struct NTFSLogImage *image)
     return image->io.volume.size / BOOT_SECTOR_BYTES == sectors + 1 &&
         !(image->io.volume.size % BOOT_SECTOR_BYTES) && ReadAt(&image->io, sectors * BOOT_SECTOR_BYTES, backup, sizeof(backup)) &&
         !memcmp(boot, backup, sizeof(boot));
+}
+
+static int ReadSystemRecord(const struct NTFSLogImage *image, unsigned id, uint8_t *record,
+                            unsigned *first, unsigned *used)
+{
+    return ReadStream(image, &image->mft, (uint64_t)id * FILE_RECORD_BYTES, record, FILE_RECORD_BYTES) &&
+        NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") == NTFS_RECORD_OK &&
+        FileBounds(record, first, used) && (NTFSGet16(record + 22) & NTFS_RECORD_IN_USE) &&
+        !NTFSGet64(record + 32);
+}
+
+int NTFSLogImageCheckMountRecord(const uint8_t *record, uint64_t at)
+{
+    unsigned first, used, pos, size;
+    int volume = at == VOLUME_FILE_RECORD * FILE_RECORD_BYTES;
+    int valid_volume = !volume;
+
+    if (!FileBounds(record, &first, &used))
+        return 0;
+    if (!(NTFSGet16(record + 22) & NTFS_RECORD_IN_USE))
+        return !volume;
+
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos, *value;
+        unsigned bytes;
+        uint32_t type = NTFSGet32(attr);
+
+        if (type == ATTRIBUTE_NAME) {
+            value = ResidentValue(attr, size, &bytes);
+            if (!value || bytes < 66 || bytes < 66u + 2u * value[64])
+                return 0;
+            if (HibernationFile(value, bytes))
+                return -1;
+        } else if (volume && type == ATTRIBUTE_VOLUME_INFO) {
+            value = ResidentValue(attr, size, &bytes);
+            if (valid_volume || !value || bytes < 12 || value[8] != 3 || value[9] != 1 ||
+                (NTFSGet16(value + 10) & ~NTFS_FLAG_ALLOWED))
+                return 0;
+            valid_volume = 1;
+        }
+    }
+    return valid_volume && used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX;
+}
+
+struct MountRootIndex {
+    struct DataStream allocation;
+    uint8_t page[LOG_INDEX_BYTES];
+    uint64_t children[MOUNT_ROOT_INDEX_PAGES];
+    unsigned count;
+    int hibernated;
+};
+
+static int VisitRootKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    struct MountRootIndex *index = context;
+    uint64_t vcn;
+    unsigned i;
+
+    if (bytes) {
+        if (bytes < 66 || bytes < 66u + 2u * key[64] ||
+            (NTFSGet64(key) & NTFS_REFERENCE_RECORD) != ROOT_FILE_RECORD)
+            return 0;
+        if (HibernationFile(key, bytes)) {
+            index->hibernated = 1;
+            return 0;
+        }
+    }
+    if (!child)
+        return 1;
+    if (index->count == MOUNT_ROOT_INDEX_PAGES)
+        return 0;
+    vcn = NTFSGet64(child);
+    for (i = 0; i < index->count; ++i)
+        if (index->children[i] == vcn)
+            return 0;
+    index->children[index->count++] = vcn;
+    return 1;
+}
+
+static int HasFilenameIndexName(const uint8_t *attr, unsigned bytes)
+{
+    static const uint8_t name[] = { '$', 0, 'I', 0, '3', 0, '0', 0 };
+    unsigned at = NTFSGet16(attr + 10);
+
+    return attr[9] == 4 && at >= (attr[8] ? 64u : 24u) && at <= bytes &&
+        sizeof(name) <= bytes - at && !memcmp(attr + at, name, sizeof(name));
+}
+
+static int CheckMountRoot(const struct NTFSLogImage *image)
+{
+    uint8_t record[FILE_RECORD_BYTES], *value = NULL, *allocation = NULL;
+    unsigned first, used, pos, size, bytes = 0, allocation_bytes = 0, i;
+    struct MountRootIndex *index;
+    int ok = 0;
+
+    if (!ReadSystemRecord(image, ROOT_FILE_RECORD, record, &first, &used))
+        return 0;
+    index = malloc(sizeof(*index));
+    if (!index)
+        return 0;
+    index->count = 0;
+    index->hibernated = 0;
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr);
+
+        if (type == ATTRIBUTE_LIST)
+            goto done;
+        if (!HasFilenameIndexName(attr, size))
+            continue;
+        if (type == ATTRIBUTE_INDEX_ROOT) {
+            if (value)
+                goto done;
+            value = (uint8_t *)ResidentValue(attr, size, &bytes);
+            if (!value || bytes < 32 || NTFSGet32(value) != ATTRIBUTE_NAME ||
+                NTFSGet32(value + 4) != 1 || NTFSGet32(value + 8) != LOG_INDEX_BYTES)
+                goto done;
+        } else if (type == ATTRIBUTE_INDEX_ALLOCATION) {
+            if (allocation || !attr[8])
+                goto done;
+            allocation = attr;
+            allocation_bytes = size;
+        }
+    }
+    if (!value || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX ||
+        !NTFSLogVisitIndexKeys(value, bytes, 1, VisitRootKey, index) ||
+        (index->count && (!allocation || !DecodeStream(allocation, allocation_bytes, image, &index->allocation))))
+        goto done;
+    for (i = 0; i < index->count; ++i) {
+        uint64_t vcn = index->children[i], at;
+
+        if (vcn >= image->geometry.clusters)
+            goto done;
+        at = vcn * image->geometry.cluster_bytes;
+        if (at % LOG_INDEX_BYTES ||
+            !ReadStream(image, &index->allocation, at, index->page, sizeof(index->page)) ||
+            NTFSDecodeRecord(index->page, sizeof(index->page), "INDX") != NTFS_RECORD_OK ||
+            NTFSGet64(index->page + 16) != vcn ||
+            !NTFSLogVisitIndexKeys(index->page, sizeof(index->page), 0, VisitRootKey, index))
+            goto done;
+    }
+    ok = 1;
+done:
+    if (index->hibernated)
+        ok = -1;
+    free(index);
+    return ok;
+}
+
+int NTFSLogImageCheckMount(const struct NTFSLogImage *image)
+{
+    uint8_t record[FILE_RECORD_BYTES];
+    unsigned first, used;
+    int root = CheckMountRoot(image);
+
+    if (root <= 0)
+        return root;
+    if (!ReadSystemRecord(image, VOLUME_FILE_RECORD, record, &first, &used))
+        return 0;
+    return NTFSLogImageCheckMountRecord(record, VOLUME_FILE_RECORD * FILE_RECORD_BYTES);
 }
 
 int NTFSLogImageCheckRecovery(const struct NTFSLogImage *image)

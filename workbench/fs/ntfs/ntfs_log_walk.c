@@ -24,6 +24,8 @@ struct TailPage {
 struct NTFSLogWalk {
     struct NTFSLogSource source;
     struct NTFSLogRestart restart;
+    const struct NTFSLogLimits *limits;
+    uint32_t record_reads;
     struct TailPage tails[LOG2_TAIL_PAGES];
     uint64_t first;
     uint64_t newest;
@@ -139,7 +141,7 @@ static int IndexPages(struct NTFSLogWalk *walk)
     return 1;
 }
 
-struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *source)
+struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *source, const struct NTFSLogLimits *limits)
 {
     uint8_t header[NTFS_LOG_SECTOR_BYTES];
     uint32_t scratch_bytes;
@@ -154,6 +156,7 @@ struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *source)
     if (!walk)
         return NULL;
     walk->source = *source;
+    walk->limits = limits;
     walk->page = malloc(scratch_bytes);
     if (!walk->page ||
         NTFSSelectLogRestart(source, header, walk->page, scratch_bytes, &walk->restart) != 1)
@@ -195,6 +198,11 @@ void NTFSCloseLogWalk(struct NTFSLogWalk *walk)
     free(walk);
 }
 
+const struct NTFSLogLimits *NTFSLogWalkLimits(const struct NTFSLogWalk *walk)
+{
+    return walk->limits;
+}
+
 uint64_t NTFSLogCheckpoint(const struct NTFSLogWalk *walk)
 {
     return walk->restart.checkpoint;
@@ -214,6 +222,8 @@ int NTFSReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogReco
     const uint8_t *header;
     unsigned wraps = 0;
 
+    if (walk->limits && walk->record_reads++ >= walk->limits->record_reads)
+        return 0;
     home = offset - at;
     if (!lsn || lsn > walk->newest || home < walk->first || home >= r->size ||
         at < r->page_data || at > r->record_page - r->record_header ||
@@ -230,7 +240,8 @@ int NTFSReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogReco
     record->type = NTFSGet32(header + 32);
     record->transaction = NTFSGet32(header + 36);
     record->flags = NTFSGet16(header + 40);
-    if (record->bytes > r->size - walk->first)
+    if (record->bytes > r->size - walk->first ||
+        (walk->limits && record->bytes > walk->limits->record_bytes))
         return 0;
     if (record->bytes > walk->record_capacity) {
         uint8_t *data = realloc(walk->record, record->bytes);

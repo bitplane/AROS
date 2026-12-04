@@ -534,7 +534,7 @@ static int ReadNativeVolume(void *context, uint64_t at, void *data, uint32_t byt
 
 LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULONG initial_change)
 {
-    const unsigned block_limit = 2048;
+    enum NTFSMountReplayStatus status;
     struct NTFSImageIO io = { .volume = {
         volume, partition_sectors << SECTORSIZE_SHIFT, ReadNativeVolume
     } };
@@ -546,12 +546,16 @@ LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULON
     volume->media_change = initial_change;
     if (!SameWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
-    volume->native_replay = NTFSPrepareLogRecovery(&io, block_limit, NULL);
-    if (volume->native_replay) {
-        volume->write_media_checked = TRUE;
+    volume->native_replay = NTFSPrepareMountLogRecovery(&io, &status);
+    if (!SameWriteMedia(volume))
+        return ERROR_DEVICE_NOT_MOUNTED;
+    if (status != NTFS_MOUNT_REPLAY_NONE)
         volume->overwrite = volume->timestamps = FALSE;
-    }
-    return SameWriteMedia(volume) ? 0 : ERROR_DEVICE_NOT_MOUNTED;
+    if (volume->native_replay)
+        volume->write_media_checked = TRUE;
+    if (status == NTFS_MOUNT_REPLAY_SKIPPED)
+        bug("[NTFS] Windows log replay unavailable, using the unreplayed read-only volume.\n");
+    return 0;
 }
 
 ULONG AccessDisk(struct FSData *volume, BOOL do_write, UQUAD sector, ULONG nblocks, UBYTE *data)

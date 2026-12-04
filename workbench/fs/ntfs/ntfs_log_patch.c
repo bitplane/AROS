@@ -156,6 +156,37 @@ int NTFSLogValidateIndex(uint8_t *block, unsigned size)
     return 0;
 }
 
+int NTFSLogVisitIndexKeys(uint8_t *block, unsigned size, int resident,
+                          NTFSVisitIndexKey visit, void *context)
+{
+    struct IndexEntries index;
+    unsigned pos, bytes;
+    int children;
+
+    if (!(resident ? GetIndexEntries(block, size, 16, &index) : IndexBlockEntries(block, size, &index)) ||
+        index.header[12] > 1)
+        return 0;
+    children = index.header[12] != 0;
+    for (pos = index.first; pos < index.end; pos += bytes) {
+        const uint8_t *entry = block + pos;
+        unsigned flags, key_bytes;
+
+        bytes = IndexEntrySize(entry, index.end - pos);
+        if (!bytes)
+            return 0;
+        flags = NTFSGet16(entry + 12);
+        key_bytes = NTFSGet16(entry + 10);
+        if (!!(flags & INDEX_ENTRY_CHILD) != children ||
+            ((flags & INDEX_ENTRY_END) ? (key_bytes || pos + bytes != index.end) : !key_bytes))
+            return 0;
+        if (!visit(context, entry + INDEX_ENTRY_HEADER, key_bytes, children ? entry + bytes - 8 : NULL))
+            return 0;
+        if (flags & INDEX_ENTRY_END)
+            return 1;
+    }
+    return 0;
+}
+
 int NTFSLogPatchIndex(uint8_t *block, unsigned size, const struct NTFSLogPatch *patch)
 {
     unsigned pos = patch->record_offset + patch->attribute_offset, length;
