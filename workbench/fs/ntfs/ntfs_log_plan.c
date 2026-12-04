@@ -19,7 +19,11 @@
 #define LEGACY_OPEN_ATTRIBUTE_BYTES 44u
 #define DIRTY_PAGE_BYTES 32u
 #define TRANSACTION_BYTES 40u
-#define TRANSACTION_ACTIVE 1u
+enum TransactionState {
+    TRANSACTION_ACTIVE = 1,
+    TRANSACTION_PREPARED,
+    TRANSACTION_COMMITTED
+};
 
 struct RestartTable {
     const uint8_t *entries;
@@ -30,8 +34,9 @@ struct RestartTable {
 
 struct Transaction {
     uint64_t last;
+    uint64_t undo_head;
     uint32_t id;
-    int undo;
+    enum TransactionState state;
 };
 
 struct Transactions {
@@ -204,7 +209,7 @@ static struct Transaction *AddTransaction(struct Transactions *transactions, uin
         transactions->capacity = capacity;
     }
     ++transactions->count;
-    transactions->entries[transactions->count - 1] = (struct Transaction){ .id = id };
+    transactions->entries[transactions->count - 1] = (struct Transaction){ .id = id, .state = TRANSACTION_ACTIVE };
     return &transactions->entries[transactions->count - 1];
 }
 
@@ -292,12 +297,14 @@ static int ReadCheckpoint(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *anal
                 uint64_t last = NTFSGet64(entry + 16), undo = NTFSGet64(entry + 24);
                 struct Transaction *transaction;
 
-                if (entry[4] != TRANSACTION_ACTIVE || !last || last >= analysis->checkpoint || undo > last)
+                if (entry[4] < TRANSACTION_ACTIVE || entry[4] > TRANSACTION_COMMITTED ||
+                    !last || last >= analysis->checkpoint || undo > last)
                     return 0;
                 transaction = AddTransaction(transactions, TABLE_HEADER_BYTES + j * table.bytes);
                 if (!transaction)
                     return 0;
-                transaction->undo = undo != 0;
+                transaction->state = entry[4];
+                transaction->undo_head = undo;
                 transaction->last = last;
             }
         }
@@ -315,10 +322,6 @@ static int TrackTransaction(struct Transactions *transactions, const struct NTFS
         if (transaction && record->lsn >= transaction->last)
             *transaction = transactions->entries[--transactions->count];
         return 1;
-    case NTFS_LOG_PREPARE:
-    case NTFS_LOG_COMMIT:
-        /* Prepared and committed transactions require their own state transitions. */
-        return 0;
     case NTFS_LOG_OPEN_ATTRIBUTE:
         if (update->redo_present < (legacy ? LEGACY_OPEN_ATTRIBUTE_BYTES : OPEN_ATTRIBUTE_BYTES))
             return 0;
@@ -330,11 +333,23 @@ static int TrackTransaction(struct Transactions *transactions, const struct NTFS
         transaction = AddTransaction(transactions, record->transaction);
     if (!transaction)
         return 0;
-    if (record->lsn > transaction->last) {
-        transaction->last = record->lsn;
-        if (update->undo != NTFS_LOG_NOOP && update->undo != NTFS_LOG_COMPENSATION)
-            transaction->undo = 1;
+    if (record->lsn <= transaction->last)
+        return 1;
+    transaction->last = record->lsn;
+    if (transaction->state == TRANSACTION_COMMITTED)
+        return update->redo == NTFS_LOG_COMMIT || update->redo == NTFS_LOG_NOOP;
+
+    if (update->redo == NTFS_LOG_COMMIT) {
+        transaction->state = TRANSACTION_COMMITTED;
+    } else if (update->redo == NTFS_LOG_PREPARE) {
+        transaction->state = TRANSACTION_PREPARED;
     }
+    if (update->undo == NTFS_LOG_COMPENSATION || update->redo == NTFS_LOG_END_ACTION) {
+        if (record->undo_next >= record->lsn)
+            return 0;
+        transaction->undo_head = record->undo_next;
+    } else if (update->undo != NTFS_LOG_NOOP)
+        transaction->undo_head = record->lsn;
     return 1;
 }
 
@@ -345,9 +360,15 @@ static int CountUndo(struct NTFSLogWalk *walk, const struct Transactions *transa
 
     for (i = 0; i < transactions->count; ++i) {
         const struct Transaction *transaction = &transactions->entries[i];
-        uint64_t lsn = transaction->undo ? transaction->last : 0;
+        uint64_t lsn = transaction->undo_head;
         int undo = 0;
 
+        /* A prepared transaction with no recorded outcome requires
+         * resolution before this volume can be recovered independently. */
+        if (transaction->state == TRANSACTION_PREPARED)
+            return 0;
+        if (transaction->state == TRANSACTION_COMMITTED)
+            continue;
         while (lsn) {
             struct NTFSLogRecord record;
             struct NTFSLogUpdate update;
