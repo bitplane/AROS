@@ -18,10 +18,11 @@ DISABLEDFILES :=   file
 
 USER_LDFLAGS :=
 
-VOLUME_FILES := ntfsvolume ntfs_check ntfs_format ntfs_record $(LOG_FILES)
+VOLUME_FILES := ntfsvolume ntfs_check ntfs_format ntfs_record $(LOG_FILES) ntfs_log_write
 
 %build_prog mmake=workbench-fs-ntfs-volume \
     progname=NTFSVolume targetdir=$(AROSDIR)/Storage files="$(VOLUME_FILES)" \
+    cppflags="$(CPPFLAGS) -DNTFS_VOLUME_TOOL" \
     objdir=$(GENDIR)/$(CURDIR)/volume-tool
 
 %common
