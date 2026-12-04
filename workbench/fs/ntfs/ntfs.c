@@ -2717,11 +2717,19 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         mft->size = size;
         lock->gl->size = size;
         RefreshTimestampLocks(mft, record, bytes, TRUE);
-        if (replace) {
-            lock->gl->attr &= ~ATTR_READ_ONLY;
-            lock->gl->protection = protection_offset ? 0 : NTFSProtection(mft, lock->gl->attr);
-        } else if (protection_offset) {
-            lock->gl->protection &= ~FIBF_ARCHIVE;
+        if (replace || protection_offset) {
+            struct GlobalLock *peer;
+            ULONG protection = replace ?
+                (protection_offset ? 0 : NTFSProtection(mft, lock->gl->attr & ~ATTR_READ_ONLY)) :
+                lock->gl->protection & ~FIBF_ARCHIVE;
+
+            ForeachNode(&volume->info->locks, peer) {
+                if (peer->first_cluster == lock->gl->first_cluster) {
+                    peer->protection = protection;
+                    if (replace)
+                        peer->attr &= ~ATTR_READ_ONLY;
+                }
+            }
         }
         new_sectors = resident ? 0 : allocated >> SECTORSIZE_SHIFT;
         if (old_sectors <= volume->used_sectors)
