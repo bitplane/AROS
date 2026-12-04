@@ -132,6 +132,15 @@ static ULONG NTFSListEntryLength(struct MFTAttr *entry, struct MFTAttr *end)
     return length;
 }
 
+/* A type may have several named streams, each starting at VCN zero. */
+static BOOL SameAttributeListStream(const struct MFTAttr *left, const struct MFTAttr *right)
+{
+    const UBYTE *a = (const UBYTE *)left, *b = (const UBYTE *)right;
+
+    return NTFSGet32(a) == NTFSGet32(b) && a[6] == b[6] &&
+        (!a[6] || !memcmp(a + a[7], b + b[7], 2u * a[6]));
+}
+
 ULONG NTFSRestoreRecord(void *record, ULONG bytes, const char *magic)
 {
     enum NTFSRecordResult result = NTFSDecodeRecord(record, bytes, magic);
@@ -201,6 +210,10 @@ retry:
         if ((rle->attr) && (rle->attr->flags & AF_ALST)) {
             D(bug("[NTFS] %s: AF_ALST\n", __func__));
 
+            if (!NTFSListEntryLength(rle->attr->attr_cur, rle->attr->attr_end) ||
+                !NTFSListEntryLength(rle->attr->attr_nxt, rle->attr->attr_end) ||
+                !SameAttributeListStream(rle->attr->attr_cur, rle->attr->attr_nxt))
+                return ~0;
             mappos = FindMFTAttrib(rle->attr, *(UBYTE *)rle->attr->attr_cur);
 
             if (mappos) {
@@ -5855,8 +5868,8 @@ IPTR ReadMFTAttrib(struct NTFSMFTAttr *at, UBYTE *dest, UQUAD ofs, ULONG len, in
                 step = NTFSListEntryLength(attrentry, at->attr_end);
                 if (step == 0)
                     return ERROR_OBJECT_WRONG_TYPE;
-                if (*(UBYTE *)attrentry != attr ||
-                    AROS_LE2QUAD(*(UQUAD *)((UBYTE *)attrentry + 8)) > vcn)
+                if (!SameAttributeListStream(save_cur, attrentry) ||
+                    NTFSGet64((const UBYTE *)attrentry + 8) > vcn)
                     break;
                 at->attr_nxt = attrentry;
                 attrentry = (struct MFTAttr *)((UBYTE *)attrentry + step);
