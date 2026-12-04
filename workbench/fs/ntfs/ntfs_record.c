@@ -89,8 +89,6 @@ int NTFSOrderFileNames(uint8_t *record, uint8_t *scratch, uint32_t bytes)
 
     if (bytes < 48 || memcmp(record, "FILE", 4))
         return 0;
-    if (NTFSGet16(record + 18) < 2)
-        return 1;
     first = NTFSGet16(record + 20);
     used = NTFSGet32(record + 24);
     if (first < 48 || (first & 7) || first >= used || used > bytes)
