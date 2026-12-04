@@ -257,6 +257,26 @@ LONG OpRenameFile(struct ExtFileLock *sdirlock, UBYTE *sname, ULONG snamelen,
     return err;
 }
 
+LONG OpMakeHardLink(struct ExtFileLock *relative, UBYTE *path, ULONG length,
+                    struct ExtFileLock *target)
+{
+    struct ExtFileLock *parent;
+    ULONG component;
+    LONG err;
+
+    if (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS)
+        return ERROR_DISK_WRITE_PROTECTED;
+    if (!length)
+        return ERROR_INVALID_COMPONENT_NAME;
+    err = ResolveWriteParent(relative, path, length, &component, &parent);
+    if (err)
+        return err;
+    err = LinkJournalEntry(parent, path + component, length - component, target);
+    if (component)
+        FreeLock(parent);
+    return err;
+}
+
 LONG OpCreateDir(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, struct ExtFileLock **newdirlock)
 {
     return CreateByPath(dirlock, name, namelen, TRUE, newdirlock);

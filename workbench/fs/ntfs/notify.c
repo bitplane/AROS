@@ -89,11 +89,9 @@ void SendNotifyForDate(struct ExtFileLock *lock)
             SendNotify(node->nr);
 }
 
-static void NotifyNamespaceChange(struct ExtFileLock *lock, UQUAD old_parent, BOOL subtree)
+static void NotifyNamespaceChange(struct FSData *volume, UQUAD file, UQUAD parent,
+                                  UQUAD old_parent, BOOL subtree)
 {
-    struct FSData *volume = lock->data;
-    UQUAD file = lock->entry->entry->mftrec_no;
-    UQUAD parent = lock->gl->dir_cluster / volume->mft_size;
     UQUAD missing = ~(UQUAD)0;
     struct NotifyNode *node;
 
@@ -126,16 +124,15 @@ static void NotifyNamespaceChange(struct ExtFileLock *lock, UQUAD old_parent, BO
     }
 }
 
-void NotifyEntryAdded(struct ExtFileLock *lock)
+void NotifyEntryAdded(struct FSData *volume, UQUAD file, UQUAD parent)
 {
-    UQUAD parent = lock->gl->dir_cluster / lock->data->mft_size;
-
-    NotifyNamespaceChange(lock, parent, FALSE);
+    NotifyNamespaceChange(volume, file, parent, parent, FALSE);
 }
 
 void NotifyEntryMoved(struct ExtFileLock *lock, UQUAD old_parent, BOOL directory)
 {
-    NotifyNamespaceChange(lock, old_parent, directory);
+    NotifyNamespaceChange(lock->data, lock->entry->entry->mftrec_no,
+                          lock->gl->dir_cluster / lock->data->mft_size, old_parent, directory);
 }
 
 void NotifyEntryRemoved(struct ExtFileLock *lock)
