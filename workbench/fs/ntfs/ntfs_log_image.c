@@ -1058,9 +1058,8 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
 
 /* A staged image starts a new sequence. Remove inactive pages from
  * the previous log dialect before publishing the new restart pages. */
-static int ClearInactiveLog(const struct NTFSLogImage *image)
+static int ClearInactiveLog(const struct NTFSLogImage *image, uint64_t at)
 {
-    uint64_t at = NTFS_WRITE_LOG_HOME + NTFS_WRITE_LOG_PAGE;
     uint64_t end = image->log.size - NTFS_WRITE_LOG_PAGE;
     uint8_t *buffer = malloc(CHECK_BUFFER_BYTES);
     int ok = 1;
@@ -1081,28 +1080,34 @@ static int ClearInactiveLog(const struct NTFSLogImage *image)
     return ok;
 }
 
-int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restart, uint8_t *page,
-                         const uint8_t *previous, int reuse)
+int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restart, uint8_t *pages,
+                         unsigned count, const uint8_t *previous, int reuse)
 {
     uint64_t start = image->log.runs[0].lcn * image->geometry.cluster_bytes;
-    uint64_t lsn = NTFSGet64(page + 8);
+    uint32_t bytes = count * NTFS_WRITE_LOG_PAGE;
+    uint64_t end = NTFS_WRITE_LOG_HOME + (uint64_t)bytes;
+    uint8_t *page;
+    uint64_t lsn;
     int tails_written;
 
-    if (image->log.count != 1 || image->log.size < NTFS_WRITE_LOG_HOME + 2 * NTFS_WRITE_LOG_PAGE ||
+    if (!count || count > NTFS_STAGE_MAX_WRITES + 1 || image->log.count != 1 ||
+        image->log.size < end + NTFS_WRITE_LOG_PAGE ||
         OverlapsStream(image, &image->mft, start, image->log.size) ||
         OverlapsStream(image, &image->log, image->mirror * image->geometry.cluster_bytes, 4 * FILE_RECORD_BYTES) ||
-        (reuse && !ClearInactiveLog(image)) ||
+        (reuse && !ClearInactiveLog(image, end)) ||
         !NTFSLogImageWrite(image, start + image->log.size - NTFS_WRITE_LOG_PAGE, previous, NTFS_WRITE_LOG_PAGE))
         return 0;
 
     /* The 1.1 tail copies carry the home offset where the home page
      * carries its LSN. This field is outside the protected trailers. */
-    NTFSPut64(page + 8, NTFS_WRITE_LOG_HOME);
+    page = pages + bytes - NTFS_WRITE_LOG_PAGE;
+    lsn = NTFSGet64(page + 8);
+    NTFSPut64(page + 8, end - NTFS_WRITE_LOG_PAGE);
     tails_written = NTFSLogImageWrite(image, start + 2 * NTFS_WRITE_LOG_PAGE, page, NTFS_WRITE_LOG_PAGE) &&
         NTFSLogImageWrite(image, start + 3 * NTFS_WRITE_LOG_PAGE, page, NTFS_WRITE_LOG_PAGE);
     NTFSPut64(page + 8, lsn);
     return tails_written &&
-        NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_HOME, page, NTFS_WRITE_LOG_PAGE) &&
+        NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_HOME, pages, bytes) &&
         NTFSLogImageWrite(image, start, restart, NTFS_WRITE_LOG_PAGE) &&
         NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE);
 }

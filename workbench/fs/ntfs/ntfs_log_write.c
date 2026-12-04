@@ -33,9 +33,15 @@ struct LogPage {
 
 #define ALIGNED(bytes) (((bytes) + 7u) & ~7u)
 
-_Static_assert(LOG_DATA + 4 * LOG_HEADER + LOG_CHECKPOINT_BYTES + LOG_OPEN_ATTRIBUTE_BYTES +
+struct LogWriter {
+    struct LogPage page;
+    unsigned count, capacity;
+    uint64_t undo_head;
+};
+
+_Static_assert(LOG_DATA + 5 * LOG_HEADER + LOG_CHECKPOINT_BYTES + LOG_OPEN_ATTRIBUTE_BYTES +
                ALIGNED(ALIGNED(LOG_OPERATION_BYTES + LOG_FILE_RECORD_BYTES) + LOG_FILE_RECORD_BYTES) +
-               LOG_OPERATION_BYTES <= NTFS_WRITE_LOG_PAGE, "resident overwrite must fit in one log page");
+               2 * LOG_OPERATION_BYTES <= NTFS_WRITE_LOG_PAGE, "resident transaction must fit in one log page");
 
 static uint8_t *AppendRecord(struct LogPage *log, unsigned type, unsigned transaction,
                               unsigned bytes, unsigned flags)
@@ -53,19 +59,6 @@ static uint8_t *AppendRecord(struct LogPage *log, unsigned type, unsigned transa
     log->next += ALIGNED(LOG_HEADER + bytes);
     log->body_bytes = bytes;
     return header + LOG_HEADER;
-}
-
-static uint8_t *AppendOperation(struct LogPage *log, unsigned op, unsigned undo,
-                                unsigned bytes, unsigned flags)
-{
-    uint8_t *body = AppendRecord(log, 1, LOG_CLIENT_TX, bytes, flags);
-
-    NTFSPut16(body, op);
-    NTFSPut16(body + 2, undo);
-    NTFSPut16(body + 4, LOG_OPERATION_BYTES);
-    NTFSPut16(body + 8, LOG_OPERATION_BYTES);
-    NTFSPut16(body + 12, 24); /* first open-attribute slot */
-    return body;
 }
 
 /* NTFS stores an image's sector trailers in its update sequence array.
@@ -99,6 +92,52 @@ static void FinishLogPage(const struct LogPage *log)
     ProtectPage(page, 40);
 }
 
+/* Never leave room for a record header without room for a no-op body.
+ * The padding keeps the backwards walk able to find the next boundary. */
+static uint8_t *NextRecord(struct LogWriter *writer, unsigned type, unsigned transaction,
+                            unsigned bytes, unsigned flags)
+{
+    struct LogPage *page = &writer->page;
+    unsigned needed = ALIGNED(LOG_HEADER + bytes);
+    unsigned space = NTFS_WRITE_LOG_PAGE - page->next;
+    const unsigned min_padding = LOG_HEADER + LOG_OPERATION_BYTES;
+
+    if (needed > NTFS_WRITE_LOG_PAGE - LOG_DATA - min_padding)
+        return NULL;
+    if (needed > space || (space - needed >= LOG_HEADER && space - needed < min_padding)) {
+        if (writer->count == writer->capacity)
+            return NULL;
+        if (space >= min_padding) {
+            uint8_t *noop = AppendRecord(page, 1, LOG_CLIENT_TX, space - LOG_HEADER, 0);
+
+            NTFSPut64(noop - LOG_HEADER + 16, writer->undo_head);
+            NTFSPut16(noop + 4, LOG_OPERATION_BYTES);
+            NTFSPut16(noop + 8, LOG_OPERATION_BYTES);
+        }
+        FinishLogPage(page);
+        ++writer->count;
+        page->home += NTFS_WRITE_LOG_PAGE;
+        page->page += NTFS_WRITE_LOG_PAGE;
+        page->next = LOG_DATA;
+    }
+    return AppendRecord(page, type, transaction, bytes, flags);
+}
+
+static uint8_t *AppendOperation(struct LogWriter *writer, unsigned op, unsigned undo,
+                                unsigned bytes, unsigned flags)
+{
+    uint8_t *body = NextRecord(writer, 1, LOG_CLIENT_TX, bytes, flags);
+
+    if (!body)
+        return NULL;
+    NTFSPut16(body, op);
+    NTFSPut16(body + 2, undo);
+    NTFSPut16(body + 4, LOG_OPERATION_BYTES);
+    NTFSPut16(body + 8, LOG_OPERATION_BYTES);
+    NTFSPut16(body + 12, 24); /* first open-attribute slot */
+    return body;
+}
+
 /* Seed the preceding page with an inactive checkpoint and a no-op that
  * consumes its remaining space. Readers walking back around the log
  * ring can resolve the record boundary at the first page. */
@@ -117,47 +156,16 @@ static void BuildPreviousPage(uint8_t *page, uint64_t home, uint64_t sequence)
     FinishLogPage(&log);
 }
 
-/* Build an LFS 1.1 page for a clean log. The NTFS client uses its 1.0
- * checkpoint and open-attribute format on this version of LFS as well. */
-static int BuildResidentWrite(uint8_t *restart, uint8_t *page, uint8_t *previous, uint64_t size,
-                              const struct NTFSResidentWrite *change)
+static int AppendResidentUpdate(struct LogWriter *writer, const struct NTFSResidentWrite *change)
 {
-    unsigned offset_bits = 0, undo_offset;
-    uint64_t value, checkpoint, step;
-    struct LogPage log = { .page = page, .next = LOG_DATA, .home = NTFS_WRITE_LOG_HOME };
-    uint8_t *record, *client, *area;
+    unsigned undo_offset = ALIGNED(LOG_OPERATION_BYTES + change->bytes);
+    uint8_t *record = AppendOperation(writer, NTFS_LOG_UPDATE_RESIDENT, NTFS_LOG_UPDATE_RESIDENT,
+                                       ALIGNED(undo_offset + change->bytes), 0);
 
-    if (size < NTFS_WRITE_LOG_HOME + 2 * NTFS_WRITE_LOG_PAGE || size > UINT32_MAX || size % NTFS_WRITE_LOG_PAGE ||
-        !change->bytes || change->bytes > LOG_FILE_RECORD_BYTES ||
-        !change->before || !change->after)
+    if (!record)
         return 0;
-    for (value = size / 8; value; value >>= 1)
-        ++offset_bits;
-    log.sequence_base = change->lsn_floor & ~(UINT64_MAX >> (64 - offset_bits));
-    step = UINT64_C(1) << offset_bits;
-    if (log.sequence_base > UINT64_MAX - 2 * step)
-        return 0;
-    log.sequence_base += 2 * step;
-    BuildPreviousPage(previous, size - NTFS_WRITE_LOG_PAGE, log.sequence_base - step);
-
-    memset(page, 0, NTFS_WRITE_LOG_PAGE);
-    record = AppendRecord(&log, 2, 0, LOG_CHECKPOINT_BYTES, 0);
-    NTFSPut32(record, 1);
-    checkpoint = log.last;
-    record = AppendOperation(&log, NTFS_LOG_OPEN_ATTRIBUTE, NTFS_LOG_NOOP, LOG_OPEN_ATTRIBUTE_BYTES, 4);
-    NTFSPut16(record + 6, LOG_OPEN_ATTRIBUTE_BYTES - LOG_OPERATION_BYTES);
-    NTFSPut16(record + 8, LOG_OPEN_ATTRIBUTE_BYTES);
-    NTFSPut16(record + 20, change->sectors_per_cluster);
-    NTFSPut64(record + 32, UINT64_MAX);
-    NTFSPut32(record + 40, UINT32_MAX);
-    NTFSPut32(record + 48, 0x80); /* $MFT's unnamed $DATA */
-    NTFSPut64(record + 56, change->reference);
-    NTFSPut64(record + 64, checkpoint); /* LSN preceding the open record */
-
-    undo_offset = ALIGNED(LOG_OPERATION_BYTES + change->bytes);
-    record = AppendOperation(&log, NTFS_LOG_UPDATE_RESIDENT, NTFS_LOG_UPDATE_RESIDENT,
-                             ALIGNED(undo_offset + change->bytes), 0);
-    NTFSPut64(record - LOG_HEADER + 16, NTFSGet64(record - LOG_HEADER + 8));
+    NTFSPut64(record - LOG_HEADER + 16, writer->undo_head);
+    writer->undo_head = writer->page.last;
     NTFSPut16(record + 6, change->bytes);
     NTFSPut16(record + 8, undo_offset);
     NTFSPut16(record + 10, change->bytes);
@@ -170,11 +178,58 @@ static int BuildResidentWrite(uint8_t *restart, uint8_t *page, uint8_t *previous
     NTFSPut64(record + 32, change->lcn);
     memcpy(record + LOG_OPERATION_BYTES, change->after, change->bytes);
     memcpy(record + undo_offset, change->before, change->bytes);
+    return 1;
+}
 
-    record = AppendOperation(&log, NTFS_LOG_FORGET, NTFS_LOG_COMPENSATION, LOG_OPERATION_BYTES, 2);
-    NTFSPut16(record + 20, change->sectors_per_cluster);
+/* The NTFS client uses its 1.0 checkpoint and open-attribute format
+ * under LFS 1.1. Keep one transaction across all record pages. */
+static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart, uint8_t *previous,
+                               uint64_t size, uint64_t floor,
+                               const struct NTFSResidentWrite *changes, unsigned count)
+{
+    unsigned offset_bits = 0, i;
+    uint64_t value, checkpoint, step;
+    struct LogPage *page = &writer->page;
+    uint8_t *record, *client, *area;
+
+    for (value = size / 8; value; value >>= 1)
+        ++offset_bits;
+    page->sequence_base = floor & ~(UINT64_MAX >> (64 - offset_bits));
+    step = UINT64_C(1) << offset_bits;
+    if (page->sequence_base > UINT64_MAX - 2 * step)
+        return 0;
+    page->sequence_base += 2 * step;
+    BuildPreviousPage(previous, size - NTFS_WRITE_LOG_PAGE, page->sequence_base - step);
+
+    record = NextRecord(writer, 2, 0, LOG_CHECKPOINT_BYTES, 0);
+    if (!record)
+        return 0;
+    NTFSPut32(record, 1);
+    checkpoint = page->last;
+    record = AppendOperation(writer, NTFS_LOG_OPEN_ATTRIBUTE, NTFS_LOG_NOOP, LOG_OPEN_ATTRIBUTE_BYTES, 4);
+    if (!record)
+        return 0;
+    NTFSPut16(record + 6, LOG_OPEN_ATTRIBUTE_BYTES - LOG_OPERATION_BYTES);
+    NTFSPut16(record + 8, LOG_OPEN_ATTRIBUTE_BYTES);
+    NTFSPut16(record + 20, changes[0].sectors_per_cluster);
     NTFSPut64(record + 32, UINT64_MAX);
-    FinishLogPage(&log);
+    NTFSPut32(record + 40, UINT32_MAX);
+    /* All staged updates use the same open-attribute slot for $MFT::$DATA. */
+    NTFSPut32(record + 48, 0x80);
+    NTFSPut64(record + 56, changes[0].reference);
+    NTFSPut64(record + 64, checkpoint); /* LSN preceding the open record */
+    writer->undo_head = page->last;
+
+    for (i = 0; i < count; ++i)
+        if (!AppendResidentUpdate(writer, &changes[i]))
+            return 0;
+
+    record = AppendOperation(writer, NTFS_LOG_FORGET, NTFS_LOG_COMPENSATION, LOG_OPERATION_BYTES, 2);
+    if (!record)
+        return 0;
+    NTFSPut16(record + 20, changes[0].sectors_per_cluster);
+    NTFSPut64(record + 32, UINT64_MAX);
+    FinishLogPage(page);
 
     memset(restart, 0, NTFS_WRITE_LOG_PAGE);
     memcpy(restart, "RSTR", 4);
@@ -184,14 +239,14 @@ static int BuildResidentWrite(uint8_t *restart, uint8_t *page, uint8_t *previous
     NTFSPut16(restart + 26, 1);
     NTFSPut16(restart + 28, 1);
     area = restart + LOG_RESTART_DATA;
-    NTFSPut64(area, log.last);
+    NTFSPut64(area, page->last);
     NTFSPut16(area + 8, 1);
     NTFSPut16(area + 10, UINT16_MAX); /* no free client */
     NTFSPut32(area + 16, 64 - offset_bits);
     NTFSPut16(area + 20, LOG_CLIENT_DATA + 160);
     NTFSPut16(area + 22, LOG_CLIENT_DATA);
     NTFSPut64(area + 24, size);
-    NTFSPut32(area + 32, log.body_bytes);
+    NTFSPut32(area + 32, page->body_bytes);
     NTFSPut16(area + 36, LOG_HEADER);
     NTFSPut16(area + 38, LOG_DATA);
     NTFSPut32(area + 40, 1);
@@ -241,25 +296,50 @@ static int CleanWriteLogFloor(const struct NTFSLogSource *source, const uint8_t 
     return 1;
 }
 
-/* Author one committed transaction on a private volume image. The output
- * deliberately retains the log so the next mount can replay the change. */
-int NTFSStageResidentWrite(const struct NTFSImageIO *io, uint64_t id, unsigned offset,
-                           const uint8_t *data, unsigned bytes)
+static int VerifyOverwrite(const struct NTFSLogImage *image, const struct NTFSLogReplay *verify,
+                            const struct NTFSResidentWrite *change, const uint8_t *original,
+                            uint8_t *record)
+{
+    unsigned first = NTFSGet16(original + 20);
+    unsigned start = change->attr_offset + change->value_offset, end = start + change->bytes;
+    uint64_t at = (change->lcn * change->sectors_per_cluster + change->sector_in_cluster) *
+        NTFS_LOG_SECTOR_BYTES;
+
+    if (first > start || end > LOG_FILE_RECORD_BYTES ||
+        !NTFSLogImageRead(image, at, record, LOG_FILE_RECORD_BYTES))
+        return 0;
+    NTFSOverlayLogRecovery(verify, at, record, LOG_FILE_RECORD_BYTES);
+    return NTFSDecodeRecord(record, LOG_FILE_RECORD_BYTES, "FILE") == NTFS_RECORD_OK &&
+        !memcmp(record + first, original + first, start - first) &&
+        !memcmp(record + start, change->after, change->bytes) &&
+        !memcmp(record + end, original + end, LOG_FILE_RECORD_BYTES - end);
+}
+
+/* The caller publishes its private image only after replay proves every
+ * staged update. The home records on the image are still unchanged. */
+int NTFSStageResidentWrites(const struct NTFSImageIO *io, const struct NTFSStagedWrite *writes, unsigned count)
 {
     struct NTFSLogImage *image = NTFSOpenLogImage(io);
     struct NTFSLogReplay *verify = NULL;
     const struct NTFSLogSource *source;
-    struct NTFSResidentWrite change;
-    uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL;
-    const uint32_t work_bytes = 3 * NTFS_WRITE_LOG_PAGE + LOG_FILE_RECORD_BYTES;
+    struct NTFSResidentWrite *changes = NULL;
+    struct LogWriter writer = {
+        .page = { .home = NTFS_WRITE_LOG_HOME, .next = LOG_DATA },
+        .count = 1
+    };
+    uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL, *pages = NULL, *originals = NULL;
+    const uint32_t work_bytes = 2 * NTFS_WRITE_LOG_PAGE;
     uint32_t scratch_bytes;
-    uint64_t log_lsn = 0;
+    uint64_t log_lsn = 0, floor, available_pages;
+    unsigned i, j;
     int reuse, ok = 0;
 
-    if (!image || !NTFSLogImageCanRecover(image))
+    if (!count || count > NTFS_STAGE_MAX_WRITES || !image || !NTFSLogImageCanRecover(image))
         goto done;
     source = NTFSLogImageSource(image);
-    if (!source->read(source->context, 0, header, sizeof(header)) ||
+    if (source->size < NTFS_WRITE_LOG_HOME + 2 * NTFS_WRITE_LOG_PAGE ||
+        source->size > UINT32_MAX || source->size % NTFS_WRITE_LOG_PAGE ||
+        !source->read(source->context, 0, header, sizeof(header)) ||
         !(scratch_bytes = NTFSLogScratchBytes(header)))
         goto done;
     if (scratch_bytes < work_bytes)
@@ -270,37 +350,46 @@ int NTFSStageResidentWrite(const struct NTFSImageIO *io, uint64_t id, unsigned o
     reuse = !memcmp(header, "RSTR", 4);
     if (reuse && !CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn))
         goto done;
-    if (!NTFSLogImageResidentWrite(image, &change, scratch + 3 * NTFS_WRITE_LOG_PAGE,
-                                   id, offset, data, bytes) ||
-        !memcmp(change.before, change.after, change.bytes) ||
-        !NTFSLogImageWriteLSN(image, &change.lsn_floor))
-        goto done;
-    if (change.lsn_floor < log_lsn)
-        change.lsn_floor = log_lsn;
-    if (!BuildResidentWrite(scratch, scratch + NTFS_WRITE_LOG_PAGE, scratch + 2 * NTFS_WRITE_LOG_PAGE,
-                            source->size, &change) ||
-        !NTFSLogImageWriteLog(image, scratch, scratch + NTFS_WRITE_LOG_PAGE,
-                              scratch + 2 * NTFS_WRITE_LOG_PAGE, reuse))
-        goto done;
-    verify = NTFSPrepareLogRecovery(io, 128, NULL);
-    if (verify) {
-        const uint8_t *original = scratch + 3 * NTFS_WRITE_LOG_PAGE;
-        unsigned first = NTFSGet16(original + 20);
-        unsigned start = change.attr_offset + change.value_offset, end = start + bytes;
-        uint64_t at = (change.lcn * change.sectors_per_cluster + change.sector_in_cluster) *
-            NTFS_LOG_SECTOR_BYTES;
 
-        if (NTFSLogImageRead(image, at, scratch, LOG_FILE_RECORD_BYTES)) {
-            NTFSOverlayLogRecovery(verify, at, scratch, LOG_FILE_RECORD_BYTES);
-            ok = NTFSDecodeRecord(scratch, LOG_FILE_RECORD_BYTES, "FILE") == NTFS_RECORD_OK &&
-                !memcmp(scratch + first, original + first, start - first) &&
-                !memcmp(scratch + start, data, bytes) &&
-                !memcmp(scratch + end, original + end, LOG_FILE_RECORD_BYTES - end);
-        }
+    available_pages = (source->size - NTFS_WRITE_LOG_HOME) / NTFS_WRITE_LOG_PAGE - 1;
+    writer.capacity = available_pages < count + 1 ? available_pages : count + 1;
+    pages = calloc(writer.capacity, NTFS_WRITE_LOG_PAGE);
+    originals = malloc(count * LOG_FILE_RECORD_BYTES);
+    changes = malloc(count * sizeof(*changes));
+    if (!pages || !originals || !changes || !NTFSLogImageWriteLSN(image, &floor))
+        goto done;
+    if (floor < log_lsn)
+        floor = log_lsn;
+    writer.page.page = pages;
+
+    for (i = 0; i < count; ++i) {
+        uint8_t *original = originals + i * LOG_FILE_RECORD_BYTES;
+
+        for (j = 0; j < i; ++j)
+            if (writes[i].record == writes[j].record)
+                goto done;
+        if (!NTFSLogImageResidentWrite(image, &changes[i], original, writes[i].record,
+                                       writes[i].offset, writes[i].data, writes[i].bytes) ||
+            !memcmp(changes[i].before, changes[i].after, changes[i].bytes))
+            goto done;
     }
+    if (!BuildResidentWrites(&writer, scratch, scratch + NTFS_WRITE_LOG_PAGE, source->size, floor, changes, count) ||
+        !NTFSLogImageWriteLog(image, scratch, pages, writer.count, scratch + NTFS_WRITE_LOG_PAGE, reuse))
+        goto done;
+    /* The batch contains exactly one overlay block per record. */
+    verify = NTFSPrepareLogRecovery(io, NTFS_STAGE_MAX_WRITES, NULL);
+    if (!verify)
+        goto done;
+    for (i = 0; i < count; ++i)
+        if (!VerifyOverwrite(image, verify, &changes[i], originals + i * LOG_FILE_RECORD_BYTES, scratch))
+            goto done;
+    ok = 1;
 done:
     NTFSFreeLogRecovery(verify);
     NTFSCloseLogImage(image);
+    free(changes);
+    free(originals);
+    free(pages);
     free(scratch);
     return ok;
 }
