@@ -212,7 +212,7 @@ static int WalkStream(const struct Image *image, const struct Attribute *a, int 
 {
     const uint8_t *p = a->value, *end = a->raw + a->length;
     uint64_t lcn = 0, vcn = 0, mapped = 0;
-    uint64_t limit = sparse_ok && !a->name_length ? NTFS_FORMAT_MAX_BYTES / IMAGE_CLUSTER : image->clusters;
+    uint64_t limit = sparse_ok && !a->name_length ? NTFS_PROFILE_MAX_BYTES / IMAGE_CLUSTER : image->clusters;
     unsigned runs = 0;
     int compressed = sparse_ok && a->flags == 1, previous_hole = 0;
 
