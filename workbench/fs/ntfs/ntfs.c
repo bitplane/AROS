@@ -1077,19 +1077,20 @@ struct TimestampFields {
     ULONG alias_size;
 };
 
-static LONG FindTimestamp(struct ExtFileLock *lock, BOOL multi, struct TimestampFields *fields)
+static LONG FindJournalFields(struct NTFSMFTEntry *mft, const struct ExtFileLock *lock,
+                              BOOL multi, BOOL directory, struct TimestampFields *fields)
 {
-    struct NTFSMFTEntry *mft = lock->entry->entry;
     struct MFTRecordEntry *record = (struct MFTRecordEntry *)mft->buf;
     struct NTFSMFTAttr at;
     UBYTE *end, *pos;
     UBYTE *info = NULL;
     UBYTE encoded[2 * NTFS_MAX_NAME_UNITS];
-    UQUAD parent = lock->gl->dir_cluster / mft->data->mft_size;
+    UQUAD parent = lock ? lock->gl->dir_cluster / mft->data->mft_size : 0;
     ULONG attributes, links, units = 0, names = 0, first_name = 0, first_size = 0;
 
     if (!ValidateMFTRecord(record, mft->data->mft_size << SECTORSIZE_SHIFT) ||
-        AROS_LE2WORD(record->flags) != FILERECORD_SEGMENT_IN_USE ||
+        AROS_LE2WORD(record->flags) != (FILERECORD_SEGMENT_IN_USE |
+                                      (directory ? FILERECORD_NAME_INDEX_PRESENT : 0)) ||
         mft->indexed_sequence == 0 ||
         mft->indexed_sequence != AROS_LE2WORD(record->sequence_number) ||
         record->base_mft_record.seg_low || record->base_mft_record.seg_high ||
@@ -1099,7 +1100,7 @@ static LONG FindTimestamp(struct ExtFileLock *lock, BOOL multi, struct Timestamp
     links = AROS_LE2WORD(record->link_count);
     if (!links || (!multi && links != 1))
         return ERROR_NOT_IMPLEMENTED;
-    if (links > 1 && lock->entry->entryname)
+    if (!directory && links > 1 && lock && lock->entry->entryname)
         units = NTFSNameToDisk(mft->data, (const UBYTE *)lock->entry->entryname,
                                strlen(lock->entry->entryname), encoded, FALSE);
 
@@ -1114,12 +1115,13 @@ static LONG FindTimestamp(struct ExtFileLock *lock, BOOL multi, struct Timestamp
                 break;
             memcpy(&attributes, info + STDINFO_FILE_ATTRIBUTES, sizeof(attributes));
             attributes = AROS_LE2LONG(attributes);
-            if (attributes & (ATTR_SYSTEM | ATTR_DOSDIRECTORY | ATTR_DEVICE |
-                ATTR_REPARSE | ATTR_OFFLINE | ATTR_ENCRYPTED))
+            if (attributes & (ATTR_SYSTEM | ATTR_DEVICE | ATTR_REPARSE | ATTR_OFFLINE | ATTR_ENCRYPTED |
+                              (directory ? 0 : ATTR_DOSDIRECTORY)))
                 return ERROR_NOT_IMPLEMENTED;
             fields->standard = info - mft->buf + STDINFO_MODIFIED_TIME;
             if (multi) {
-                if (!names || links != names + !!fields->alias_size || (fields->alias_size && names != 1))
+                if (!names || links != names + !!fields->alias_size ||
+                    ((directory || fields->alias_size) && names != 1))
                     break;
                 if (names == 1) {
                     fields->name = first_name;
@@ -1180,6 +1182,11 @@ static LONG FindTimestamp(struct ExtFileLock *lock, BOOL multi, struct Timestamp
         pos += AROS_LE2LONG(entry->length);
     }
     return ERROR_NOT_IMPLEMENTED;
+}
+
+static LONG FindTimestamp(struct ExtFileLock *lock, BOOL multi, struct TimestampFields *fields)
+{
+    return FindJournalFields(lock->entry->entry, lock, multi, FALSE, fields);
 }
 
 static BOOL ValidIndexNode(const UBYTE *header, ULONG available, ULONG minimum)
@@ -1294,10 +1301,19 @@ static LONG ReadResidentWriteIndex(struct FSData *volume, UQUAD directory, UBYTE
     if (NTFSRestoreRecord(scratch, index->bytes, "FILE") ||
         !ValidateMFTRecord((struct MFTRecordEntry *)scratch, index->bytes) ||
         NTFSGet16(scratch + 22) != (FILERECORD_SEGMENT_IN_USE | FILERECORD_NAME_INDEX_PRESENT) ||
-        !NTFSGet16(scratch + 16) || NTFSGet16(scratch + 18) != 1 || NTFSGet64(scratch + 32) ||
+        !NTFSGet16(scratch + 16) || NTFSGet64(scratch + 32) ||
         NTFSGet32(scratch + 44) != directory)
         return ERROR_OBJECT_WRONG_TYPE;
 
+    if (NTFSGet16(scratch + 18) != 1) {
+        struct TimestampFields fields = {0};
+        LONG err;
+
+        entry.indexed_sequence = NTFSGet16(scratch + 16);
+        err = FindJournalFields(&entry, NULL, TRUE, TRUE, &fields);
+        if (err)
+            return err;
+    }
     attribute = FindJournalAttribute(&entry, AT_INDEX_ROOT, "$I30", FLAG_COMPRESSED);
     if (!attribute || attribute->residentflag != ATTR_RESIDENT_FORM)
         return ERROR_NOT_IMPLEMENTED;
@@ -4450,7 +4466,7 @@ done:
 }
 
 /* Namespace and metadata writers recognise these streams in a base record.
- * For multiple names, selected is the visible value validated by FindTimestamp.
+ * For multiple names, selected is the visible value validated by FindJournalFields.
  */
 static const UBYTE *GetSupportedEntryName(struct NTFSMFTEntry *entry, BOOL directory,
                                          const struct MFTAttr **data, ULONG *name_size,
@@ -4630,8 +4646,8 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         sector - file_page->sector > NTFS_JOURNAL_SECTORS - volume->mft_size)
         return ERROR_NOT_IMPLEMENTED;
     reference = ((UQUAD)entry->indexed_sequence << 48) | id;
-    if (!directory && NTFSGet16(entry->buf + 18) > 1) {
-        err = FindTimestamp(lock, TRUE, &fields);
+    if (NTFSGet16(entry->buf + 18) > 1) {
+        err = FindJournalFields(entry, lock, TRUE, directory, &fields);
         if (err)
             return err;
         if (fields.alias_size)
@@ -4815,8 +4831,15 @@ static LONG CheckMoveAncestry(struct FSData *volume, UQUAD source, UQUAD parent_
         if (!parent || parent >= volume->journal_mft_records)
             return ERROR_OBJECT_WRONG_TYPE;
         err = InitMFTEntry(&entry, parent);
-        if (!err)
+        if (!err && NTFSGet16(entry.buf + 18) > 1) {
+            struct TimestampFields fields = {0};
+
+            err = FindJournalFields(&entry, NULL, TRUE, TRUE, &fields);
+            if (!err)
+                name = GetSupportedEntryName(&entry, TRUE, &data, &name_size, entry.buf + fields.name);
+        } else if (!err) {
             name = GetSupportedEntryName(&entry, TRUE, &data, &name_size, NULL);
+        }
         if (name)
             parent_reference = NTFSGet64(name);
         FreeMFTAttrib(&entry.attr);
@@ -4828,7 +4851,7 @@ static LONG CheckMoveAncestry(struct FSData *volume, UQUAD source, UQUAD parent_
     return ERROR_OBJECT_WRONG_TYPE;
 }
 
-/* FindTimestamp has already validated the attributes in the base record. */
+/* FindJournalFields has already validated the attributes in the base record. */
 static const struct MFTAttr *NameAttributeAtValue(const UBYTE *record, ULONG value)
 {
     ULONG offset, used = NTFSGet32(record + 24);
@@ -4884,8 +4907,8 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     new_parent = relative ? relative->gl->first_cluster / volume->mft_size : MFT_REC_ROOT;
     if (id == parent || id == new_parent)
         return ERROR_OBJECT_IN_USE;
-    if (!directory && NTFSGet16(entry->buf + 18) > 1) {
-        err = FindTimestamp(lock, TRUE, &fields);
+    if (NTFSGet16(entry->buf + 18) > 1) {
+        err = FindJournalFields(entry, lock, TRUE, directory, &fields);
         if (err)
             return err;
         if (fields.alias_size) {
@@ -5039,7 +5062,8 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         }
         lock->entry->cluster = lock->gl->dir_cluster;
         lock->entry->no = lock->gl->dir_entry;
-        if (alias_attr) {
+        /* Directory listings always track a directory by its record number. */
+        if (alias_attr && !directory) {
             struct ListedName listed = { reference, (id << 16) | NTFSGet16(attr + 14) };
 
             (void)UpdateLinkListings(volume, lock->gl->dir_cluster, listed, FALSE);
@@ -5067,8 +5091,8 @@ static LONG FindMetadataName(struct ExtFileLock *lock, struct NTFSMFTEntry *entr
 {
     const UBYTE *name, *selected = NULL;
 
-    if (!directory && NTFSGet16(entry->buf + 18) > 1) {
-        LONG err = FindTimestamp(lock, TRUE, fields);
+    if (NTFSGet16(entry->buf + 18) > 1) {
+        LONG err = FindJournalFields(entry, lock, TRUE, directory, fields);
 
         if (err)
             return err;
