@@ -316,6 +316,42 @@ static const uint8_t *ResidentValue(const uint8_t *attr, unsigned bytes, unsigne
     return attr + value;
 }
 
+static const uint8_t *ReadAttributeList(const struct NTFSLogImage *image, const uint8_t *attr,
+                                        unsigned attr_bytes, struct DataStream *stream,
+                                        uint8_t **storage, unsigned *bytes)
+{
+    unsigned read_bytes;
+
+    if (NTFSGet16(attr + 12))
+        return NULL;
+    if (!attr[8])
+        return ResidentValue(attr, attr_bytes, bytes);
+    if (!DecodeStream(attr, attr_bytes, image, stream) || stream->size > ATTRIBUTE_LIST_MAX_BYTES)
+        return NULL;
+    *bytes = stream->size;
+    /* Device reads are sector-aligned. Parse only the initialized value. */
+    read_bytes = (*bytes + BOOT_SECTOR_BYTES - 1) & ~(BOOT_SECTOR_BYTES - 1u);
+    stream->size = read_bytes;
+    *storage = malloc(read_bytes);
+    return *storage && ReadStream(image, stream, 0, *storage, read_bytes) ? *storage : NULL;
+}
+
+static unsigned AttributeListEntrySize(const uint8_t *entry, unsigned remaining)
+{
+    unsigned length, name_bytes, name_at;
+
+    if (remaining < ATTRIBUTE_LIST_ENTRY_BYTES)
+        return 0;
+    length = NTFSGet16(entry + 4);
+    name_bytes = 2u * entry[6];
+    name_at = entry[7];
+    if (length < ATTRIBUTE_LIST_ENTRY_BYTES || length > remaining || (length & 7u) ||
+        (name_bytes && (name_at < ATTRIBUTE_LIST_ENTRY_BYTES || name_at > length ||
+                        name_bytes > length - name_at)))
+        return 0;
+    return length;
+}
+
 struct TargetRange {
     uint64_t offset, physical;
     uint32_t type;
@@ -354,40 +390,20 @@ static int TargetInList(const struct NTFSLogImage *image, uint64_t reference,
     unsigned bytes, offset = 0;
     int matched = 0;
 
-    if (list_attr[8]) {
-        unsigned read_bytes;
-
-        if (!DecodeStream(list_attr, attr_bytes, image, stream) ||
-            stream->size > ATTRIBUTE_LIST_MAX_BYTES)
-            return 0;
-        bytes = stream->size;
-        read_bytes = (bytes + BOOT_SECTOR_BYTES - 1) & ~(BOOT_SECTOR_BYTES - 1u);
-        /* Device reads are sector-aligned. Parse only the initialized value. */
-        stream->size = read_bytes;
-        storage = malloc(read_bytes);
-        if (!storage || !ReadStream(image, stream, 0, storage, read_bytes))
-            goto done;
-        list = storage;
-    } else {
-        list = ResidentValue(list_attr, attr_bytes, &bytes);
-        if (!list || NTFSGet16(list_attr + 12))
-            return 0;
-    }
+    list = ReadAttributeList(image, list_attr, attr_bytes, stream, &storage, &bytes);
+    if (!list)
+        goto done;
 
     while (offset < bytes) {
         const uint8_t *entry = list + offset;
         uint64_t extended_ref, vcn;
         unsigned length, name_bytes, name_at, first, used, pos, size;
 
-        if (bytes - offset < ATTRIBUTE_LIST_ENTRY_BYTES)
+        length = AttributeListEntrySize(entry, bytes - offset);
+        if (!length)
             goto done;
-        length = NTFSGet16(entry + 4);
         name_bytes = 2u * entry[6];
         name_at = entry[7];
-        if (length < ATTRIBUTE_LIST_ENTRY_BYTES || length > bytes - offset || (length & 7u) ||
-            (name_bytes && (name_at < ATTRIBUTE_LIST_ENTRY_BYTES || name_at > length ||
-                            name_bytes > length - name_at)))
-            goto done;
         offset += length;
         extended_ref = NTFSGet64(entry + 16);
         vcn = NTFSGet64(entry + 8);
@@ -972,14 +988,49 @@ done:
     return ok;
 }
 
+/* A list can describe unrelated extension attributes. Prove that its
+ * only unnamed $DATA entry points to the resident value in this record. */
+static int ResidentDataInBaseList(const struct NTFSLogImage *image, const uint8_t *attr,
+                                  unsigned attr_bytes, uint64_t reference, uint16_t instance)
+{
+    struct DataStream *stream = malloc(sizeof(*stream));
+    uint8_t *storage = NULL;
+    const uint8_t *list;
+    unsigned bytes, at = 0;
+    int found = 0, ok = 0;
+
+    if (!stream || !(list = ReadAttributeList(image, attr, attr_bytes, stream, &storage, &bytes)))
+        goto done;
+    while (at < bytes) {
+        const uint8_t *entry = list + at;
+        unsigned size = AttributeListEntrySize(entry, bytes - at);
+
+        if (!size)
+            goto done;
+        at += size;
+        if (NTFSGet32(entry) != ATTRIBUTE_DATA || entry[6])
+            continue;
+        if (found || NTFSGet64(entry + 8) || NTFSGet64(entry + 16) != reference ||
+            NTFSGet16(entry + 24) != instance)
+            goto done;
+        found = 1;
+    }
+    ok = found;
+done:
+    free(storage);
+    free(stream);
+    return ok;
+}
+
 int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResidentWrite *change,
                              uint8_t *record, uint64_t id, unsigned offset, const uint8_t *data,
                              unsigned bytes)
 {
     uint64_t vbo, vcn;
     uint8_t mft[FILE_RECORD_BYTES];
-    unsigned first, used, i, pos, length;
-    const uint8_t *resident = NULL;
+    unsigned first, used, i, pos, length, list_bytes = 0;
+    uint16_t instance = 0;
+    const uint8_t *resident = NULL, *list = NULL;
     int have_info = 0;
 
     if (image->log.count != 1 || id < 16 || id > UINT32_MAX || !bytes || bytes > FILE_RECORD_BYTES)
@@ -997,8 +1048,14 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
         uint32_t type = NTFSGet32(attr), value_bytes;
         const uint8_t *value;
 
-        if (type == ATTRIBUTE_LIST || type == 0xc0) /* $ATTRIBUTE_LIST or $REPARSE_POINT */
+        if (type == 0xc0) /* $REPARSE_POINT */
             return 0;
+        if (type == ATTRIBUTE_LIST) {
+            if (list || attr[9])
+                return 0;
+            list = attr;
+            list_bytes = length;
+        }
         if (type == 0x10) { /* $STANDARD_INFORMATION */
             const uint32_t unsupported = 0x7c045u; /* read-only, system, device and special streams */
 
@@ -1014,8 +1071,11 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
             offset > value_bytes || bytes > value_bytes - offset)
             return 0;
         resident = value + offset;
+        instance = NTFSGet16(attr + 14);
     }
-    if (!have_info || !resident || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+    if (!have_info || !resident || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX ||
+        (list && !ResidentDataInBaseList(image, list, list_bytes,
+                                         id | ((uint64_t)NTFSGet16(record + 16) << 48), instance)))
         return 0;
 
     change->reference = (uint64_t)NTFSGet16(mft + 16) << 48; /* base $MFT record */
