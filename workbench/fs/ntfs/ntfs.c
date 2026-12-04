@@ -2546,7 +2546,7 @@ static BOOL UpdateFileNameData(UBYTE *name, UQUAD time, UQUAD allocated, UQUAD s
     return TRUE;
 }
 
-/* Change the final, unnamed data attribute without moving earlier attributes. */
+/* Change the unnamed data stream and preserve any following named streams. */
 LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG count, UQUAD size,
                        BOOL replace)
 {
@@ -2560,7 +2560,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     struct WriteIndex directory, alias_index = {0};
     UQUAD when, sector, home, reference, old_size, allocated, old_sectors, new_sectors;
     ULONG bytes, used, attr_at, available, new_length, tail, protection_offset = 0;
-    ULONG metadata_bytes = 0, attributes, set_flags, clear_flags;
+    ULONG metadata_offset = 0, metadata_bytes = 0, attributes, set_flags, clear_flags;
     ULONG mask = 1u << JOURNAL_MFT;
     UBYTE *storage, *record, *target, *index, *key, *attr, *alias_key = NULL;
     BOOL resident, was_resident, sparse, compressed, index_changed;
@@ -2601,14 +2601,25 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         ULONG position = tail;
 
         metadata = MetadataAttribute(mft);
-        if ((const UBYTE *)metadata == mft->buf + position) {
-            metadata_bytes = AROS_LE2LONG(metadata->length);
-            position += metadata_bytes;
-        }
         protection = ProtectionAttribute(mft);
-        if ((const UBYTE *)protection == mft->buf + position) {
-            protection_offset = position - tail + AROS_LE2WORD(protection->data.resident.value_offset);
-            position += AROS_LE2LONG(protection->length);
+        while (position < used - 8) {
+            const struct MFTAttr *stream;
+            ULONG remaining = used - 8 - position, length;
+
+            if (remaining < 24)
+                return ERROR_NOT_IMPLEMENTED;
+            stream = (const struct MFTAttr *)(mft->buf + position);
+            length = AROS_LE2LONG(stream->length);
+            if (length < 24 || (length & 7) || length > remaining ||
+                AROS_LE2LONG(stream->type) != AT_DATA || !stream->attrname_length)
+                return ERROR_NOT_IMPLEMENTED;
+            if (stream == metadata) {
+                metadata_offset = position - tail;
+                metadata_bytes = length;
+            }
+            if (stream == protection)
+                protection_offset = position - tail + AROS_LE2WORD(protection->data.resident.value_offset);
+            position += length;
         }
         if (position + 8 != used)
             return ERROR_NOT_IMPLEMENTED;
@@ -2733,13 +2744,19 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     }
     if (tail) {
         UBYTE *next = attr + new_length;
+        const UBYTE *saved = mft->buf + used - 8 - tail;
 
-        ULONG omit = replace ? metadata_bytes : 0;
-
-        memcpy(next, mft->buf + used - 8 - tail + omit, tail - omit);
+        if (replace && metadata_bytes) {
+            memcpy(next, saved, metadata_offset);
+            tail -= metadata_bytes;
+            memcpy(next + metadata_offset, saved + metadata_offset + metadata_bytes, tail - metadata_offset);
+            if (protection_offset > metadata_offset)
+                protection_offset -= metadata_bytes;
+        } else {
+            memcpy(next, saved, tail);
+        }
         if (protection_offset)
-            NTFSPut32(next + protection_offset - omit, replace ? 0 : lock->gl->protection & ~FIBF_ARCHIVE);
-        tail -= omit;
+            NTFSPut32(next + protection_offset, replace ? 0 : lock->gl->protection & ~FIBF_ARCHIVE);
     }
     memset(attr + new_length + tail, 0, bytes - attr_at - new_length - tail);
     NTFSPut32(attr + new_length + tail, 0xffffffffUL);
