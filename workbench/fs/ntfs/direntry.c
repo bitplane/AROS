@@ -452,14 +452,25 @@ static LONG RememberListedName(struct DirHandle *dir, struct ListedName name, BO
     return 0;
 }
 
-LONG RememberOriginalLink(struct DirHandle *dir, UQUAD parent, struct ListedName name)
+LONG UpdateListedLink(struct DirHandle *dir, UQUAD parent, struct ListedName name, BOOL multiple)
 {
     UQUAD record = name.reference & MFTREF_MASK;
+    UBYTE *entry, bit = 1u << (record % 8);
     BOOL seen;
 
-    if (dir->ioh.first_cluster == parent && record / 8 < dir->listed_bytes &&
-        (dir->listed_records[record / 8] & (1u << (record % 8))))
-        return RememberListedName(dir, name, &seen);
+    if (dir->ioh.first_cluster != parent || !dir->listed_records || record / 8 >= dir->listed_bytes)
+        return 0;
+    entry = &dir->listed_records[record / 8];
+    if (multiple) {
+        if (*entry & bit)
+            return RememberListedName(dir, name, &seen);
+    } else {
+        if (dir->listed_name_limit &&
+            ListedNameSlot(dir->listed_names, dir->listed_name_limit, name)->reference)
+            *entry |= bit;
+        else
+            *entry &= ~bit;
+    }
     return 0;
 }
 

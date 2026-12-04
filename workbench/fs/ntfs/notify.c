@@ -124,7 +124,7 @@ static void NotifyNamespaceChange(struct FSData *volume, UQUAD file, UQUAD paren
     }
 }
 
-void NotifyEntryAdded(struct FSData *volume, UQUAD file, UQUAD parent)
+void NotifyNameChanged(struct FSData *volume, UQUAD file, UQUAD parent)
 {
     NotifyNamespaceChange(volume, file, parent, parent, FALSE);
 }

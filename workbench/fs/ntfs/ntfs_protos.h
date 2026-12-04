@@ -53,7 +53,7 @@ LONG InitDirHandle(struct FSData *, struct DirHandle *, BOOL);
 LONG ReleaseDirHandle(struct DirHandle *);
 
 void ReleaseDirEntry(const struct DirHandle *, struct DirEntry *);
-LONG RememberOriginalLink(struct DirHandle *, UQUAD, struct ListedName);
+LONG UpdateListedLink(struct DirHandle *, UQUAD, struct ListedName, BOOL);
 BOOL GetIndexNameInstance(const struct DirHandle *, const struct DirEntry *, UQUAD *);
 LONG GetDirEntry(struct DirHandle *, ULONG, struct DirEntry *);
 LONG GetNextDirEntry(struct DirHandle *, struct DirEntry *, BOOL);
@@ -133,7 +133,7 @@ void FreeLock(struct ExtFileLock *);
 void SendNotify(struct NotifyRequest *);
 void SendNotifyByLock(struct FSData *, struct GlobalLock *);
 void SendNotifyForDate(struct ExtFileLock *);
-void NotifyEntryAdded(struct FSData *, UQUAD, UQUAD);
+void NotifyNameChanged(struct FSData *, UQUAD, UQUAD);
 void NotifyEntryRemoved(struct ExtFileLock *);
 void NotifyEntryMoved(struct ExtFileLock *, UQUAD, BOOL);
 void SendNotifyByDirEntry(struct FSData *, struct DirEntry *);
