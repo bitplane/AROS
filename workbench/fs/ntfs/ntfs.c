@@ -4487,7 +4487,7 @@ done:
  */
 static const UBYTE *GetSupportedEntryName(struct NTFSMFTEntry *entry, BOOL directory,
                                          const struct MFTAttr **data, ULONG *name_size,
-                                         const UBYTE *selected)
+                                         const UBYTE *selected, BOOL allow_named_data)
 {
     const struct MFTRecordEntry *record = (const struct MFTRecordEntry *)entry->buf;
     struct NTFSMFTAttr at;
@@ -4525,7 +4525,8 @@ static const UBYTE *GetSupportedEntryName(struct NTFSMFTEntry *entry, BOOL direc
             return NULL;
         if (attr->attrflags && !(directory && type == AT_INDEX_ROOT &&
             AROS_LE2WORD(attr->attrflags) == FLAG_COMPRESSED) &&
-            (type != AT_DATA || attr->attrname_length || (!SparseData(attr) && !CompressedData(attr))))
+            (type != AT_DATA || (attr->attrname_length && !allow_named_data) ||
+             (!SparseData(attr) && !CompressedData(attr))))
             return NULL;
         if (attr == protection || attr == metadata || attr == index || attr == bitmap ||
             (type == AT_SECURITY_DESCRIPTOR &&
@@ -4560,7 +4561,15 @@ static const UBYTE *GetSupportedEntryName(struct NTFSMFTEntry *entry, BOOL direc
                 break;
             }
             case AT_DATA:
-                if (directory || *data || attr->attrname_length)
+                if (directory)
+                    return NULL;
+                if (attr->attrname_length) {
+                    if (!allow_named_data)
+                        return NULL;
+                    pos += AROS_LE2LONG(attr->length);
+                    continue;
+                }
+                if (*data)
                     return NULL;
                 *data = attr;
                 break;
@@ -4623,6 +4632,46 @@ static LONG RemoveHardLinkName(UBYTE *record, UQUAD reference, const struct Time
     return 0;
 }
 
+/* The last visible name also owns any named data allocations. */
+static LONG ReleaseNamedDataStreams(struct NTFSMFTEntry *entry, struct VolumeBitmap *bitmap, UQUAD *sectors)
+{
+    struct NTFSMFTAttr at;
+    const struct MFTAttr *data;
+    LONG err = 0;
+
+    INIT_MFTATTRIB(&at, entry);
+    while ((data = FindMFTAttrib(&at, AT_DATA))) {
+        struct DataPlan plan = {0};
+        ULONG i;
+
+        if (!data->attrname_length || data->residentflag == ATTR_RESIDENT_FORM)
+            continue;
+        if (!AllocateDataRuns(&plan, MappingBytes(data), 0, SparseData(data) || CompressedData(data))) {
+            err = ERROR_NO_FREE_STORE;
+            break;
+        }
+        if (!LoadDataRuns(entry->data, data, &plan, FALSE)) {
+            err = ERROR_NOT_IMPLEMENTED;
+        } else {
+            for (i = 0; i < plan.old_count && !err; ++i) {
+                const struct DataRun *run = &plan.old[i];
+                UQUAD j;
+
+                if (!run->lcn)
+                    continue;
+                for (j = 0; j < run->clusters && !err; ++j)
+                    err = ChangeVolumeCluster(bitmap, run->lcn + j, FALSE);
+                *sectors += run->clusters * NTFS_JOURNAL_SECTORS;
+            }
+        }
+        FreeVec(plan.old);
+        if (err)
+            break;
+    }
+    FreeMFTAttrib(&at);
+    return err;
+}
+
 LONG DeleteJournalEntry(struct ExtFileLock *lock)
 {
     struct FSData *volume = lock->data;
@@ -4676,7 +4725,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         name_size = fields.name_size;
     } else {
         name = GetSupportedEntryName(entry, directory, &data, &name_size,
-                                     alias ? entry->buf + fields.name : NULL);
+                                     alias ? entry->buf + fields.name : NULL, !directory);
         if (!name || (!directory && !data))
             return ERROR_NOT_IMPLEMENTED;
     }
@@ -4779,6 +4828,12 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         memcpy(record, entry->buf, bytes);
     }
 
+    if (!directory && !unlink) {
+        err = ReleaseNamedDataStreams(entry, &bitmap, &old_sectors);
+        if (err)
+            goto done;
+    }
+
     if (unlink) {
         err = RemoveHardLinkName(record, reference, &fields, &remaining);
         if (err)
@@ -4853,9 +4908,9 @@ static LONG CheckMoveAncestry(struct FSData *volume, UQUAD source, UQUAD parent_
 
             err = FindJournalFields(&entry, NULL, TRUE, TRUE, &fields);
             if (!err)
-                name = GetSupportedEntryName(&entry, TRUE, &data, &name_size, entry.buf + fields.name);
+                name = GetSupportedEntryName(&entry, TRUE, &data, &name_size, entry.buf + fields.name, FALSE);
         } else if (!err) {
-            name = GetSupportedEntryName(&entry, TRUE, &data, &name_size, NULL);
+            name = GetSupportedEntryName(&entry, TRUE, &data, &name_size, NULL, FALSE);
         }
         if (name)
             parent_reference = NTFSGet64(name);
@@ -4939,7 +4994,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         old_key_size = fields.name_size;
         name_attr = NameAttributeAtValue(entry->buf, fields.name);
     } else {
-        old_name = GetSupportedEntryName(entry, directory, &data, &old_key_size, NULL);
+        old_name = GetSupportedEntryName(entry, directory, &data, &old_key_size, NULL, !directory);
         name_attr = JournalAttribute(entry, AT_FILENAME, "");
     }
     if (!old_name || !name_attr || AROS_LE2WORD(name_attr->data.resident.value_offset) != 24)
@@ -5115,7 +5170,7 @@ static LONG FindMetadataName(struct ExtFileLock *lock, struct NTFSMFTEntry *entr
             return err;
         selected = entry->buf + fields->name;
     }
-    name = GetSupportedEntryName(entry, directory, data, &fields->name_size, selected);
+    name = GetSupportedEntryName(entry, directory, data, &fields->name_size, selected, FALSE);
     if (!name)
         return ERROR_NOT_IMPLEMENTED;
     fields->name = name - entry->buf;
