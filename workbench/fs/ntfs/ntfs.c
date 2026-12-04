@@ -3321,7 +3321,8 @@ static LONG WriteIndexNode(struct DirectoryGrowth *growth, struct VolumeBitmap *
     return 0;
 }
 
-/* Each pair of nodes promotes the separator between them to the next level.
+/* Each pair of nodes promotes its separator to the next level. Move only
+ * PackedIndexKey entries so IndexLocation pointers still identify the same names.
  * The root record keeps one terminal pointer to the final external node.
  */
 static LONG PackIndexTree(struct DirectoryGrowth *growth, struct VolumeBitmap *bitmap)
@@ -3478,10 +3479,12 @@ static LONG ReadNamespaceIndex(struct FSData *volume, UQUAD directory, ULONG ext
     return err;
 }
 
-static void InsertNamespaceKey(UBYTE *header, struct DirectoryGrowth *tree, ULONG position,
-                               ULONG used, const UBYTE *key, ULONG value_bytes,
-                               UQUAD reference, ULONG bytes)
+static struct IndexLocation *InsertNamespaceKey(UBYTE *header, struct DirectoryGrowth *tree,
+                                                 ULONG position, ULONG used, const UBYTE *key,
+                                                 ULONG value_bytes, UQUAD reference, ULONG bytes)
 {
+    struct IndexLocation *location = NULL;
+
     if (tree) {
         ULONG i = 0, next;
 
@@ -3489,7 +3492,8 @@ static void InsertNamespaceKey(UBYTE *header, struct DirectoryGrowth *tree, ULON
             ++i;
         memmove(tree->locations + i + 1, tree->locations + i,
                 (tree->key_count - i) * sizeof(*tree->locations));
-        tree->locations[i] = (struct IndexLocation){
+        location = tree->locations + i;
+        *location = (struct IndexLocation){
             .offset = position, .vcn = ~(ULONG)0, .source_ordinal = ~(ULONG)0
         };
         ++tree->key_count;
@@ -3497,6 +3501,7 @@ static void InsertNamespaceKey(UBYTE *header, struct DirectoryGrowth *tree, ULON
             tree->locations[next].offset += bytes;
     }
     InsertLeafKey(header, position, used, key, value_bytes, reference, bytes);
+    return location;
 }
 
 static BOOL RemoveNamespaceKey(struct NamespaceIndex *namespace, const UBYTE *name,
@@ -4799,6 +4804,21 @@ static LONG CheckMoveAncestry(struct FSData *volume, UQUAD source, UQUAD parent_
     return ERROR_OBJECT_WRONG_TYPE;
 }
 
+/* FindTimestamp has already validated the attributes in the base record. */
+static const struct MFTAttr *NameAttributeAtValue(const UBYTE *record, ULONG value)
+{
+    ULONG offset, used = NTFSGet32(record + 24);
+
+    for (offset = NTFSGet16(record + 20); offset < used - 8;) {
+        const UBYTE *attr = record + offset;
+
+        if (NTFSGet32(attr) == AT_FILENAME && offset + NTFSGet16(attr + 20) == value)
+            return (const struct MFTAttr *)attr;
+        offset += NTFSGet32(attr + 4);
+    }
+    return NULL;
+}
+
 LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
                         const UBYTE *name, ULONG length)
 {
@@ -4811,7 +4831,9 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     struct JournalImages *file_page = &images[JOURNAL_MFT];
     struct NamespaceIndex source = {0}, destination = {0};
     struct NamespaceIndex *output = &source;
+    struct TimestampFields fields = {0};
     const struct MFTAttr *data = NULL, *name_attr;
+    const struct IndexLocation *new_location;
     const UBYTE *old_name;
     UBYTE *storage, *record, *target, *attr, *key, *scratch;
     UQUAD id, reference, sector, parent, new_parent;
@@ -4838,8 +4860,19 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     new_parent = relative ? relative->gl->first_cluster / volume->mft_size : MFT_REC_ROOT;
     if (id == parent || id == new_parent)
         return ERROR_OBJECT_IN_USE;
-    old_name = GetSimpleEntryName(entry, directory, &data, &old_key_size);
-    name_attr = JournalAttribute(entry, AT_FILENAME, "");
+    if (!directory && NTFSGet16(entry->buf + 18) > 1) {
+        err = FindTimestamp(lock, TRUE, &fields);
+        if (err)
+            return err;
+        if (fields.alias_size)
+            return ERROR_NOT_IMPLEMENTED;
+        old_name = entry->buf + fields.name;
+        old_key_size = fields.name_size;
+        name_attr = NameAttributeAtValue(entry->buf, fields.name);
+    } else {
+        old_name = GetSimpleEntryName(entry, directory, &data, &old_key_size);
+        name_attr = JournalAttribute(entry, AT_FILENAME, "");
+    }
     if (!old_name || !name_attr || AROS_LE2WORD(name_attr->data.resident.value_offset) != 24)
         return ERROR_NOT_IMPLEMENTED;
     reference = ((UQUAD)entry->indexed_sequence << 48) | id;
@@ -4932,8 +4965,8 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     memset(key + NTFS_FILE_NAME_FIXED, 0, new_length - 24 - NTFS_FILE_NAME_FIXED);
     memcpy(key + NTFS_FILE_NAME_FIXED, encoded, 2 * units);
 
-    InsertNamespaceKey(output->index.header, output->tree, position, used, key,
-                       new_key_size, reference, index_bytes);
+    new_location = InsertNamespaceKey(output->index.header, output->tree, position, used, key,
+                                     new_key_size, reference, index_bytes);
     err = NTFSProtectRecord(record, target, bytes, "FILE");
     if (err)
         goto done;
@@ -4957,9 +4990,11 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         else if (output != &source)
             PublishDirectoryGrowth(lock->gl->dir_cluster, source.tree);
         lock->gl->dir_cluster = new_parent * volume->mft_size;
-        if (output->tree)
+        if (output->tree) {
             PublishDirectoryGrowth(lock->gl->dir_cluster, output->tree);
-        else {
+            lock->gl->dir_entry = new_location->ordinal - 1;
+            entry->index_vcn = new_location->vcn;
+        } else {
             PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, new_ordinal, TRUE);
             entry->index_vcn = new_parent == MFT_REC_ROOT ? 0 : ~(UQUAD)0;
         }
