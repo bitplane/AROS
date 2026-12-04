@@ -14,6 +14,7 @@
 
 #include "volume_image.h"
 #include "ntfs_journal_disk.h"
+#include "ntfs_log.h"
 
 #define COMPRESSION_CLUSTERS 16u
 #define FILE_NAME_TYPE_FLAGS 0x30000400u
@@ -479,9 +480,42 @@ static int LoadMetadata(struct Image *image)
     return image->upcase != NULL;
 }
 
+struct ImageLog {
+    FILE *file;
+    uint64_t start;
+};
+
+static int ReadImageLog(void *context, uint64_t offset, void *buffer, uint32_t bytes)
+{
+    struct ImageLog *log = context;
+
+    return ReadAt(log->file, log->start + offset, buffer, bytes);
+}
+
+static int CheckLog(const struct Image *image, const struct Stream *run)
+{
+    struct ImageLog log = { .file = image->file, .start = (uint64_t)run->lcn * IMAGE_CLUSTER };
+    struct NTFSLogSource source = { .context = &log, .size = run->size, .read = ReadImageLog };
+    uint8_t header[NTFS_LOG_SECTOR_BYTES];
+    void *scratch;
+    uint32_t bytes;
+    enum NTFSLogState state;
+
+    if (!ReadImageLog(&log, 0, header, sizeof(header)))
+        return 0;
+    bytes = NTFSLogScratchBytes(header);
+    if (!bytes || !(scratch = malloc(bytes)))
+        return 0;
+    state = NTFSInspectLog(&source, header, scratch, bytes);
+    free(scratch);
+    if (state == NTFS_LOG_PENDING)
+        fputs("The native NTFS log requires recovery\n", stderr);
+    return state == NTFS_LOG_CLEAN;
+}
+
 static int CheckSystemStreams(const struct Image *image)
 {
-    uint8_t record[IMAGE_RECORD], scratch[IMAGE_CLUSTER];
+    uint8_t record[IMAGE_RECORD];
     uint8_t *data;
     struct Attribute a;
     struct Stream run;
@@ -505,11 +539,8 @@ static int CheckSystemStreams(const struct Image *image)
         !WalkRuns(image, &a, 0, NULL, &run) || run.size != 2 * 1024 * 1024 ||
         run.initialized != run.size)
         return 0;
-    /* This profile starts with the uninitialized native NTFS log. */
-    for (pos = 0; pos < run.size; pos += sizeof(scratch))
-        if (!ReadAt(image->file, (uint64_t)run.lcn * IMAGE_CLUSTER + pos, scratch, sizeof(scratch)) ||
-            !Filled(scratch, sizeof(scratch), 255))
-            return 0;
+    if (!CheckLog(image, &run))
+        return 0;
     if (!ReadRecord(image, 4, record) || !DecodeFile(record, 4) ||
         !FindAttr(record, AT_DATA, "", &a) || a.size != 16 * 160)
         return 0;
