@@ -3573,7 +3573,7 @@ static const struct IndexLocation *RepackedLocation(const struct DirectoryGrowth
         only = location;
     }
     /* Newly created entries and single-name renames have no source ordinal. */
-    return multiple ? NULL : only;
+    return only && !multiple && only->source_ordinal == ~(ULONG)0 ? only : NULL;
 }
 
 static void PublishDirectoryGrowth(UQUAD parent, const struct DirectoryGrowth *growth)
@@ -4219,7 +4219,7 @@ prepare_index:
     else
         PublishIndexEdit(volume, created->gl->dir_cluster, created->gl, ordinal, TRUE);
     created->can_overwrite = !is_directory;
-    NotifyEntryAdded(volume, id, directory);
+    NotifyNameChanged(volume, id, directory);
     *result = created;
 
 done:
@@ -4235,21 +4235,22 @@ done:
     return err;
 }
 
-/* A live listing may already have returned the original single name. */
-static LONG PreserveListedLink(struct FSData *volume, UQUAD parent, struct ListedName name)
+/* A live listing tracks single names in its bitmap and multiple names by instance. */
+static LONG UpdateLinkListings(struct FSData *volume, UQUAD parent, struct ListedName name,
+                               BOOL multiple)
 {
     struct GlobalLock *global_lock;
     struct MinNode *node;
     LONG err;
 
     ForeachNode(&volume->info->root_lock.locks, node) {
-        err = RememberOriginalLink(LOCKFROMNODE(node)->dir, parent, name);
+        err = UpdateListedLink(LOCKFROMNODE(node)->dir, parent, name, multiple);
         if (err)
             return err;
     }
     ForeachNode(&volume->info->locks, global_lock) {
         ForeachNode(&global_lock->locks, node) {
-            err = RememberOriginalLink(LOCKFROMNODE(node)->dir, parent, name);
+            err = UpdateListedLink(LOCKFROMNODE(node)->dir, parent, name, multiple);
             if (err)
                 return err;
         }
@@ -4400,7 +4401,7 @@ LONG LinkJournalEntry(struct ExtFileLock *relative, const UBYTE *name, ULONG len
             goto done;
         }
         listed = (struct ListedName){ reference, (id << 16) | AROS_LE2WORD(original->instance) };
-        err = PreserveListedLink(volume, target->gl->dir_cluster, listed);
+        err = UpdateLinkListings(volume, target->gl->dir_cluster, listed, TRUE);
         if (err)
             goto done;
     }
@@ -4424,7 +4425,7 @@ LONG LinkJournalEntry(struct ExtFileLock *relative, const UBYTE *name, ULONG len
         else
             PublishIndexEdit(volume, directory * volume->mft_size, NULL, ordinal, TRUE);
         RefreshTimestampLocks(mft, record, bytes, FALSE);
-        NotifyEntryAdded(volume, id, directory);
+        NotifyNameChanged(volume, id, directory);
     }
 
 done:
@@ -4515,6 +4516,52 @@ static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL director
     return NULL;
 }
 
+struct RemainingLink {
+    struct ListedName name;
+    UQUAD parent;
+};
+
+static LONG RemoveHardLinkName(UBYTE *record, UQUAD reference, const struct TimestampFields *fields,
+                               struct RemainingLink *remaining)
+{
+    ULONG used = NTFSGet32(record + 24), offset, removed_at = 0, removed_bytes = 0;
+    UWORD links = NTFSGet16(record + 18);
+    struct DateStamp date;
+    UQUAD changed;
+
+    /* FindTimestamp verified the name count and all attribute lengths. */
+    for (offset = NTFSGet16(record + 20); offset < used - 8;) {
+        const UBYTE *attr = record + offset;
+        ULONG length = NTFSGet32(attr + 4);
+
+        if (NTFSGet32(attr) == AT_FILENAME) {
+            ULONG value = offset + NTFSGet16(attr + 20);
+
+            if (value == fields->name) {
+                removed_at = offset;
+                removed_bytes = length;
+            } else if (links == 2) {
+                remaining->name.reference = reference;
+                remaining->name.instance = ((reference & MFTREF_MASK) << 16) | NTFSGet16(attr + 14);
+                remaining->parent = NTFSGet64(record + value) & MFTREF_MASK;
+            }
+        }
+        offset += length;
+    }
+    if (!removed_bytes || (links == 2 && !remaining->name.reference))
+        return ERROR_OBJECT_WRONG_TYPE;
+    DateStamp(&date);
+    if (!DateStampToNTFS(&date, &changed))
+        return ERROR_BAD_NUMBER;
+    memcpy(record + fields->standard - STDINFO_MODIFIED_TIME + STDINFO_MFT_CHANGED_TIME,
+           &changed, sizeof(changed));
+    memmove(record + removed_at, record + removed_at + removed_bytes, used - removed_at - removed_bytes);
+    memset(record + used - removed_bytes, 0, removed_bytes);
+    NTFSPut32(record + 24, used - removed_bytes);
+    NTFSPut16(record + 18, links - 1);
+    return 0;
+}
+
 LONG DeleteJournalEntry(struct ExtFileLock *lock)
 {
     struct FSData *volume = lock->data;
@@ -4525,11 +4572,14 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     struct JournalImages *file_page = &images[JOURNAL_MFT];
     struct JournalImages *mft_bitmap = &images[JOURNAL_MFT_BITMAP];
     struct NamespaceIndex parent = {0};
+    struct TimestampFields fields = {0};
+    struct RemainingLink remaining = {0};
     struct DirectoryGrowth *child_tree = NULL;
     const struct MFTAttr *data = NULL;
     const UBYTE *name;
     UBYTE *storage, *scratch, *record, *target, *at;
-    UQUAD sector, id, parent_id, old_sectors = 0;
+    UQUAD sector, id, parent_id, reference, old_sectors = 0;
+    BOOL unlink;
     ULONG bytes, name_size, ordinal, mask;
     LONG err;
 
@@ -4551,9 +4601,21 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     if (!JournalPageFits(volume, JOURNAL_MFT, file_page->sector) ||
         sector - file_page->sector > NTFS_JOURNAL_SECTORS - volume->mft_size)
         return ERROR_NOT_IMPLEMENTED;
-    name = GetSimpleEntryName(entry, directory, &data, &name_size);
-    if (!name || (!directory && !data))
-        return ERROR_NOT_IMPLEMENTED;
+    reference = ((UQUAD)entry->indexed_sequence << 48) | id;
+    unlink = !directory && NTFSGet16(entry->buf + 18) > 1;
+    if (unlink) {
+        err = FindTimestamp(lock, TRUE, &fields);
+        if (err)
+            return err;
+        if (fields.alias_size)
+            return ERROR_NOT_IMPLEMENTED;
+        name = entry->buf + fields.name;
+        name_size = fields.name_size;
+    } else {
+        name = GetSimpleEntryName(entry, directory, &data, &name_size);
+        if (!name || (!directory && !data))
+            return ERROR_NOT_IMPLEMENTED;
+    }
 
     bytes = volume->mft_size << SECTORSIZE_SHIFT;
     storage = AllocVec((2 * JOURNAL_PAGES + 1) * NTFS_JOURNAL_BYTES + bytes, MEMF_ANY);
@@ -4615,7 +4677,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     err = ERROR_OBJECT_WRONG_TYPE;
     if (NTFSGet64(name) != parent.index.reference)
         goto done;
-    if (!RemoveNamespaceKey(&parent, name, name_size, ((UQUAD)entry->indexed_sequence << 48) | id))
+    if (!RemoveNamespaceKey(&parent, name, name_size, reference))
         goto done;
     ordinal = lock->gl->dir_entry;
 
@@ -4630,7 +4692,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     if (NTFSRestoreRecord(record, bytes, "FILE") || memcmp(record, entry->buf, bytes))
         goto done;
 
-    mask = (1u << JOURNAL_MFT) | (1u << JOURNAL_MFT_BITMAP);
+    mask = 1u << JOURNAL_MFT;
     if (child_tree) {
         err = ReleaseIndexAllocation(child_tree, &bitmap);
         if (err)
@@ -4655,8 +4717,17 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         memcpy(record, entry->buf, bytes);
     }
 
-    NTFSPut16(record + 18, 0);
-    NTFSPut16(record + 22, 0);
+    if (unlink) {
+        err = RemoveHardLinkName(record, reference, &fields, &remaining);
+        if (err)
+            goto done;
+    } else {
+        NTFSPut16(record + 18, 0);
+        NTFSPut16(record + 22, 0);
+        memcpy(mft_bitmap->after, mft_bitmap->before, NTFS_JOURNAL_BYTES);
+        SetClusterUsed(mft_bitmap->after, id % MFT_BITMAP_RECORDS, FALSE);
+        mask |= 1u << JOURNAL_MFT_BITMAP;
+    }
     err = NTFSProtectRecord(record, target, bytes, "FILE");
     if (err)
         goto done;
@@ -4667,8 +4738,6 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         err = ERROR_UNKNOWN;
         goto done;
     }
-    memcpy(mft_bitmap->after, mft_bitmap->before, NTFS_JOURNAL_BYTES);
-    SetClusterUsed(mft_bitmap->after, id % MFT_BITMAP_RECORDS, FALSE);
     StageVolumeBitmap(&bitmap, &mask);
     err = CommitJournal(volume, images, mask);
     if (!err) {
@@ -4678,7 +4747,14 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
             PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, ordinal, FALSE);
         if (old_sectors <= volume->used_sectors)
             volume->used_sectors -= old_sectors;
-        NotifyEntryRemoved(lock);
+        if (unlink) {
+            /* The exclusive lock covers every name. Demotion does not allocate. */
+            if (remaining.name.reference)
+                (void)UpdateLinkListings(volume, remaining.parent * volume->mft_size, remaining.name, FALSE);
+            NotifyNameChanged(volume, id, parent_id);
+        } else {
+            NotifyEntryRemoved(lock);
+        }
     }
 
 done:
