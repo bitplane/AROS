@@ -1565,8 +1565,6 @@ done:
     return err;
 }
 
-#define FIRST_DATA_BITMAP_SLOT JOURNAL_PAGES
-
 struct DataPlan {
     struct DataRun *old, *next;
     ULONG old_limit, next_limit;
@@ -1772,7 +1770,7 @@ static LONG ReadVolumeBitmapPage(struct VolumeBitmap *bitmap, UQUAD lcn, BOOL ch
     struct FSData *volume = bitmap->volume;
     UQUAD sector = volume->journal_home[JOURNAL_VOLUME_BITMAP] +
         (lcn / (NTFS_JOURNAL_BYTES * 8)) * NTFS_JOURNAL_SECTORS;
-    struct JournalImages *page = bitmap->images + FIRST_DATA_BITMAP_SLOT;
+    struct JournalImages *page = bitmap->images + JOURNAL_PAGES;
     ULONG i;
 
     for (i = 0; i < bitmap->changed_pages; ++i, ++page) {
@@ -1800,7 +1798,7 @@ static LONG ReadVolumeBitmapPage(struct VolumeBitmap *bitmap, UQUAD lcn, BOOL ch
         return 0;
     }
 
-    if (bitmap->changed_pages == NTFS_JOURNAL_SLOTS - FIRST_DATA_BITMAP_SLOT)
+    if (bitmap->changed_pages == NTFS_JOURNAL_SLOTS - JOURNAL_PAGES)
         return ERROR_NOT_IMPLEMENTED;
     page->before = AllocVec(2 * NTFS_JOURNAL_BYTES, MEMF_ANY);
     if (!page->before)
@@ -1870,7 +1868,7 @@ static void StageVolumeBitmap(const struct VolumeBitmap *bitmap, ULONG *mask)
 {
     ULONG i;
 
-    for (i = FIRST_DATA_BITMAP_SLOT; i < FIRST_DATA_BITMAP_SLOT + bitmap->changed_pages; ++i) {
+    for (i = JOURNAL_PAGES; i < JOURNAL_PAGES + bitmap->changed_pages; ++i) {
         const struct JournalImages *page = &bitmap->images[i];
 
         if (memcmp(page->before, page->after, NTFS_JOURNAL_BYTES))
@@ -1882,7 +1880,7 @@ static void ReleaseVolumeBitmap(struct VolumeBitmap *bitmap)
 {
     ULONG i;
 
-    for (i = FIRST_DATA_BITMAP_SLOT; i < FIRST_DATA_BITMAP_SLOT + bitmap->changed_pages; ++i)
+    for (i = JOURNAL_PAGES; i < JOURNAL_PAGES + bitmap->changed_pages; ++i)
         FreeVec(bitmap->images[i].before);
     FreeVec(bitmap->read_buffer);
 }
@@ -2090,10 +2088,10 @@ static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *da
     BOOL extend_tail;
     LONG err;
 
-    if (old_size > (was_sparse ? NTFS_FORMAT_MAX_BYTES : volume->total_sectors << SECTORSIZE_SHIFT) ||
+    if (old_size > (was_sparse ? NTFS_PROFILE_MAX_BYTES : volume->total_sectors << SECTORSIZE_SHIFT) ||
         (!resident && available < header + 8))
         return ERROR_NOT_IMPLEMENTED;
-    if (size > (sparse ? NTFS_FORMAT_MAX_BYTES : volume->total_sectors << SECTORSIZE_SHIFT))
+    if (size > (sparse ? NTFS_PROFILE_MAX_BYTES : volume->total_sectors << SECTORSIZE_SHIFT))
         return sparse ? ERROR_OBJECT_TOO_LARGE : ERROR_DISK_FULL;
     if (!source && (sparse || size <= old_size))
         first = last = 0;
@@ -2335,7 +2333,7 @@ static LONG UpdateCompressedAllocation(struct VolumeBitmap *bitmap, const struct
     ULONG i, length;
     LONG err = ERROR_NOT_IMPLEMENTED;
 
-    if (size > NTFS_FORMAT_MAX_BYTES || old_size > NTFS_FORMAT_MAX_BYTES)
+    if (size > NTFS_PROFILE_MAX_BYTES || old_size > NTFS_PROFILE_MAX_BYTES)
         return ERROR_OBJECT_TOO_LARGE;
     if (size && available < 80)
         return ERROR_NOT_IMPLEMENTED;
@@ -6626,6 +6624,10 @@ LONG ReadBootSector(struct FSData *fs_data )
         }
         ReleaseJournalReplay(fs_data, &replay);
     }
+    /* Replay any existing transaction before making a large volume read-only. */
+    if (fs_data->journal_units == NTFS_JOURNAL_UNITS &&
+        fs_data->total_sectors >= (NTFS_FORMAT_MAX_BYTES >> SECTORSIZE_SHIFT))
+        fs_data->timestamps = FALSE;
     ReadVolumeUsage(fs_data);
     fs_data->overwrite = clean_volume && !hibernation_file && CheckWriteMedia(fs_data);
     bug("[NTFS] %s: successfully detected NTFS Filesystem.\n", __func__);
