@@ -3530,6 +3530,15 @@ static BOOL RemoveNamespaceKey(struct NamespaceIndex *namespace, const UBYTE *na
     return TRUE;
 }
 
+static BOOL RemoveNamespaceNames(struct NamespaceIndex *index, const UBYTE *name, ULONG size,
+                                 const UBYTE *alias, ULONG alias_size, UQUAD reference)
+{
+    return NTFSGet64(name) == index->index.reference &&
+        RemoveNamespaceKey(index, name, size, reference) &&
+        (!alias || (NTFSGet64(alias) == index->index.reference &&
+                    RemoveNamespaceKey(index, alias, alias_size, reference)));
+}
+
 static LONG StoreNamespaceIndex(struct NamespaceIndex *namespace, struct JournalImages *images,
                                 ULONG *mask, struct VolumeBitmap *bitmap)
 {
@@ -4442,7 +4451,8 @@ done:
 
 /* Only free streams whose allocations this write profile knows how to release. */
 static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL directory,
-                                 const struct MFTAttr **data, ULONG *name_size)
+                                      const struct MFTAttr **data, ULONG *name_size,
+                                      const UBYTE *alias)
 {
     const struct MFTRecordEntry *record = (const struct MFTRecordEntry *)entry->buf;
     struct NTFSMFTAttr at;
@@ -4450,12 +4460,13 @@ static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL director
     const UBYTE *name = NULL;
     UBYTE *pos, *end;
     ULONG streams = 0;
+    BOOL have_alias = !alias;
 
     if (!ValidateMFTRecord((struct MFTRecordEntry *)entry->buf, entry->data->mft_size << SECTORSIZE_SHIFT) ||
         AROS_LE2WORD(record->flags) != (FILERECORD_SEGMENT_IN_USE |
                                       (directory ? FILERECORD_NAME_INDEX_PRESENT : 0)) ||
         !entry->indexed_sequence || entry->indexed_sequence != AROS_LE2WORD(record->sequence_number) ||
-        AROS_LE2WORD(record->link_count) != 1 || NTFSGet64(entry->buf + 32))
+        AROS_LE2WORD(record->link_count) != (alias ? 2 : 1) || NTFSGet64(entry->buf + 32))
         return NULL;
 
     protection = ProtectionAttribute(entry);
@@ -4474,7 +4485,7 @@ static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL director
         ULONG type = AROS_LE2LONG(attr->type), value_length;
 
         if (type == 0xffffffffUL)
-            return streams == 3 ? name : NULL;
+            return streams == 3 && have_alias ? name : NULL;
         if (!NTFSAttributeFits(&at, attr))
             return NULL;
         if (attr->attrflags && !(directory && type == AT_INDEX_ROOT &&
@@ -4492,17 +4503,27 @@ static const UBYTE *GetSimpleEntryName(struct NTFSMFTEntry *entry, BOOL director
                 if (attr->attrname_length || attr->residentflag != ATTR_RESIDENT_FORM)
                     return NULL;
                 break;
-            case AT_FILENAME:
+            case AT_FILENAME: {
+                const UBYTE *value;
+
                 value_length = AROS_LE2LONG(attr->data.resident.value_length);
-                if (name || attr->attrname_length || attr->residentflag != ATTR_RESIDENT_FORM ||
+                if (attr->attrname_length || attr->residentflag != ATTR_RESIDENT_FORM ||
                     value_length < NTFS_FILE_NAME_FIXED)
                     return NULL;
-                name = pos + AROS_LE2WORD(attr->data.resident.value_offset);
-                if (!name[64] || name[65] == 2 || name[65] > 3 ||
-                    value_length != NTFS_FILE_NAME_FIXED + 2u * name[64])
+                value = pos + AROS_LE2WORD(attr->data.resident.value_offset);
+                if (!value[64] || value[65] > 3 || value_length != NTFS_FILE_NAME_FIXED + 2u * value[64])
                     return NULL;
+                if (value == alias && value[65] == 2) {
+                    have_alias = TRUE;
+                    pos += AROS_LE2LONG(attr->length);
+                    continue;
+                }
+                if (name || value[65] == 2 || (alias && value[65] != 1))
+                    return NULL;
+                name = value;
                 *name_size = value_length;
                 break;
+            }
             case AT_DATA:
                 if (directory || *data || attr->attrname_length)
                     return NULL;
@@ -4581,7 +4602,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     struct RemainingLink remaining = {0};
     struct DirectoryGrowth *child_tree = NULL;
     const struct MFTAttr *data = NULL;
-    const UBYTE *name;
+    const UBYTE *name, *alias = NULL;
     UBYTE *storage, *scratch, *record, *target, *at;
     UQUAD sector, id, parent_id, reference, old_sectors = 0;
     BOOL unlink;
@@ -4607,17 +4628,19 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         sector - file_page->sector > NTFS_JOURNAL_SECTORS - volume->mft_size)
         return ERROR_NOT_IMPLEMENTED;
     reference = ((UQUAD)entry->indexed_sequence << 48) | id;
-    unlink = !directory && NTFSGet16(entry->buf + 18) > 1;
-    if (unlink) {
+    if (!directory && NTFSGet16(entry->buf + 18) > 1) {
         err = FindTimestamp(lock, TRUE, &fields);
         if (err)
             return err;
         if (fields.alias_size)
-            return ERROR_NOT_IMPLEMENTED;
+            alias = entry->buf + fields.alias;
+    }
+    unlink = fields.name_size && !alias;
+    if (unlink) {
         name = entry->buf + fields.name;
         name_size = fields.name_size;
     } else {
-        name = GetSimpleEntryName(entry, directory, &data, &name_size);
+        name = GetSimpleEntryName(entry, directory, &data, &name_size, alias);
         if (!name || (!directory && !data))
             return ERROR_NOT_IMPLEMENTED;
     }
@@ -4662,7 +4685,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         }
     }
     err = ReadWriteIndex(volume, parent_id, scratch, &parent.index, &images[JOURNAL_ROOT_INDEX]);
-    if (err == ERROR_NOT_IMPLEMENTED) {
+    if (err == ERROR_NOT_IMPLEMENTED && !alias) {
         err = ReadWriteIndexKey(lock, entry, scratch, &parent.index, &images[JOURNAL_ROOT_INDEX]);
         if (!err) {
             UBYTE *header = parent.index.header;
@@ -4674,15 +4697,13 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
             if (header[12] || NTFSGet32(header + 4) - NTFSGet32(header) <= NTFSGet16(first + 8) + 16u)
                 err = ERROR_NOT_IMPLEMENTED;
         }
-        if (err == ERROR_NOT_IMPLEMENTED)
-            err = ReadNamespaceIndex(volume, parent_id, 0, scratch, &images[JOURNAL_ROOT_INDEX], &parent, TRUE);
     }
+    if (err == ERROR_NOT_IMPLEMENTED)
+        err = ReadNamespaceIndex(volume, parent_id, 0, scratch, &images[JOURNAL_ROOT_INDEX], &parent, TRUE);
     if (err)
         goto done;
     err = ERROR_OBJECT_WRONG_TYPE;
-    if (NTFSGet64(name) != parent.index.reference)
-        goto done;
-    if (!RemoveNamespaceKey(&parent, name, name_size, reference))
+    if (!RemoveNamespaceNames(&parent, name, name_size, alias, fields.alias_size, reference))
         goto done;
     ordinal = lock->gl->dir_entry;
 
@@ -4792,7 +4813,7 @@ static LONG CheckMoveAncestry(struct FSData *volume, UQUAD source, UQUAD parent_
             return ERROR_OBJECT_WRONG_TYPE;
         err = InitMFTEntry(&entry, parent);
         if (!err)
-            name = GetSimpleEntryName(&entry, TRUE, &data, &name_size);
+            name = GetSimpleEntryName(&entry, TRUE, &data, &name_size, NULL);
         if (name)
             parent_reference = NTFSGet64(name);
         FreeMFTAttrib(&entry.attr);
@@ -4832,13 +4853,13 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     struct NamespaceIndex source = {0}, destination = {0};
     struct NamespaceIndex *output = &source;
     struct TimestampFields fields = {0};
-    const struct MFTAttr *data = NULL, *name_attr;
+    const struct MFTAttr *data = NULL, *name_attr, *alias_attr = NULL;
     const struct IndexLocation *new_location;
-    const UBYTE *old_name;
+    const UBYTE *old_name, *alias = NULL;
     UBYTE *storage, *record, *target, *attr, *key, *scratch;
     UQUAD id, reference, sector, parent, new_parent;
     ULONG bytes, old_used, old_key_size, new_key_size, name_at, old_length, new_length;
-    ULONG new_ordinal, position, used, index_bytes, i;
+    ULONG new_ordinal, position, used, index_bytes, i, alias_length = 0;
     ULONG mask = 1u << JOURNAL_MFT;
     BOOL directory = (lock->gl->attr & ATTR_DIRECTORY) != 0;
     LONG err;
@@ -4864,13 +4885,18 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         err = FindTimestamp(lock, TRUE, &fields);
         if (err)
             return err;
-        if (fields.alias_size)
-            return ERROR_NOT_IMPLEMENTED;
+        if (fields.alias_size) {
+            alias = entry->buf + fields.alias;
+            alias_attr = NameAttributeAtValue(entry->buf, fields.alias);
+            if (!alias_attr)
+                return ERROR_OBJECT_WRONG_TYPE;
+            alias_length = AROS_LE2LONG(alias_attr->length);
+        }
         old_name = entry->buf + fields.name;
         old_key_size = fields.name_size;
         name_attr = NameAttributeAtValue(entry->buf, fields.name);
     } else {
-        old_name = GetSimpleEntryName(entry, directory, &data, &old_key_size);
+        old_name = GetSimpleEntryName(entry, directory, &data, &old_key_size, NULL);
         name_attr = JournalAttribute(entry, AT_FILENAME, "");
     }
     if (!old_name || !name_attr || AROS_LE2WORD(name_attr->data.resident.value_offset) != 24)
@@ -4889,7 +4915,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     old_length = AROS_LE2LONG(name_attr->length);
     new_key_size = NTFS_FILE_NAME_FIXED + 2 * units;
     new_length = (24 + new_key_size + 7u) & ~7u;
-    if (new_length > bytes - old_used + old_length)
+    if (new_length > bytes - old_used + old_length + alias_length)
         return ERROR_DISK_FULL;
     storage = AllocVec(8 * NTFS_JOURNAL_BYTES + bytes, MEMF_ANY);
     if (!storage)
@@ -4905,8 +4931,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     if (err)
         goto done;
     err = ERROR_OBJECT_WRONG_TYPE;
-    if (source.index.reference != NTFSGet64(old_name) ||
-        !RemoveNamespaceKey(&source, old_name, old_key_size, reference))
+    if (!RemoveNamespaceNames(&source, old_name, old_key_size, alias, fields.alias_size, reference))
         goto done;
     if (parent != new_parent) {
         err = ReadNamespaceIndex(volume, new_parent, index_bytes, scratch + NTFS_JOURNAL_BYTES,
@@ -4930,7 +4955,8 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
                                  scratch + (slot - 1) * NTFS_JOURNAL_BYTES, &images[slot], output, TRUE);
         if (err)
             goto done;
-        if (output == &source && !RemoveNamespaceKey(output, old_name, old_key_size, reference)) {
+        if (output == &source &&
+            !RemoveNamespaceNames(output, old_name, old_key_size, alias, fields.alias_size, reference)) {
             err = ERROR_OBJECT_WRONG_TYPE;
             goto done;
         }
@@ -4951,6 +4977,16 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     memcpy(record, target, bytes);
     if (NTFSRestoreRecord(record, bytes, "FILE") || memcmp(record, entry->buf, bytes))
         goto done;
+    if (alias_attr) {
+        ULONG alias_at = (const UBYTE *)alias_attr - entry->buf;
+
+        memmove(record + alias_at, record + alias_at + alias_length, old_used - alias_at - alias_length);
+        old_used -= alias_length;
+        memset(record + old_used, 0, alias_length);
+        if (alias_at < name_at)
+            name_at -= alias_length;
+        NTFSPut16(record + 18, 1);
+    }
     attr = record + name_at;
     memmove(attr + new_length, attr + old_length, old_used - name_at - old_length);
     if (new_length < old_length)
@@ -5000,6 +5036,11 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
         }
         lock->entry->cluster = lock->gl->dir_cluster;
         lock->entry->no = lock->gl->dir_entry;
+        if (alias_attr) {
+            struct ListedName listed = { reference, (id << 16) | NTFSGet16(attr + 14) };
+
+            (void)UpdateLinkListings(volume, lock->gl->dir_cluster, listed, FALSE);
+        }
         RefreshTimestampLocks(entry, record, bytes, FALSE);
         {
             ULONG visible = NTFSNamePrefix(volume, (const char *)name, length, sizeof(lock->gl->name) - 1);
@@ -5039,7 +5080,7 @@ LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
         return ERROR_OBJECT_WRONG_TYPE;
     if (lock->gl->protection == protection)
         return 0;
-    name = GetSimpleEntryName(entry, directory, &unnamed, &name_size);
+    name = GetSimpleEntryName(entry, directory, &unnamed, &name_size, NULL);
     if (!name)
         return ERROR_NOT_IMPLEMENTED;
     standard = JournalAttribute(entry, AT_STANDARD_INFORMATION, "");
@@ -5170,7 +5211,7 @@ LONG SetJournalMetadata(struct ExtFileLock *lock, const UBYTE *comment, ULONG le
         return ERROR_COMMENT_TOO_BIG;
     if (comment && memchr(comment, 0, length))
         return ERROR_INVALID_COMPONENT_NAME;
-    if (!GetSimpleEntryName(entry, directory, &unnamed, &name_size))
+    if (!GetSimpleEntryName(entry, directory, &unnamed, &name_size, NULL))
         return ERROR_NOT_IMPLEMENTED;
 
     metadata = MetadataAttribute(entry);
