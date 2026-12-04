@@ -375,7 +375,15 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
             return err;
         lock->recheck_overwrite = FALSE;
     }
-    err = OverwriteMFTData(lock->entry->entry, lock->pos, data, want, written);
+    if (lock->data->native_logging) {
+        if (lock->pos > lock->gl->size || want > lock->gl->size - lock->pos)
+            return ERROR_SEEK_ERROR;
+        err = WriteNativeResidentData(lock->entry->entry, lock->pos, data, want);
+        if (!err)
+            *written = want;
+    } else {
+        err = OverwriteMFTData(lock->entry->entry, lock->pos, data, want, written);
+    }
     lock->pos += *written;
     if (*written)
         lock->do_notify = TRUE;

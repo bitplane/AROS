@@ -10,6 +10,7 @@
 #define NTFS_WRITE_LOG_PAGE 4096u
 #define NTFS_WRITE_LOG_HOME (4u * NTFS_WRITE_LOG_PAGE)
 #define NTFS_STAGE_MAX_WRITES 256u
+#define NTFS_NATIVE_FILE_BYTES 1024u
 
 struct NTFSStagedWrite {
     uint64_t record;
@@ -23,10 +24,14 @@ struct NTFSResidentWrite {
     const uint8_t *before_record, *after;
 };
 
+int NTFSCommitResidentWrite(const struct NTFSImageIO *, uint64_t, uint16_t,
+                             unsigned, const uint8_t *, unsigned, uint8_t *);
 int NTFSStageResidentWrites(const struct NTFSImageIO *, const struct NTFSStagedWrite *, unsigned);
 int NTFSLogImageResidentWrite(const struct NTFSLogImage *, struct NTFSResidentWrite *,
                              uint8_t *, uint64_t, unsigned, const uint8_t *, unsigned);
 int NTFSLogImageWriteLSN(const struct NTFSLogImage *, uint64_t *);
 int NTFSLogImageWriteLog(const struct NTFSLogImage *, const uint8_t *, uint8_t *, unsigned, const uint8_t *, int);
+int NTFSLogImagePublishRestarts(const struct NTFSLogImage *, const uint8_t *);
+int NTFSLogImageFlush(const struct NTFSLogImage *);
 
 #endif

@@ -10,6 +10,7 @@
 struct NTFSImageIO {
     struct NTFSLogSource volume;
     int (*write)(void *, uint64_t, const void *, uint32_t);
+    int (*flush)(void *);
 };
 
 struct NTFSLogImage;
