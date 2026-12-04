@@ -17,6 +17,9 @@
 
 #define COMPRESSION_CLUSTERS 16u
 #define FILE_NAME_TYPE_FLAGS 0x30000400u
+#define FILE_NAMES_PER_RECORD (IMAGE_RECORD / (24u + FILE_NAME_FIXED + 2u))
+
+_Static_assert(FILE_NAMES_PER_RECORD <= 16, "The filename index mask must fit in uint16_t");
 
 struct Attribute {
     const uint8_t *raw;
@@ -38,13 +41,13 @@ struct Stream {
 };
 
 struct FileState {
-    uint32_t references;
-    uint32_t parent;
+    uint32_t parent; /* Visible parent of a directory. */
     uint32_t security;
-    uint8_t reachable;
+    uint16_t indexed_names;
     uint16_t sequence;
     uint16_t links;
     uint16_t flags;
+    uint8_t reachable;
 };
 
 struct Image {
@@ -578,13 +581,39 @@ static int CheckDescriptor(const uint8_t *sd, uint32_t bytes)
         (!dacl || ((NTFSGet16(sd + 2) & 4) && CheckAcl(sd, bytes, dacl)));
 }
 
+struct RecordName {
+    uint64_t parent;
+    uint8_t space;
+};
+
+/* A Win32 name may exist without an alias. Every DOS name needs a partner. */
+static int CheckAliasParents(const struct RecordName *names, unsigned count)
+{
+    unsigned i, paired = 0;
+
+    for (i = 0; i < count; ++i) {
+        unsigned j;
+
+        if (names[i].space != 2)
+            continue;
+        for (j = 0; j < count; ++j)
+            if (!(paired & (1u << j)) && names[j].space == 1 && names[i].parent == names[j].parent)
+                break;
+        if (j == count)
+            return 0;
+        paired |= 1u << j;
+    }
+    return 1;
+}
+
 static int CheckFile(struct Image *image, uint32_t id)
 {
     uint8_t record[IMAGE_RECORD];
     struct Attribute a;
     struct FileState *state = &image->state[id];
     uint32_t pos, used, previous = 0;
-    unsigned names = 0, instance_count = 0;
+    unsigned names = 0, visible = 0, instance_count = 0;
+    struct RecordName expected[FILE_NAMES_PER_RECORD];
     uint16_t seen[IMAGE_RECORD / 24];
     int allocated = BitmapTest(image->files, id);
     int have_info = 0, have_sd = 0;
@@ -613,9 +642,11 @@ static int CheckFile(struct Image *image, uint32_t id)
         unsigned k;
 
         if (a.type == AT_END) {
-            unsigned expected = id < 12 || id >= RESERVED_RECORDS ? 1 : 0;
-            return have_info && (id == 0 || state->security || have_sd) && names == expected &&
-                state->links == expected && pos + 8 == used;
+            unsigned minimum = id < 12 || id >= RESERVED_RECORDS ? 1 : 0;
+            int multiple = id >= RESERVED_RECORDS && !(state->flags & RECORD_DIRECTORY);
+            return have_info && (id == 0 || state->security || have_sd) && names == state->links &&
+                visible >= minimum && (multiple || visible == minimum) &&
+                CheckAliasParents(expected, names) && pos + 8 == used;
         }
         if (a.type < previous || a.type == AT_ATTRIBUTE_LIST || a.type == 0xc0)
             break;
@@ -628,17 +659,20 @@ static int CheckFile(struct Image *image, uint32_t id)
 
             if (NTFSGet16(earlier + 14) == instance)
                 return 0;
-            if (NTFSGet32(earlier) == a.type && earlier[9] == a.name_length &&
+            if (a.type != AT_FILE_NAME && NTFSGet32(earlier) == a.type && earlier[9] == a.name_length &&
                 (!a.name_length || !memcmp(earlier + NTFSGet16(earlier + 10),
                                             a.name, 2 * a.name_length)))
                 return 0;
         }
         seen[instance_count++] = pos;
         if (a.type == AT_FILE_NAME) {
-            if (a.nonresident || a.size < FILE_NAME_FIXED || a.value[65] == 2 ||
-                a.value[65] > 3 || a.size != FILE_NAME_FIXED + 2u * a.value[64])
+            if (a.nonresident || a.name_length || a.flags || a.size < FILE_NAME_FIXED ||
+                !a.value[64] || a.value[65] > 3 || a.size != FILE_NAME_FIXED + 2u * a.value[64] ||
+                names == FILE_NAMES_PER_RECORD)
                 break;
-            ++names;
+            expected[names++] = (struct RecordName){ NTFSGet64(a.value), a.value[65] };
+            if (a.value[65] != 2)
+                ++visible;
         }
         if (a.type == AT_SECURITY_DESCRIPTOR) {
             uint8_t *descriptor = LoadStream(image, &a, 65536);
@@ -692,6 +726,7 @@ static int CheckNameRecord(struct Image *image, uint64_t reference, uint32_t par
     uint8_t record[IMAGE_RECORD];
     struct Attribute a;
     uint32_t offset, used;
+    unsigned name_index = 0;
 
     if (id >= image->records || !(image->state[id].flags & RECORD_USED) ||
         (reference >> 48) != image->state[id].sequence ||
@@ -708,12 +743,21 @@ static int CheckNameRecord(struct Image *image, uint64_t reference, uint32_t par
             !((NTFSGet32(a.value + 56) ^ NTFSGet32(key + 56)) & FILE_NAME_TYPE_FLAGS) &&
             !memcmp(a.value + FILE_NAME_FIXED - 2, key + FILE_NAME_FIXED - 2,
                     key_size - (FILE_NAME_FIXED - 2))) {
-            if (image->state[id].references)
+            struct FileState *state = &image->state[id];
+            unsigned bit;
+
+            if (name_index >= state->links)
                 return 0;
-            image->state[id].references = 1;
-            image->state[id].parent = parent;
+            bit = 1u << name_index;
+            if (state->indexed_names & bit)
+                return 0;
+            state->indexed_names |= bit;
+            if ((state->flags & RECORD_DIRECTORY) && key[65] != 2)
+                state->parent = parent;
             return 1;
         }
+        if (a.type == AT_FILE_NAME)
+            ++name_index;
         offset += a.length;
     }
     return 0;
@@ -795,7 +839,7 @@ static int CheckIndexEntries(struct DirectoryTree *tree, const uint8_t *header,
             length != ((16 + key_size + 7) & ~7u) + child_bytes)
             return 0;
         name_length = key[64];
-        if (!name_length || key[65] == 2 || key[65] > 3 || key_size != FILE_NAME_FIXED + 2 * name_length)
+        if (!name_length || key[65] > 3 || key_size != FILE_NAME_FIXED + 2 * name_length)
             return 0;
         if (branch && !CheckIndexChild(tree, NTFSGet64(entry + length - 8), level + 1))
             return 0;
@@ -972,7 +1016,7 @@ static int CheckReachability(struct Image *image)
 {
     uint32_t i;
 
-    if (image->state[ROOT_RECORD].references != 1 ||
+    if (!(image->state[ROOT_RECORD].flags & RECORD_DIRECTORY) ||
         image->state[ROOT_RECORD].parent != ROOT_RECORD)
         return 0;
     image->state[ROOT_RECORD].reachable = 1;
@@ -981,10 +1025,15 @@ static int CheckReachability(struct Image *image)
 
         if (!(image->state[i].flags & RECORD_USED) || (i >= 12 && i < RESERVED_RECORDS))
             continue;
+        if (image->state[i].indexed_names != ((1u << image->state[i].links) - 1u))
+            return 0;
+        /* Every file name was reached through a directory index. Each directory
+         * still needs a path to the root, through its one visible parent. */
+        if (!(image->state[i].flags & RECORD_DIRECTORY))
+            continue;
         id = i;
         while (!image->state[id].reachable) {
-            if (image->state[id].references != 1 ||
-                !(image->state[image->state[id].parent].flags & RECORD_DIRECTORY))
+            if (!(image->state[image->state[id].parent].flags & RECORD_DIRECTORY))
                 return 0;
             image->state[id].reachable = 2;
             id = image->state[id].parent;
