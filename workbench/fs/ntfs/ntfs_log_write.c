@@ -216,6 +216,40 @@ static int AppendResidentUpdate(struct LogWriter *writer, const struct NTFSResid
     return 1;
 }
 
+static void BuildLogRestart(uint8_t *restart, uint64_t size, uint64_t last,
+                            unsigned last_bytes, uint64_t checkpoint)
+{
+    uint8_t *area, *client;
+
+    memset(restart, 0, NTFS_WRITE_LOG_PAGE);
+    memcpy(restart, "RSTR", 4);
+    NTFSPut32(restart + 16, NTFS_WRITE_LOG_PAGE);
+    NTFSPut32(restart + 20, NTFS_WRITE_LOG_PAGE);
+    NTFSPut16(restart + 24, LOG_RESTART_DATA);
+    NTFSPut16(restart + 26, 1);
+    NTFSPut16(restart + 28, 1);
+    area = restart + LOG_RESTART_DATA;
+    NTFSPut64(area, last);
+    NTFSPut16(area + 8, 1);
+    NTFSPut16(area + 10, UINT16_MAX); /* no free client */
+    NTFSPut32(area + 16, 64 - LogOffsetBits(size));
+    NTFSPut16(area + 20, LOG_CLIENT_DATA + 160);
+    NTFSPut16(area + 22, LOG_CLIENT_DATA);
+    NTFSPut64(area + 24, size);
+    NTFSPut32(area + 32, last_bytes);
+    NTFSPut16(area + 36, LOG_HEADER);
+    NTFSPut16(area + 38, LOG_DATA);
+    NTFSPut32(area + 40, 1);
+    client = area + LOG_CLIENT_DATA;
+    NTFSPut64(client, checkpoint);
+    NTFSPut64(client + 8, checkpoint);
+    NTFSPut16(client + 16, UINT16_MAX);
+    NTFSPut16(client + 18, UINT16_MAX);
+    NTFSPut32(client + 28, 8);
+    memcpy(client + 32, "N\0T\0F\0S\0", 8);
+    ProtectPage(restart, 30);
+}
+
 /* The NTFS client uses its 1.0 checkpoint and open-attribute format
  * under LFS 1.1. Keep one transaction across all record pages. */
 static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart, uint8_t *previous,
@@ -225,7 +259,7 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart, uint8
     unsigned offset_bits = LogOffsetBits(size), i, last_bytes;
     uint64_t checkpoint, step, last;
     struct LogPage *page = &writer->page;
-    uint8_t *record, *client, *area;
+    uint8_t *record;
 
     page->sequence_base = floor & ~(UINT64_MAX >> (64 - offset_bits));
     step = UINT64_C(1) << offset_bits;
@@ -279,33 +313,7 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart, uint8
     }
     FinishLogPage(page);
 
-    memset(restart, 0, NTFS_WRITE_LOG_PAGE);
-    memcpy(restart, "RSTR", 4);
-    NTFSPut32(restart + 16, NTFS_WRITE_LOG_PAGE);
-    NTFSPut32(restart + 20, NTFS_WRITE_LOG_PAGE);
-    NTFSPut16(restart + 24, LOG_RESTART_DATA);
-    NTFSPut16(restart + 26, 1);
-    NTFSPut16(restart + 28, 1);
-    area = restart + LOG_RESTART_DATA;
-    NTFSPut64(area, last);
-    NTFSPut16(area + 8, 1);
-    NTFSPut16(area + 10, UINT16_MAX); /* no free client */
-    NTFSPut32(area + 16, 64 - offset_bits);
-    NTFSPut16(area + 20, LOG_CLIENT_DATA + 160);
-    NTFSPut16(area + 22, LOG_CLIENT_DATA);
-    NTFSPut64(area + 24, size);
-    NTFSPut32(area + 32, last_bytes);
-    NTFSPut16(area + 36, LOG_HEADER);
-    NTFSPut16(area + 38, LOG_DATA);
-    NTFSPut32(area + 40, 1);
-    client = area + LOG_CLIENT_DATA;
-    NTFSPut64(client, checkpoint);
-    NTFSPut64(client + 8, checkpoint);
-    NTFSPut16(client + 16, UINT16_MAX);
-    NTFSPut16(client + 18, UINT16_MAX);
-    NTFSPut32(client + 28, 8);
-    memcpy(client + 32, "N\0T\0F\0S\0", 8);
-    ProtectPage(restart, 30);
+    BuildLogRestart(restart, size, last, last_bytes, checkpoint);
     return 1;
 }
 
@@ -486,6 +494,33 @@ static int WriteResidentHomes(const struct NTFSLogImage *image, const uint64_t *
     return 1;
 }
 
+static int ErasedBytes(const uint8_t *page, unsigned bytes)
+{
+    unsigned i;
+
+    for (i = 0; i < bytes; i += 4)
+        if (NTFSGet32(page + i) != UINT32_MAX)
+            return 0;
+    return 1;
+}
+
+static int EmptyLogBody(const struct NTFSLogSource *source, uint8_t *page)
+{
+    uint64_t at;
+
+    for (at = 2 * NTFS_WRITE_LOG_PAGE; at < source->size; at += NTFS_WRITE_LOG_PAGE)
+        if (!source->read(source->context, at, page, NTFS_WRITE_LOG_PAGE) ||
+            !ErasedBytes(page, NTFS_WRITE_LOG_PAGE))
+            return 0;
+    return 1;
+}
+
+static int BuildEmptyRestart(uint8_t *scratch, uint8_t *clean, uint64_t size)
+{
+    BuildLogRestart(scratch, size, 0, 0, 0);
+    return NTFSCloseLogRestartPage(scratch, clean, NTFS_WRITE_LOG_PAGE, size, 0, 0);
+}
+
 static int CommitResidentRecords(const struct NTFSLogImage *image, const struct NTFSResidentWrite *changes,
                                  unsigned count, uint8_t *committed)
 {
@@ -510,17 +545,27 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
     page = previous + NTFS_WRITE_LOG_PAGE;
     writer.page.page = page;
 
-    /* Begin only from two matching, explicitly closed LFS 1.1 restarts.
-     * Keep the old clean restarts while writing the new record pages. */
+    /* Establish a durable, closed baseline on a wholly erased log
+     * before staging the first transaction. Existing logs keep their history. */
     if (!source->read(source->context, 0, scratch, scratch_bytes) ||
         memcmp(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE))
         goto done;
     memcpy(header, scratch, sizeof(header));
-    if (!CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 1) ||
-        !NTFSLogImageWriteLSN(image, &floor))
-        goto done;
+    if (ErasedBytes(scratch, NTFS_WRITE_LOG_PAGE)) {
+        uint8_t *clean = scratch + NTFS_WRITE_LOG_PAGE;
 
-    old_tag = NTFSGet16(header + NTFSGet16(header + 4));
+        if (!NTFSLogImageNativePlacement(image) || NTFSLogImageCheckWritableMount(image) != 1 ||
+            !EmptyLogBody(source, scratch) || !NTFSLogImageWriteLSN(image, &floor) ||
+            !BuildEmptyRestart(scratch, clean, source->size) || !NTFSLogImagePublishRestarts(image, clean))
+            goto done;
+        log_lsn = 0;
+        old_tag = NTFSGet16(clean + NTFSGet16(clean + 4));
+    } else {
+        if (!CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 1) ||
+            !NTFSLogImageWriteLSN(image, &floor))
+            goto done;
+        old_tag = NTFSGet16(header + NTFSGet16(header + 4));
+    }
     if (!BuildResidentWrites(&writer, scratch, previous, source->size,
                              floor > log_lsn ? floor : log_lsn, changes, count) ||
         NTFSDecodeRecord(scratch, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK)
@@ -778,6 +823,35 @@ done:
     return ok;
 }
 
+/* Initialization flushes each restart before writing its peer, so a cut
+ * leaves different copies. A transaction needs both copies to be durable. */
+static enum NTFSResidentRecovery RepairEmptyRestarts(const struct NTFSLogImage *image,
+                                                      const struct NTFSLogSource *source,
+                                                      struct ResidentRecovery *work)
+{
+    unsigned copy, at, repair = 0;
+
+    if (!BuildEmptyRestart(work->scratch, work->clean, source->size))
+        return NTFS_RESIDENT_RECOVERY_NONE;
+    for (copy = 0; copy < 2; ++copy) {
+        const uint8_t *raw = work->restarts[copy];
+
+        if (!memcmp(raw, work->clean, NTFS_WRITE_LOG_PAGE))
+            continue;
+        repair |= 1u << copy;
+        for (at = 0; at < NTFS_WRITE_LOG_PAGE; at += NTFS_LOG_SECTOR_BYTES)
+            if (!ErasedBytes(raw + at, NTFS_LOG_SECTOR_BYTES) &&
+                memcmp(raw + at, work->clean + at, NTFS_LOG_SECTOR_BYTES))
+                return NTFS_RESIDENT_RECOVERY_NONE;
+    }
+    if (!repair || !EmptyLogBody(source, work->scratch) || NTFSLogImageCheckWritableMount(image) != 1)
+        return NTFS_RESIDENT_RECOVERY_NONE;
+    for (copy = 2; copy-- > 0;)
+        if ((repair & (1u << copy)) && !NTFSLogImagePublishRestart(image, copy, work->clean))
+            return NTFS_RESIDENT_RECOVERY_IO_ERROR;
+    return NTFS_RESIDENT_RECOVERY_COMPLETE;
+}
+
 enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
 {
     struct NTFSLogImage *image = NULL;
@@ -810,6 +884,10 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
             restart[0].clean)
             goto done;
         memset(restart, 0, sizeof(restart));
+    } else {
+        result = RepairEmptyRestarts(image, source, work);
+        if (result != NTFS_RESIDENT_RECOVERY_NONE)
+            goto done;
     }
     writer.page.page = work->records;
     writer.home = work->committed;
