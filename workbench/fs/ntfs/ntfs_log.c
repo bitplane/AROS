@@ -82,7 +82,7 @@ int NTFSReadLogHeader(const struct NTFSLogSource *source, uint8_t *header)
 
 /* A torn or erased page can be replaced using a checked pending peer.
  * Other invalid structures may belong to a different log. */
-static int DecodeLogRestart(uint8_t *page, uint32_t bytes, uint64_t stream_bytes,
+int NTFSDecodeLogRestart(uint8_t *page, uint32_t bytes, uint64_t stream_bytes,
                             struct NTFSLogRestart *restart)
 {
     uint32_t offset = NTFSGet16(page + 24), minor = NTFSGet16(page + 26);
@@ -277,10 +277,10 @@ static int SelectLogRestart(const struct NTFSLogSource *source, const uint8_t *h
     if (memcmp(header, "RSTR", 4) || !LogPageSize(bytes) || bytes > scratch_bytes ||
         2 * bytes > source->size || !source->read(source->context, 0, page, bytes))
         return 0;
-    first = DecodeLogRestart(page, bytes, source->size, &a);
+    first = NTFSDecodeLogRestart(page, bytes, source->size, &a);
     if (!first || (!recover && first < 0) || !source->read(source->context, bytes, page, bytes))
         return 0;
-    second = DecodeLogRestart(page, bytes, source->size, &b);
+    second = NTFSDecodeLogRestart(page, bytes, source->size, &b);
     if (recover && ((first == 1 && second == -1) || (second == 1 && first == -1))) {
         *latest = first > 0 ? a : b;
         if (latest->clean || !latest->ntfs_client || !latest->checkpoint ||
@@ -314,22 +314,14 @@ int NTFSSelectRecoveryRestart(const struct NTFSLogSource *source, const uint8_t 
     return SelectLogRestart(source, header, page, scratch_bytes, latest, 1);
 }
 
-uint32_t NTFSBuildCleanLogRestart(const struct NTFSLogSource *source, const uint8_t *header,
-                                  uint8_t *scratch, uint32_t scratch_bytes, uint64_t lsn,
-                                  uint32_t record_bytes)
+int NTFSCloseLogRestartPage(uint8_t *scratch, uint8_t *output, uint32_t bytes,
+                            uint64_t stream_bytes, uint64_t lsn, uint32_t record_bytes)
 {
-    struct NTFSLogRestart restart;
-    uint32_t bytes;
+    struct NTFSLogRestart restart = {0};
     uint8_t *area, *client;
 
-    if (NTFSSelectRecoveryRestart(source, header, scratch, scratch_bytes, &restart) != 1 ||
-        restart.clean || !restart.ntfs_client || restart.client != 0 ||
-        lsn < restart.lsn || lsn < restart.replay_floor)
-        return 0;
-    bytes = restart.system_page;
-    if (bytes > scratch_bytes / 2 ||
-        !source->read(source->context, restart.restart_page_offset, scratch, bytes) ||
-        DecodeLogRestart(scratch, bytes, source->size, &restart) != 1 || !restart.ntfs_client)
+    if (NTFSDecodeLogRestart(scratch, bytes, stream_bytes, &restart) != 1 ||
+        restart.clean || !restart.ntfs_client || restart.client != 0 || lsn < restart.lsn)
         return 0;
     area = scratch + NTFSGet16(scratch + 24);
     if (NTFSGet16(area + 8) != 1)
@@ -342,7 +334,23 @@ uint32_t NTFSBuildCleanLogRestart(const struct NTFSLogSource *source, const uint
     NTFSPut32(area + 32, record_bytes);
     NTFSPut64(client, 0);
     NTFSPut64(client + 8, 0);
-    if (NTFSEncodeRecord(scratch, scratch + bytes, bytes, "RSTR") != NTFS_RECORD_OK)
+    return NTFSEncodeRecord(scratch, output, bytes, "RSTR") == NTFS_RECORD_OK;
+}
+
+uint32_t NTFSBuildCleanLogRestart(const struct NTFSLogSource *source, const uint8_t *header,
+                                  uint8_t *scratch, uint32_t scratch_bytes, uint64_t lsn,
+                                  uint32_t record_bytes)
+{
+    struct NTFSLogRestart restart;
+    uint32_t bytes;
+
+    if (NTFSSelectRecoveryRestart(source, header, scratch, scratch_bytes, &restart) != 1 ||
+        lsn < restart.replay_floor)
+        return 0;
+    bytes = restart.system_page;
+    if (bytes > scratch_bytes / 2 ||
+        !source->read(source->context, restart.restart_page_offset, scratch, bytes) ||
+        !NTFSCloseLogRestartPage(scratch, scratch + bytes, bytes, source->size, lsn, record_bytes))
         return 0;
     memcpy(scratch, scratch + bytes, bytes);
     return bytes;

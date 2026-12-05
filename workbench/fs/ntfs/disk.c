@@ -569,7 +569,8 @@ static int WriteForNativeWrite(void *context, uint64_t at, const void *data, uin
     write->attempted = TRUE;
     if (TransferDisk(volume, TRUE, sector, count, (UBYTE *)data))
         return 0;
-    Cache_RefreshSectors(volume->cache, sector, count, data);
+    if (volume->cache)
+        Cache_RefreshSectors(volume->cache, sector, count, data);
     return 1;
 }
 
@@ -619,13 +620,32 @@ LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULON
         volume, partition_sectors << SECTORSIZE_SHIFT, ReadNativeVolume
     } };
 
-    /* The replay stays private to this mount. The Windows journal
-     * remains available for the next system to recover the volume. */
     if (partition_sectors != volume->total_sectors + 1)
         return 0;
+    if (volume->native_logging && volume->media_change != initial_change)
+        volume->overwrite = FALSE;
     volume->media_change = initial_change;
     if (!SameWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
+    if (volume->native_logging && volume->overwrite) {
+        struct NativeWrite write = { .volume = volume, .bytes_left = 32u * 1024 * 1024, .calls_left = 8192 };
+        const struct NTFSImageIO writable = {
+            .volume = { &write, io.volume.size, ReadForNativeWrite },
+            .write = WriteForNativeWrite,
+            .flush = FlushForNativeWrite
+        };
+        enum NTFSResidentRecovery result = NTFSRecoverResidentWrite(&writable);
+
+        if (!SameWriteMedia(volume))
+            return ERROR_DEVICE_NOT_MOUNTED;
+        if (result == NTFS_RESIDENT_RECOVERY_IO_ERROR)
+            return ERROR_UNKNOWN;
+        if (result == NTFS_RESIDENT_RECOVERY_COMPLETE)
+            return 0;
+    }
+
+    /* General replay stays private to this mount. The original journal
+     * remains available for the next system to recover the volume. */
     volume->native_replay = NTFSPrepareMountLogRecovery(&io, &status);
     if (!SameWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;

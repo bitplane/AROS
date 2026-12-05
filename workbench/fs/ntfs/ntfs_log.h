@@ -46,6 +46,11 @@ int NTFSSelectRecoveryRestart(const struct NTFSLogSource *, const uint8_t *, uin
 int NTFSReadLogHeader(const struct NTFSLogSource *, uint8_t *);
 uint32_t NTFSBuildCleanLogRestart(const struct NTFSLogSource *, const uint8_t *,
                                   uint8_t *, uint32_t, uint64_t, uint32_t);
+/* Returns 1 for a valid restart, -1 for a torn or erased page, 0 otherwise.
+ * For a torn RSTR, the page geometry and first-sector LSN are available.
+ * An erased page leaves the description untouched. */
+int NTFSDecodeLogRestart(uint8_t *, uint32_t, uint64_t, struct NTFSLogRestart *);
+int NTFSCloseLogRestartPage(uint8_t *, uint8_t *, uint32_t, uint64_t, uint64_t, uint32_t);
 int NTFSDecodeLogPage(uint8_t *, const struct NTFSLogRestart *);
 uint64_t NTFSLogOffset(uint64_t, uint32_t);
 

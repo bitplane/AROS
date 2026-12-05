@@ -27,10 +27,20 @@ struct NTFSResidentWrite {
 int NTFSCommitResidentWrite(const struct NTFSImageIO *, uint64_t, uint16_t,
                              unsigned, const uint8_t *, unsigned, uint8_t *);
 int NTFSStageResidentWrites(const struct NTFSImageIO *, const struct NTFSStagedWrite *, unsigned);
+enum NTFSResidentRecovery {
+    NTFS_RESIDENT_RECOVERY_NONE,
+    NTFS_RESIDENT_RECOVERY_COMPLETE,
+    NTFS_RESIDENT_RECOVERY_IO_ERROR
+};
+enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *);
+int NTFSLogImageDescribeResident(const struct NTFSLogImage *, struct NTFSResidentWrite *,
+                                 const uint8_t *, uint64_t);
 int NTFSLogImageResidentWrite(const struct NTFSLogImage *, struct NTFSResidentWrite *,
                              uint8_t *, uint64_t, unsigned, const uint8_t *, unsigned);
 int NTFSLogImageWriteLSN(const struct NTFSLogImage *, uint64_t *);
 int NTFSLogImageWriteLog(const struct NTFSLogImage *, const uint8_t *, uint8_t *, unsigned, const uint8_t *, int);
+int NTFSLogImageNativePlacement(const struct NTFSLogImage *);
+int NTFSLogImagePublishRestart(const struct NTFSLogImage *, unsigned, const uint8_t *);
 int NTFSLogImagePublishRestarts(const struct NTFSLogImage *, const uint8_t *);
 int NTFSLogImageFlush(const struct NTFSLogImage *);
 
