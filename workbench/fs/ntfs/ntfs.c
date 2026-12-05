@@ -772,7 +772,7 @@ static BOOL NativeLogIsClean(struct FSData *volume)
     scratch = AllocVec(bytes, MEMF_ANY);
     if (!scratch)
         return FALSE;
-    if (source.size > NTFS_MOUNT_LOG_BYTES) {
+    if (source.size > NTFS_MOUNT_LOG_BYTES && !memcmp(header, "RSTR", 4)) {
         struct NTFSLogRestart restart;
 
         clean = NTFSSelectLogRestart(&source, header, scratch, bytes, &restart) == 1 && restart.clean;
