@@ -369,87 +369,113 @@ static int ReadFileRecord(const struct NTFSLogImage *image, uint64_t reference, 
         NTFSGet16(record + 16) == (reference >> 48);
 }
 
-static int TargetInExtent(const struct NTFSLogImage *image, const struct TargetRange *target,
-                          const uint8_t *attr, unsigned size, struct DataStream *stream)
+static int SameListStream(const uint8_t *a, const uint8_t *b)
 {
-    uint64_t first = NTFSGet64(attr + 16);
-    uint64_t vcn = target->offset / image->geometry.cluster_bytes;
+    return NTFSGet32(a) == NTFSGet32(b) && a[6] == b[6] &&
+        (!a[6] || !memcmp(a + a[7], b + b[7], 2u * a[6]));
+}
 
-    return vcn >= first && vcn <= NTFSGet64(attr + 24) && DecodeRuns(attr, size, image, stream) &&
-        StreamPlacement(image, stream, target->offset - first * image->geometry.cluster_bytes,
-                        target->physical, target->bytes);
+static const uint8_t *FindListExtent(const uint8_t *record, unsigned first, unsigned used,
+                                     const uint8_t *entry, unsigned *bytes)
+{
+    uint64_t vcn = NTFSGet64(entry + 8);
+    unsigned pos, size, name_bytes = 2u * entry[6];
+
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos;
+        unsigned name_at = NTFSGet16(attr + 10);
+
+        if (NTFSGet32(attr) != NTFSGet32(entry) || !attr[8] || NTFSGet64(attr + 16) != vcn ||
+            (!vcn && NTFSGet16(attr + 14) != NTFSGet16(entry + 24)) || 2u * attr[9] != name_bytes)
+            continue;
+        if (name_bytes && (name_at < 64 || name_at > size || name_bytes > size - name_at ||
+                           memcmp(attr + name_at, entry + entry[7], name_bytes)))
+            continue;
+        *bytes = size;
+        return attr;
+    }
+    return NULL;
+}
+
+static int TargetInListStream(const struct NTFSLogImage *image, uint64_t reference,
+                               const struct TargetRange *target, const uint8_t *entry,
+                               const uint8_t *end, struct DataStream *stream)
+{
+    uint8_t record[FILE_RECORD_BYTES];
+    uint64_t next_vcn = 0, allocated_clusters = 0;
+    uint32_t cluster_bytes = image->geometry.cluster_bytes;
+    uint64_t target_vcn = target->offset / cluster_bytes;
+    int matched = 0;
+
+    for (; entry < end; entry += NTFSGet16(entry + 4)) {
+        const uint8_t *attr;
+        uint64_t vcn = NTFSGet64(entry + 8), extended_ref = NTFSGet64(entry + 16);
+        unsigned first, used, size;
+
+        if (vcn != next_vcn || !ReadFileRecord(image, extended_ref, record, &first, &used) ||
+            NTFSGet64(record + 32) != (extended_ref == reference ? 0 : reference))
+            return 0;
+        attr = FindListExtent(record, first, used, entry, &size);
+        if (!attr || !DecodeRuns(attr, size, image, stream))
+            return 0;
+        if (!vcn) {
+            uint64_t allocated = NTFSGet64(attr + 40);
+
+            if (allocated % cluster_bytes)
+                return 0;
+            allocated_clusters = allocated / cluster_bytes;
+            if (allocated_clusters > image->geometry.clusters)
+                return 0;
+        }
+        next_vcn = NTFSGet64(attr + 24) + 1;
+        if (next_vcn > allocated_clusters)
+            return 0;
+        if (vcn <= target_vcn && target_vcn < next_vcn)
+            matched = StreamPlacement(image, stream, target->offset - vcn * cluster_bytes,
+                                      target->physical, target->bytes);
+    }
+    /* A matching address in one extent is insufficient if the stream
+     * has a gap, overlap, or incomplete allocation elsewhere. */
+    return matched && next_vcn == allocated_clusters;
 }
 
 static int TargetInList(const struct NTFSLogImage *image, uint64_t reference,
                         const struct TargetRange *target, const uint8_t *list_attr,
                         unsigned attr_bytes, struct DataStream *stream)
 {
-    uint8_t extension[FILE_RECORD_BYTES], *storage = NULL;
-    const uint8_t *list, *first_entry = NULL;
-    uint64_t allocated_clusters = 0;
+    uint8_t *storage = NULL;
+    const uint8_t *list;
     unsigned bytes, offset = 0;
-    int matched = 0;
+    int matched = 0, ok = 0;
 
     list = ReadAttributeList(image, list_attr, attr_bytes, stream, &storage, &bytes);
     if (!list)
         goto done;
 
     while (offset < bytes) {
-        const uint8_t *entry = list + offset;
-        uint64_t extended_ref, vcn;
-        unsigned length, name_bytes, name_at, first, used, pos, size;
+        const uint8_t *start = list + offset;
 
-        length = AttributeListEntrySize(entry, bytes - offset);
-        if (!length)
-            goto done;
-        name_bytes = 2u * entry[6];
-        name_at = entry[7];
-        offset += length;
-        extended_ref = NTFSGet64(entry + 16);
-        vcn = NTFSGet64(entry + 8);
-        if (NTFSGet32(entry) != target->type ||
-            vcn > target->offset / image->geometry.cluster_bytes)
-            continue;
-        /* Entries for a stream are ordered by VCN. Its VCN-zero entry
-         * supplies the allocation size for all its later extents. */
-        if (!vcn) {
-            first_entry = entry;
-            allocated_clusters = 0;
-        } else if (!first_entry || entry[6] != first_entry[6] ||
-                   (name_bytes && memcmp(entry + name_at, first_entry + first_entry[7], name_bytes))) {
-            goto done;
-        }
-        if (!ReadFileRecord(image, extended_ref, extension, &first, &used) ||
-            NTFSGet64(extension + 32) != (extended_ref == reference ? 0 : reference))
-            goto done;
-        for (pos = first; (size = AttributeSize(extension + pos, used - pos)) != 0; pos += size) {
-            const uint8_t *attr = extension + pos;
-            unsigned attr_name = NTFSGet16(attr + 10);
+        do {
+            const uint8_t *entry = list + offset;
+            unsigned length = AttributeListEntrySize(entry, bytes - offset);
 
-            if (NTFSGet32(attr) != target->type || !attr[8] || NTFSGet64(attr + 16) != vcn ||
-                (!vcn && NTFSGet16(attr + 14) != NTFSGet16(entry + 24)) || 2u * attr[9] != name_bytes)
-                continue;
-            if (name_bytes && (attr_name < 64 || attr_name > size || name_bytes > size - attr_name ||
-                               memcmp(attr + attr_name, entry + name_at, name_bytes)))
-                continue;
-            if (!vcn) {
-                uint64_t allocated = NTFSGet64(attr + 40);
-
-                if (!(allocated % image->geometry.cluster_bytes))
-                    allocated_clusters = allocated / image->geometry.cluster_bytes;
-                if (allocated_clusters > image->geometry.clusters)
-                    goto done;
-            }
-            if (NTFSGet64(attr + 24) < allocated_clusters &&
-                TargetInExtent(image, target, attr, size, stream)) {
-                matched = 1;
+            if (!length)
                 goto done;
-            }
+            if (!SameListStream(start, entry))
+                break;
+            offset += length;
+        } while (offset < bytes);
+        if (NTFSGet32(start) == target->type &&
+            TargetInListStream(image, reference, target, start, list + offset, stream)) {
+            if (matched)
+                goto done;
+            matched = 1;
         }
     }
+    ok = matched;
 done:
     free(storage);
-    return matched;
+    return ok;
 }
 
 /* Validate the logged VCN and physical address against the recovered file. */
@@ -480,13 +506,13 @@ int NTFSLogImageTarget(const struct NTFSLogImage *image, uint64_t reference, uin
             list = attr;
             list_size = size;
         }
-        if (attr_type == type && attr[8] && DecodeStream(attr, size, image, stream) &&
-            StreamPlacement(image, stream, at, physical, bytes)) {
+        if (!list && attr_type == type && attr[8] && DecodeStream(attr, size, image, stream) &&
+            StreamPlacement(image, stream, at, physical, bytes))
             matched = 1;
-            break;
-        }
     }
-    if (!matched && list && !size && used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX)
+    if (size || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        matched = 0;
+    else if (list)
         matched = TargetInList(image, reference, &target, list, list_size, stream);
     free(stream);
     return matched;
