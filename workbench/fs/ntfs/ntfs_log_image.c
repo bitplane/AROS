@@ -793,7 +793,7 @@ int NTFSLogImageCanRecover(const struct NTFSLogImage *image)
         !memcmp(boot, backup, sizeof(boot));
 }
 
-int NTFSLogImageCheckMountRecord(const uint8_t *record, uint64_t at)
+static int CheckMountRecord(const uint8_t *record, uint64_t at, unsigned allowed_flags)
 {
     unsigned first, used, pos, size;
     int volume = at == VOLUME_FILE_RECORD * FILE_RECORD_BYTES;
@@ -818,12 +818,17 @@ int NTFSLogImageCheckMountRecord(const uint8_t *record, uint64_t at)
         } else if (volume && type == ATTRIBUTE_VOLUME_INFO) {
             value = ResidentValue(attr, size, &bytes);
             if (valid_volume || !value || bytes < 12 || value[8] != 3 || value[9] != 1 ||
-                (NTFSGet16(value + 10) & ~NTFS_FLAG_ALLOWED))
+                (NTFSGet16(value + 10) & ~allowed_flags))
                 return 0;
             valid_volume = 1;
         }
     }
     return valid_volume && used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX;
+}
+
+int NTFSLogImageCheckMountRecord(const uint8_t *record, uint64_t at)
+{
+    return CheckMountRecord(record, at, NTFS_FLAG_ALLOWED);
 }
 
 struct MountRootIndex {
@@ -931,7 +936,7 @@ done:
     return ok;
 }
 
-int NTFSLogImageCheckMount(const struct NTFSLogImage *image)
+static int CheckMountVolume(const struct NTFSLogImage *image, unsigned allowed_flags)
 {
     uint8_t record[FILE_RECORD_BYTES];
     unsigned first, used;
@@ -941,7 +946,17 @@ int NTFSLogImageCheckMount(const struct NTFSLogImage *image)
         return root;
     if (!ReadSystemRecord(image, VOLUME_FILE_RECORD, record, &first, &used))
         return 0;
-    return NTFSLogImageCheckMountRecord(record, VOLUME_FILE_RECORD * FILE_RECORD_BYTES);
+    return CheckMountRecord(record, VOLUME_FILE_RECORD * FILE_RECORD_BYTES, allowed_flags);
+}
+
+int NTFSLogImageCheckMount(const struct NTFSLogImage *image)
+{
+    return CheckMountVolume(image, NTFS_FLAG_ALLOWED);
+}
+
+int NTFSLogImageCheckWritableMount(const struct NTFSLogImage *image)
+{
+    return CheckMountVolume(image, 0);
 }
 
 int NTFSLogImageCheckRecovery(const struct NTFSLogImage *image)
@@ -1091,24 +1106,21 @@ done:
     return ok;
 }
 
-int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResidentWrite *change,
-                             uint8_t *record, uint64_t id, unsigned offset, const uint8_t *data,
-                             unsigned bytes)
+int NTFSLogImageDescribeResident(const struct NTFSLogImage *image, struct NTFSResidentWrite *change,
+                                 const uint8_t *record, uint64_t id)
 {
     uint64_t vbo, vcn;
     uint8_t mft[FILE_RECORD_BYTES];
-    unsigned first, used, i, pos, length, list_bytes = 0;
+    unsigned first, used, i, pos, length, list_bytes = 0, resident_bytes = 0;
     uint16_t instance = 0;
     const uint8_t *resident = NULL, *list = NULL;
     int have_info = 0;
 
-    if (image->log.count != 1 || id < 16 || id > UINT32_MAX || !bytes || bytes > FILE_RECORD_BYTES)
+    if (image->log.count != 1 || id < 16 || id > UINT32_MAX)
         return 0;
     vbo = id * FILE_RECORD_BYTES;
     if (!ReadStream(image, &image->mft, 0, mft, sizeof(mft)) ||
         NTFSDecodeRecord(mft, sizeof(mft), "FILE") != NTFS_RECORD_OK ||
-        !ReadStream(image, &image->mft, vbo, record, FILE_RECORD_BYTES) ||
-        NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") != NTFS_RECORD_OK ||
         !FileBounds(record, &first, &used) || NTFSGet16(record + 22) != NTFS_RECORD_IN_USE ||
         NTFSGet16(record + 18) != 1 || NTFSGet32(record + 44) != id || NTFSGet64(record + 32))
         return 0;
@@ -1136,10 +1148,10 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
         if (type != ATTRIBUTE_DATA || attr[9])
             continue;
         value = ResidentValue(attr, length, &value_bytes);
-        if (resident || !value || NTFSGet16(attr + 12) ||
-            offset > value_bytes || bytes > value_bytes - offset)
+        if (resident || !value || !value_bytes || NTFSGet16(attr + 12))
             return 0;
-        resident = value + offset;
+        resident = value;
+        resident_bytes = value_bytes;
         instance = NTFSGet16(attr + 14);
     }
     if (!have_info || !resident || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX ||
@@ -1150,8 +1162,7 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
     change->reference = (uint64_t)NTFSGet16(mft + 16) << 48; /* base $MFT record */
     change->before_record = record;
     change->value_offset = resident - record;
-    change->after = data;
-    change->bytes = bytes;
+    change->bytes = resident_bytes;
     change->sectors_per_cluster = image->geometry.cluster_bytes / BOOT_SECTOR_BYTES;
     change->sector_in_cluster = (vbo % image->geometry.cluster_bytes) / BOOT_SECTOR_BYTES;
     vcn = vbo / image->geometry.cluster_bytes;
@@ -1173,6 +1184,22 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
         vcn -= run->clusters;
     }
     return 0;
+}
+
+int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResidentWrite *change,
+                             uint8_t *record, uint64_t id, unsigned offset, const uint8_t *data,
+                             unsigned bytes)
+{
+    if (!bytes || id > UINT32_MAX ||
+        !ReadStream(image, &image->mft, id * FILE_RECORD_BYTES, record, FILE_RECORD_BYTES) ||
+        NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") != NTFS_RECORD_OK ||
+        !NTFSLogImageDescribeResident(image, change, record, id) ||
+        offset > change->bytes || bytes > change->bytes - offset)
+        return 0;
+    change->value_offset += offset;
+    change->after = data;
+    change->bytes = bytes;
+    return 1;
 }
 
 /* A staged image starts a new sequence. Remove inactive pages from
@@ -1204,12 +1231,32 @@ int NTFSLogImageFlush(const struct NTFSLogImage *image)
     return image->io.flush && image->io.flush(image->io.volume.context);
 }
 
+int NTFSLogImagePublishRestart(const struct NTFSLogImage *image, unsigned copy, const uint8_t *restart)
+{
+    return WriteStream(image, &image->log, copy * NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE) &&
+        NTFSLogImageFlush(image);
+}
+
 int NTFSLogImagePublishRestarts(const struct NTFSLogImage *image, const uint8_t *restart)
 {
     /* Keep either the old or new restart readable at every barrier. */
-    return WriteStream(image, &image->log, NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE) &&
-        NTFSLogImageFlush(image) &&
-        WriteStream(image, &image->log, 0, restart, NTFS_WRITE_LOG_PAGE) && NTFSLogImageFlush(image);
+    return NTFSLogImagePublishRestart(image, 1, restart) &&
+        NTFSLogImagePublishRestart(image, 0, restart);
+}
+
+static int LogPlacementDisjoint(const struct NTFSLogImage *image)
+{
+    uint64_t cluster_bytes = image->geometry.cluster_bytes;
+
+    return image->log.count == 1 &&
+        !OverlapsStream(image, &image->mft, image->log.runs[0].lcn * cluster_bytes, image->log.size) &&
+        !OverlapsStream(image, &image->log, image->mirror * cluster_bytes, 4 * FILE_RECORD_BYTES);
+}
+
+int NTFSLogImageNativePlacement(const struct NTFSLogImage *image)
+{
+    return LogPlacementDisjoint(image) && !OverlapsStream(image, &image->mft,
+        image->mirror * image->geometry.cluster_bytes, 4 * FILE_RECORD_BYTES);
 }
 
 int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restart, uint8_t *pages,
@@ -1222,12 +1269,8 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
     uint64_t lsn;
     int tails_written;
 
-    if (!count || count > NTFS_STAGE_MAX_WRITES + 1 || image->log.count != 1 ||
-        image->log.size < end + NTFS_WRITE_LOG_PAGE ||
-        OverlapsStream(image, &image->mft, start, image->log.size) ||
-        OverlapsStream(image, &image->log, image->mirror * image->geometry.cluster_bytes, 4 * FILE_RECORD_BYTES) ||
-        (image->io.flush && OverlapsStream(image, &image->mft,
-            image->mirror * image->geometry.cluster_bytes, 4 * FILE_RECORD_BYTES)) ||
+    if (!count || count > NTFS_STAGE_MAX_WRITES + 1 || image->log.size < end + NTFS_WRITE_LOG_PAGE ||
+        !(image->io.flush ? NTFSLogImageNativePlacement(image) : LogPlacementDisjoint(image)) ||
         (reuse && !ClearInactiveLog(image, end)) ||
         !NTFSLogImageWrite(image, start + image->log.size - NTFS_WRITE_LOG_PAGE, previous, NTFS_WRITE_LOG_PAGE))
         return 0;
