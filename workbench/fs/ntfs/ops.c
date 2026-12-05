@@ -433,13 +433,38 @@ LONG OpSetFileSize(struct ExtFileLock *lock, QUAD offset, LONG offsetfrom, UQUAD
 {
     UQUAD size;
     LONG err;
+    BOOL journal;
 
-    if (!lock || !lock->can_overwrite || !lock->data->timestamps ||
-        lock->data->journal_units != NTFS_JOURNAL_UNITS)
+    if (!lock || !lock->can_overwrite)
+        return ERROR_DISK_WRITE_PROTECTED;
+    journal = lock->data->timestamps && lock->data->journal_units == NTFS_JOURNAL_UNITS;
+    if (!journal && (!lock->data->native_logging || !lock->data->overwrite ||
+                     lock->fl_Access != EXCLUSIVE_LOCK))
         return ERROR_DISK_WRITE_PROTECTED;
     err = FileOffset(lock, offset, offsetfrom, &size);
     if (err)
         return err;
+    if (!journal) {
+        if (lock->gl->attr & ATTR_READ_ONLY)
+            return ERROR_WRITE_PROTECTED;
+        if (size != lock->gl->size) {
+            if (lock->recheck_overwrite) {
+                err = RecheckOverwriteMFT(lock->entry->entry);
+                if (err)
+                    return err;
+                lock->recheck_overwrite = FALSE;
+            }
+            err = ResizeNativeResidentData(lock->entry->entry, size);
+            if (err)
+                return err;
+            lock->gl->size = size;
+            if (lock->pos > size)
+                lock->pos = size;
+            lock->do_notify = TRUE;
+        }
+        *newsize = size;
+        return 0;
+    }
     if (size < lock->gl->size && lock->fl_Access == SHARED_LOCK) {
         struct GlobalLock *file;
 

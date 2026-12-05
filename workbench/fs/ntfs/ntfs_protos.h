@@ -36,6 +36,7 @@ BOOL JournalMFTPage(const struct FSData *, UQUAD sector, UQUAD *number);
 ULONG WriteJournalDataCluster(struct FSData *, UQUAD lcn, UBYTE *);
 BOOL FlushJournalDevice(struct FSData *);
 LONG WriteNativeResidentData(struct NTFSMFTEntry *, UQUAD, const UBYTE *, ULONG);
+LONG ResizeNativeResidentData(struct NTFSMFTEntry *, UQUAD);
 BOOL CheckWriteMedia(struct FSData *);
 LONG FlushVolume(BOOL discard_stale);
 void UpdateDisk(void);

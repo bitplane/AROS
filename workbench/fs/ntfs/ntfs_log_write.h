@@ -11,6 +11,7 @@
 #define NTFS_WRITE_LOG_HOME (4u * NTFS_WRITE_LOG_PAGE)
 #define NTFS_STAGE_MAX_WRITES 256u
 #define NTFS_NATIVE_FILE_BYTES 1024u
+#define NTFS_RESIZE_RECORDS 2u
 
 struct NTFSStagedWrite {
     uint64_t record;
@@ -21,9 +22,18 @@ struct NTFSStagedWrite {
 struct NTFSResidentWrite {
     uint64_t reference, vcn, lcn;
     uint16_t sector_in_cluster, sectors_per_cluster, value_offset, bytes;
-    const uint8_t *before_record, *after;
+    const uint8_t *before_record, *after, *after_record;
 };
 
+struct NTFSResidentResize {
+    struct NTFSResidentWrite changes[NTFS_RESIZE_RECORDS];
+    uint8_t before[NTFS_RESIZE_RECORDS][NTFS_NATIVE_FILE_BYTES];
+    uint8_t after[NTFS_RESIZE_RECORDS][NTFS_NATIVE_FILE_BYTES];
+};
+
+int NTFSCommitResidentResize(const struct NTFSImageIO *, uint64_t, uint16_t, unsigned, uint8_t *);
+int NTFSLogImageLoadResize(const struct NTFSLogImage *, struct NTFSResidentResize *, uint64_t);
+int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSResidentResize *, unsigned);
 int NTFSCommitResidentWrite(const struct NTFSImageIO *, uint64_t, uint16_t,
                              unsigned, const uint8_t *, unsigned, uint8_t *);
 int NTFSStageResidentWrites(const struct NTFSImageIO *, const struct NTFSStagedWrite *, unsigned);

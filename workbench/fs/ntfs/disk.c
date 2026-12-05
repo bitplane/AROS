@@ -581,7 +581,8 @@ static int FlushForNativeWrite(void *context)
     return FlushJournalDevice(write->volume);
 }
 
-LONG WriteNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data, ULONG bytes)
+static LONG UpdateNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data,
+                                     ULONG bytes, BOOL resize)
 {
     struct FSData *volume = mft->data;
     struct NativeWrite write = { .volume = volume, .bytes_left = 32u * 1024 * 1024, .calls_left = 8192 };
@@ -591,16 +592,22 @@ LONG WriteNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
         .flush = FlushForNativeWrite
     };
     UBYTE committed[NTFS_NATIVE_FILE_BYTES];
+    int ok;
 
     if (!mft->buf || offset >= NTFS_NATIVE_FILE_BYTES || bytes > NTFS_NATIVE_FILE_BYTES - offset ||
         volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
         return ERROR_NOT_IMPLEMENTED;
     if (!CheckWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
-    if (NTFSCommitResidentWrite(&io, mft->mftrec_no, mft->indexed_sequence, offset, data, bytes, committed) &&
-        CheckWriteMedia(volume) &&
+    if (resize)
+        ok = NTFSCommitResidentResize(&io, mft->mftrec_no, mft->indexed_sequence, offset, committed);
+    else
+        ok = NTFSCommitResidentWrite(&io, mft->mftrec_no, mft->indexed_sequence, offset, data, bytes, committed);
+    if (ok && CheckWriteMedia(volume) &&
         NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") == NTFS_RECORD_OK) {
         memcpy(mft->buf, committed, NTFS_NATIVE_FILE_BYTES);
+        if (resize)
+            mft->size = offset;
         return 0;
     }
     if (write.attempted) {
@@ -611,6 +618,16 @@ LONG WriteNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
         return ERROR_UNKNOWN;
     }
     return CheckWriteMedia(volume) ? ERROR_NOT_IMPLEMENTED : ERROR_DEVICE_NOT_MOUNTED;
+}
+
+LONG WriteNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data, ULONG bytes)
+{
+    return UpdateNativeResidentData(mft, offset, data, bytes, FALSE);
+}
+
+LONG ResizeNativeResidentData(struct NTFSMFTEntry *mft, UQUAD size)
+{
+    return UpdateNativeResidentData(mft, size, NULL, 0, TRUE);
 }
 
 LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULONG initial_change)
