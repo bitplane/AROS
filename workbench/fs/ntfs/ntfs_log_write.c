@@ -609,7 +609,7 @@ int NTFSCommitResidentWrite(const struct NTFSImageIO *io, uint64_t id, uint16_t 
 }
 
 int NTFSCommitResidentResize(const struct NTFSImageIO *io, uint64_t id, uint16_t sequence,
-                              unsigned size, uint8_t *committed)
+                              unsigned size, unsigned offset, const uint8_t *data, uint8_t *committed)
 {
     struct NTFSLogImage *image = NULL;
     struct NTFSResidentResize *resize = NULL;
@@ -623,8 +623,16 @@ int NTFSCommitResidentResize(const struct NTFSImageIO *io, uint64_t id, uint16_t
     home = malloc(NTFS_RESIZE_RECORDS * NTFS_NATIVE_FILE_BYTES);
     if (!resize || !home || !NTFSLogImageLoadResize(image, resize, id) ||
         NTFSGet16(resize->before[0] + 16) != sequence || !NTFSLogImagePlanResize(image, resize, size) ||
-        ResidentHome(&resize->changes[0]) == ResidentHome(&resize->changes[1]) ||
-        !CommitResidentRecords(image, resize->changes, NTFS_RESIZE_RECORDS, home))
+        ResidentHome(&resize->changes[0]) == ResidentHome(&resize->changes[1]))
+        goto done;
+    if (data) {
+        const struct NTFSResidentWrite *file = &resize->changes[0];
+
+        if (offset > file->bytes || size <= file->bytes)
+            goto done;
+        memcpy(resize->after[0] + file->value_offset + offset, data, size - offset);
+    }
+    if (!CommitResidentRecords(image, resize->changes, NTFS_RESIZE_RECORDS, home))
         goto done;
     memcpy(committed, home, NTFS_NATIVE_FILE_BYTES);
     ok = 1;
@@ -795,6 +803,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             !NTFSLogImageDescribeResident(image, &change, update.redo_data, NTFSGet32(update.undo_data + 44)))
             goto done;
         size = change.bytes;
+        memcpy(work->scratch, update.redo_data + change.value_offset, size);
         resize = malloc(sizeof(*resize));
         if (!resize)
             goto done;
@@ -808,6 +817,10 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         memcpy(resize->before[1], update.undo_data, NTFS_NATIVE_FILE_BYTES);
         if (!NTFSLogImagePlanResize(image, resize, size))
             goto done;
+        /* An extending write can start at byte zero. Recover the full
+         * value from redo, with all metadata rebuilt from the preimages. */
+        if (size > resize->changes[0].bytes)
+            memcpy(resize->after[0] + resize->changes[0].value_offset, work->scratch, size);
         changes = resize->changes;
         count = NTFS_RESIZE_RECORDS;
     }
