@@ -31,7 +31,8 @@ struct NTFSResidentResize {
     uint8_t after[NTFS_RESIZE_RECORDS][NTFS_NATIVE_FILE_BYTES];
 };
 
-int NTFSCommitResidentResize(const struct NTFSImageIO *, uint64_t, uint16_t, unsigned, uint8_t *);
+int NTFSCommitResidentResize(const struct NTFSImageIO *, uint64_t, uint16_t,
+                              unsigned, unsigned, const uint8_t *, uint8_t *);
 int NTFSLogImageLoadResize(const struct NTFSLogImage *, struct NTFSResidentResize *, uint64_t);
 int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSResidentResize *, unsigned);
 int NTFSCommitResidentWrite(const struct NTFSImageIO *, uint64_t, uint16_t,

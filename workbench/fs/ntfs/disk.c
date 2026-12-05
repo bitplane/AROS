@@ -592,6 +592,7 @@ static LONG UpdateNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, con
         .flush = FlushForNativeWrite
     };
     UBYTE committed[NTFS_NATIVE_FILE_BYTES];
+    UQUAD size;
     int ok;
 
     if (!mft->buf || offset >= NTFS_NATIVE_FILE_BYTES || bytes > NTFS_NATIVE_FILE_BYTES - offset ||
@@ -599,15 +600,17 @@ static LONG UpdateNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, con
         return ERROR_NOT_IMPLEMENTED;
     if (!CheckWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
+    size = offset + bytes;
+    resize = resize || size > mft->size;
     if (resize)
-        ok = NTFSCommitResidentResize(&io, mft->mftrec_no, mft->indexed_sequence, offset, committed);
+        ok = NTFSCommitResidentResize(&io, mft->mftrec_no, mft->indexed_sequence, size, offset, data, committed);
     else
         ok = NTFSCommitResidentWrite(&io, mft->mftrec_no, mft->indexed_sequence, offset, data, bytes, committed);
     if (ok && CheckWriteMedia(volume) &&
         NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") == NTFS_RECORD_OK) {
         memcpy(mft->buf, committed, NTFS_NATIVE_FILE_BYTES);
         if (resize)
-            mft->size = offset;
+            mft->size = size;
         return 0;
     }
     if (write.attempted) {
