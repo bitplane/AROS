@@ -168,7 +168,7 @@ static void BuildPreviousPage(uint8_t *page, uint64_t home, uint64_t sequence)
     FinishLogPage(&log);
 }
 
-static int AppendResidentUpdate(struct LogWriter *writer, const struct NTFSResidentWrite *change)
+static int AppendResidentUpdate(struct LogWriter *writer, const struct NTFSResidentWrite *change, uint8_t *home)
 {
     unsigned clusters = (change->sector_in_cluster + LOG_FILE_SECTORS +
         change->sectors_per_cluster - 1) / change->sectors_per_cluster;
@@ -196,14 +196,18 @@ static int AppendResidentUpdate(struct LogWriter *writer, const struct NTFSResid
     /* Replay can replace the entire FILE record even if the home write
      * interrupted its update sequence. Keep the full preimage for undo. */
     redo = record + redo_offset;
-    memcpy(redo, change->before_record, NTFS_NATIVE_FILE_BYTES);
-    memcpy(redo + change->value_offset, change->after, change->bytes);
+    if (change->after_record) {
+        memcpy(redo, change->after_record, NTFS_NATIVE_FILE_BYTES);
+    } else {
+        memcpy(redo, change->before_record, NTFS_NATIVE_FILE_BYTES);
+        memcpy(redo + change->value_offset, change->after, change->bytes);
+    }
     memcpy(record + undo_offset, change->before_record, NTFS_NATIVE_FILE_BYTES);
-    if (writer->home) {
+    if (home) {
         /* Encode the exact image logged for redo, with the same FILE LSN
          * and update sequence that replay would put on disk. */
         NTFSPut64(redo + 8, writer->page.last);
-        if (NTFSEncodeRecord(redo, writer->home, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
+        if (NTFSEncodeRecord(redo, home, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
             return 0;
         /* The redo payload represents a decoded record, before the
          * update sequence is advanced by the device write or replay. */
@@ -249,9 +253,12 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart, uint8
     NTFSPut64(record + 64, checkpoint); /* LSN preceding the open record */
     writer->undo_head = page->last;
 
-    for (i = 0; i < count; ++i)
-        if (!AppendResidentUpdate(writer, &changes[i]))
+    for (i = 0; i < count; ++i) {
+        uint8_t *home = writer->home ? writer->home + i * NTFS_NATIVE_FILE_BYTES : NULL;
+
+        if (!AppendResidentUpdate(writer, &changes[i], home))
             return 0;
+    }
 
     record = AppendOperation(writer, NTFS_LOG_FORGET, NTFS_LOG_COMPENSATION, LOG_OPERATION_BYTES, 2);
     if (!record)
@@ -451,32 +458,52 @@ done:
 
 #endif
 
-int NTFSCommitResidentWrite(const struct NTFSImageIO *io, uint64_t id, uint16_t sequence,
-                             unsigned offset, const uint8_t *data, unsigned bytes,
-                             uint8_t *committed)
+static uint64_t ResidentHome(const struct NTFSResidentWrite *change)
 {
-    struct NTFSLogImage *image = NULL;
-    const struct NTFSLogSource *source;
-    struct NTFSResidentWrite change;
+    return (change->lcn * change->sectors_per_cluster + change->sector_in_cluster) * NTFS_LOG_SECTOR_BYTES;
+}
+
+/* NTFS readers can use the LSN in the first sector to skip redo. Make
+ * all trailing sectors durable before publishing it on any FILE record. */
+static int WriteResidentHomes(const struct NTFSLogImage *image, const uint64_t *sectors,
+                              const uint8_t *records, unsigned count, unsigned changed)
+{
+    unsigned i;
+
+    for (i = 0; i < count; ++i)
+        if ((changed & (1u << i)) &&
+            !NTFSLogImageWrite(image, sectors[i] + NTFS_LOG_SECTOR_BYTES,
+                               records + i * NTFS_NATIVE_FILE_BYTES + NTFS_LOG_SECTOR_BYTES,
+                               NTFS_NATIVE_FILE_BYTES - NTFS_LOG_SECTOR_BYTES))
+            return 0;
+    if (!NTFSLogImageFlush(image))
+        return 0;
+    for (i = 0; i < count; ++i)
+        if ((changed & (1u << i)) &&
+            !NTFSLogImageWrite(image, sectors[i], records + i * NTFS_NATIVE_FILE_BYTES,
+                               NTFS_LOG_SECTOR_BYTES))
+            return 0;
+    return 1;
+}
+
+static int CommitResidentRecords(const struct NTFSLogImage *image, const struct NTFSResidentWrite *changes,
+                                 unsigned count, uint8_t *committed)
+{
+    const struct NTFSLogSource *source = NTFSLogImageSource(image);
     struct LogWriter writer = {
         .page = { .home = NTFS_WRITE_LOG_HOME, .next = LOG_DATA },
-        .count = 1, .capacity = 1, .home = committed
+        .count = 1, .capacity = count, .home = committed
     };
     const uint32_t scratch_bytes = 2 * NTFS_WRITE_LOG_PAGE;
-    uint8_t header[NTFS_LOG_SECTOR_BYTES], before[NTFS_NATIVE_FILE_BYTES];
-    uint8_t *scratch = NULL, *previous, *page;
-    uint64_t floor, log_lsn, home;
-    unsigned old_tag, restart_bytes;
+    uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL, *previous, *page;
+    uint64_t floor, log_lsn, sectors[NTFS_RESIZE_RECORDS];
+    unsigned i, old_tag, restart_bytes;
     int ok = 0;
 
-    if (!io->flush || !io->write || !(image = NTFSOpenLogImage(io)) ||
-        !NTFSLogImageCanRecover(image))
-        goto done;
-    source = NTFSLogImageSource(image);
-    if (source->size < NTFS_WRITE_LOG_HOME + 2 * NTFS_WRITE_LOG_PAGE ||
+    if (source->size < NTFS_WRITE_LOG_HOME + (count + 1) * NTFS_WRITE_LOG_PAGE ||
         source->size > NTFS_MOUNT_LOG_BYTES || source->size % NTFS_WRITE_LOG_PAGE)
         goto done;
-    scratch = calloc(4, NTFS_WRITE_LOG_PAGE);
+    scratch = calloc(3 + count, NTFS_WRITE_LOG_PAGE);
     if (!scratch)
         goto done;
     previous = scratch + scratch_bytes;
@@ -489,36 +516,76 @@ int NTFSCommitResidentWrite(const struct NTFSImageIO *io, uint64_t id, uint16_t 
         memcmp(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE))
         goto done;
     memcpy(header, scratch, sizeof(header));
-    if (!sequence || !NTFSLogImageResidentWrite(image, &change, before, id, offset, data, bytes) ||
-        NTFSGet16(before + 16) != sequence ||
-        !CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 1) ||
+    if (!CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 1) ||
         !NTFSLogImageWriteLSN(image, &floor))
         goto done;
 
     old_tag = NTFSGet16(header + NTFSGet16(header + 4));
     if (!BuildResidentWrites(&writer, scratch, previous, source->size,
-                             floor > log_lsn ? floor : log_lsn, &change, 1) ||
+                             floor > log_lsn ? floor : log_lsn, changes, count) ||
         NTFSDecodeRecord(scratch, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK)
         goto done;
     NTFSPut16(scratch + NTFSGet16(scratch + 4), old_tag);
-    if (NTFSEncodeRecord(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK)
-        goto done;
-    home = (change.lcn * change.sectors_per_cluster + change.sector_in_cluster) * NTFS_LOG_SECTOR_BYTES;
-    if (!NTFSLogImageWriteLog(image, scratch + NTFS_WRITE_LOG_PAGE, page, 1, previous, 0))
+    if (NTFSEncodeRecord(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK ||
+        !NTFSLogImageWriteLog(image, scratch + NTFS_WRITE_LOG_PAGE, page, writer.count, previous, 0))
         goto done;
 
     /* The complete log and both pending restarts are durable before the
-     * FILE write. If anything fails now, the pending log can replay it. */
+     * FILE writes. If anything fails now, the pending log can replay them. */
     memcpy(header, scratch + NTFS_WRITE_LOG_PAGE, sizeof(header));
     restart_bytes = NTFSBuildCleanLogRestart(source, header, scratch, scratch_bytes,
                                              writer.clean_lsn, LOG_CHECKPOINT_BYTES);
-    if (restart_bytes != NTFS_WRITE_LOG_PAGE ||
-        !NTFSLogImageWrite(image, home, committed, NTFS_NATIVE_FILE_BYTES) ||
-        !NTFSLogImageFlush(image) || !NTFSLogImagePublishRestarts(image, scratch))
+    if (restart_bytes != NTFS_WRITE_LOG_PAGE)
         goto done;
-    ok = 1;
+    for (i = 0; i < count; ++i)
+        sectors[i] = ResidentHome(&changes[i]);
+    ok = WriteResidentHomes(image, sectors, committed, count, (1u << count) - 1) &&
+        NTFSLogImageFlush(image) && NTFSLogImagePublishRestarts(image, scratch);
 done:
     free(scratch);
+    return ok;
+}
+
+int NTFSCommitResidentWrite(const struct NTFSImageIO *io, uint64_t id, uint16_t sequence,
+                             unsigned offset, const uint8_t *data, unsigned bytes, uint8_t *committed)
+{
+    struct NTFSLogImage *image = NULL;
+    struct NTFSResidentWrite change;
+    uint8_t before[NTFS_NATIVE_FILE_BYTES];
+    int ok = 0;
+
+    if (io->flush && io->write && sequence && (image = NTFSOpenLogImage(io)) &&
+        NTFSLogImageCanRecover(image) &&
+        NTFSLogImageResidentWrite(image, &change, before, id, offset, data, bytes) &&
+        NTFSGet16(before + 16) == sequence)
+        ok = CommitResidentRecords(image, &change, 1, committed);
+    NTFSCloseLogImage(image);
+    return ok;
+}
+
+int NTFSCommitResidentResize(const struct NTFSImageIO *io, uint64_t id, uint16_t sequence,
+                              unsigned size, uint8_t *committed)
+{
+    struct NTFSLogImage *image = NULL;
+    struct NTFSResidentResize *resize = NULL;
+    uint8_t *home = NULL;
+    int ok = 0;
+
+    if (!io->flush || !io->write || !sequence || !(image = NTFSOpenLogImage(io)) ||
+        !NTFSLogImageCanRecover(image))
+        goto done;
+    resize = malloc(sizeof(*resize));
+    home = malloc(NTFS_RESIZE_RECORDS * NTFS_NATIVE_FILE_BYTES);
+    if (!resize || !home || !NTFSLogImageLoadResize(image, resize, id) ||
+        NTFSGet16(resize->before[0] + 16) != sequence || !NTFSLogImagePlanResize(image, resize, size) ||
+        ResidentHome(&resize->changes[0]) == ResidentHome(&resize->changes[1]) ||
+        !CommitResidentRecords(image, resize->changes, NTFS_RESIZE_RECORDS, home))
+        goto done;
+    memcpy(committed, home, NTFS_NATIVE_FILE_BYTES);
+    ok = 1;
+done:
+    free(home);
+    free(resize);
     NTFSCloseLogImage(image);
     return ok;
 }
@@ -535,13 +602,14 @@ enum ResidentRestart {
 struct ResidentRecovery {
     uint8_t restarts[2][NTFS_WRITE_LOG_PAGE];
     uint8_t logged[NTFS_WRITE_LOG_PAGE];
-    uint8_t records[NTFS_WRITE_LOG_PAGE];
+    uint8_t records[NTFS_RESIZE_RECORDS * NTFS_WRITE_LOG_PAGE];
     uint8_t scratch[NTFS_WRITE_LOG_PAGE];
     uint8_t pending[NTFS_WRITE_LOG_PAGE];
     uint8_t clean[NTFS_WRITE_LOG_PAGE];
-    uint8_t committed[NTFS_NATIVE_FILE_BYTES];
-    uint8_t original[NTFS_NATIVE_FILE_BYTES];
-    uint8_t home[NTFS_NATIVE_FILE_BYTES];
+    uint8_t committed[NTFS_RESIZE_RECORDS * NTFS_NATIVE_FILE_BYTES];
+    uint8_t original[NTFS_RESIZE_RECORDS][NTFS_NATIVE_FILE_BYTES];
+    uint8_t home[NTFS_RESIZE_RECORDS][NTFS_NATIVE_FILE_BYTES];
+    uint64_t sectors[NTFS_RESIZE_RECORDS];
 };
 
 /* Change only the tag on an already protected page. Its saved trailers
@@ -584,67 +652,130 @@ static enum ResidentRestart ClassifyResidentRestart(struct ResidentRecovery *wor
     return RESIDENT_RESTART_OTHER;
 }
 
+static unsigned ResidentLogUpdate(const uint8_t *page, unsigned at, struct NTFSLogUpdate *update)
+{
+    const struct NTFSLogRecord record = {
+        .bytes = NTFSGet32(page + at + 24),
+        .type = NTFSGet32(page + at + 32),
+        .flags = NTFSGet16(page + at + 40),
+        .data = page + at + LOG_HEADER
+    };
+
+    if (record.bytes > NTFS_WRITE_LOG_PAGE - at - LOG_HEADER ||
+        !NTFSLogUpdate(&record, update) || update->redo != NTFS_LOG_INITIALIZE_FILE ||
+        update->undo != NTFS_LOG_INITIALIZE_FILE || update->redo_bytes != NTFS_NATIVE_FILE_BYTES ||
+        update->undo_bytes != NTFS_NATIVE_FILE_BYTES || update->redo_present != NTFS_NATIVE_FILE_BYTES ||
+        !NTFSGet16(update->undo_data + 16))
+        return 0;
+    return at + ALIGNED(LOG_HEADER + record.bytes);
+}
+
+static int VerifyResidentPages(const struct NTFSLogSource *source, struct ResidentRecovery *work,
+                               unsigned count)
+{
+    unsigned i;
+    uint8_t *tail = work->records + (count - 1) * NTFS_WRITE_LOG_PAGE;
+
+    if (!source->read(source->context, source->size - NTFS_WRITE_LOG_PAGE, work->logged, NTFS_WRITE_LOG_PAGE) ||
+        memcmp(work->logged, work->scratch, NTFS_WRITE_LOG_PAGE))
+        return 0;
+    for (i = 0; i < count; ++i)
+        if (!source->read(source->context, NTFS_WRITE_LOG_HOME + i * NTFS_WRITE_LOG_PAGE,
+                          work->logged, NTFS_WRITE_LOG_PAGE) ||
+            memcmp(work->logged, work->records + i * NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE))
+            return 0;
+    NTFSPut64(tail + 8, NTFS_WRITE_LOG_HOME + (count - 1) * NTFS_WRITE_LOG_PAGE);
+    for (i = 2; i < 4; ++i)
+        if (!source->read(source->context, i * NTFS_WRITE_LOG_PAGE, work->logged, NTFS_WRITE_LOG_PAGE) ||
+            memcmp(work->logged, tail, NTFS_WRITE_LOG_PAGE))
+            return 0;
+    return 1;
+}
+
+static int VerifyResidentImages(const struct NTFSLogImage *image, struct ResidentRecovery *work,
+                                const struct NTFSResidentWrite *changes, unsigned count)
+{
+    unsigned i;
+
+    for (i = 0; i < count; ++i) {
+        uint8_t *home = work->home[i], *original = work->original[i];
+        unsigned tag;
+
+        memcpy(home, changes[i].before_record, NTFS_NATIVE_FILE_BYTES);
+        /* The builder already validated the update sequence offset in
+         * the after-image, which is copied from this record's header. */
+        tag = NTFSGet16(home + NTFSGet16(home + 4));
+        if (NTFSEncodeRecord(home, original, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
+            return 0;
+        RetagPage(original, NTFS_NATIVE_FILE_BYTES, tag);
+        work->sectors[i] = ResidentHome(&changes[i]);
+        if (!NTFSLogImageRange(image, work->sectors[i], NTFS_NATIVE_FILE_BYTES))
+            return 0;
+    }
+    return count == 1 || work->sectors[0] != work->sectors[1];
+}
+
 /* Prove the exact log layout produced by the live writer. Ordinary replay
  * supports more operations, including undo, and retains its read-only view. */
-static int VerifyResidentLog(const struct NTFSLogImage *image, struct ResidentRecovery *work,
-                             struct LogWriter *writer, uint64_t *checkpoint, uint64_t *home)
+static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct ResidentRecovery *work,
+                                   struct LogWriter *writer, uint64_t *checkpoint)
 {
     const struct NTFSLogSource *source = NTFSLogImageSource(image);
     const unsigned at = LOG_DATA + LOG_HEADER + LOG_CHECKPOINT_BYTES +
                                    LOG_HEADER + LOG_OPEN_ATTRIBUTE_BYTES;
     uint64_t step = UINT64_C(1) << LogOffsetBits(source->size), sequence;
-    struct NTFSLogRecord record;
     struct NTFSLogUpdate update;
     struct NTFSResidentWrite change;
-    unsigned copy, fixups, tag;
+    struct NTFSResidentResize *resize = NULL;
+    const struct NTFSResidentWrite *changes = &change;
+    unsigned next, count = 1, ok = 0;
 
     if (!source->read(source->context, NTFS_WRITE_LOG_HOME, work->logged, NTFS_WRITE_LOG_PAGE) ||
-        NTFSDecodeRecord(work->logged, NTFS_WRITE_LOG_PAGE, "RCRD") != NTFS_RECORD_OK)
-        return 0;
-    record = (struct NTFSLogRecord){
-        .bytes = NTFSGet32(work->logged + at + 24),
-        .type = NTFSGet32(work->logged + at + 32),
-        .flags = NTFSGet16(work->logged + at + 40),
-        .data = work->logged + at + LOG_HEADER
-    };
-    if (record.bytes > NTFS_WRITE_LOG_PAGE - at - LOG_HEADER ||
-        !NTFSLogUpdate(&record, &update) || update.redo != NTFS_LOG_INITIALIZE_FILE ||
-        update.undo != NTFS_LOG_INITIALIZE_FILE || update.redo_bytes != NTFS_NATIVE_FILE_BYTES ||
-        update.undo_bytes != NTFS_NATIVE_FILE_BYTES || update.redo_present != NTFS_NATIVE_FILE_BYTES ||
-        !NTFSLogImageDescribeResident(image, &change, update.undo_data, NTFSGet32(update.undo_data + 44)) ||
-        !NTFSGet16(update.undo_data + 16))
-        return 0;
-
+        NTFSDecodeRecord(work->logged, NTFS_WRITE_LOG_PAGE, "RCRD") != NTFS_RECORD_OK ||
+        !(next = ResidentLogUpdate(work->logged, at, &update)) ||
+        next > NTFS_WRITE_LOG_PAGE - LOG_HEADER - LOG_OPERATION_HEADER_BYTES ||
+        !NTFSLogImageDescribeResident(image, &change, update.undo_data, NTFSGet32(update.undo_data + 44)))
+        goto done;
     *checkpoint = NTFSGet64(work->logged + LOG_DATA);
     sequence = *checkpoint & ~(step - 1);
     if (sequence < 2 * step || NTFSGet64(update.undo_data + 8) >= *checkpoint)
-        return 0;
-    change.after = update.redo_data + change.value_offset;
-    if (!BuildResidentWrites(writer, work->pending, work->scratch, source->size,
-                             sequence - 2 * step, &change, 1))
-        return 0;
+        goto done;
 
-    /* Keep the decoded preimage until the writer has constructed both
-     * expected record images. Then the log buffer can be reused for I/O. */
-    memcpy(work->home, change.before_record, NTFS_NATIVE_FILE_BYTES);
-    fixups = NTFSGet16(work->home + 4);
-    tag = NTFSGet16(work->home + fixups);
-    if (NTFSEncodeRecord(work->home, work->original, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
-        return 0;
-    RetagPage(work->original, NTFS_NATIVE_FILE_BYTES, tag);
-    *home = (change.lcn * change.sectors_per_cluster + change.sector_in_cluster) * NTFS_LOG_SECTOR_BYTES;
-    if (!NTFSLogImageRange(image, *home, NTFS_NATIVE_FILE_BYTES) ||
-        !source->read(source->context, source->size - NTFS_WRITE_LOG_PAGE, work->logged, NTFS_WRITE_LOG_PAGE) ||
-        memcmp(work->logged, work->scratch, NTFS_WRITE_LOG_PAGE) ||
-        !source->read(source->context, NTFS_WRITE_LOG_HOME, work->logged, NTFS_WRITE_LOG_PAGE) ||
-        memcmp(work->logged, work->records, NTFS_WRITE_LOG_PAGE))
-        return 0;
-    NTFSPut64(work->records + 8, NTFS_WRITE_LOG_HOME);
-    for (copy = 2; copy < 4; ++copy)
-        if (!source->read(source->context, copy * NTFS_WRITE_LOG_PAGE, work->logged, NTFS_WRITE_LOG_PAGE) ||
-            memcmp(work->logged, work->records, NTFS_WRITE_LOG_PAGE))
-            return 0;
-    return 1;
+    if (NTFSGet16(work->logged + next + LOG_HEADER) == NTFS_LOG_FORGET) {
+        change.after = update.redo_data + change.value_offset;
+    } else {
+        unsigned size;
+
+        if (source->size < NTFS_WRITE_LOG_HOME + 3 * NTFS_WRITE_LOG_PAGE ||
+            !NTFSLogImageDescribeResident(image, &change, update.redo_data, NTFSGet32(update.undo_data + 44)))
+            goto done;
+        size = change.bytes;
+        resize = malloc(sizeof(*resize));
+        if (!resize)
+            goto done;
+        memcpy(resize->before[0], update.undo_data, NTFS_NATIVE_FILE_BYTES);
+        if (!source->read(source->context, NTFS_WRITE_LOG_HOME + NTFS_WRITE_LOG_PAGE,
+                          work->logged, NTFS_WRITE_LOG_PAGE) ||
+            NTFSDecodeRecord(work->logged, NTFS_WRITE_LOG_PAGE, "RCRD") != NTFS_RECORD_OK ||
+            !ResidentLogUpdate(work->logged, LOG_DATA, &update) ||
+            NTFSGet64(update.undo_data + 8) >= *checkpoint)
+            goto done;
+        memcpy(resize->before[1], update.undo_data, NTFS_NATIVE_FILE_BYTES);
+        if (!NTFSLogImagePlanResize(image, resize, size))
+            goto done;
+        changes = resize->changes;
+        count = NTFS_RESIZE_RECORDS;
+    }
+
+    writer->capacity = count;
+    if (BuildResidentWrites(writer, work->pending, work->scratch, source->size,
+                            sequence - 2 * step, changes, count) &&
+        writer->count == count && VerifyResidentImages(image, work, changes, count) &&
+        VerifyResidentPages(source, work, count))
+        ok = count;
+done:
+    free(resize);
+    return ok;
 }
 
 enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
@@ -658,8 +789,8 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
         .page = { .home = NTFS_WRITE_LOG_HOME, .next = LOG_DATA },
         .count = 1, .capacity = 1
     };
-    uint64_t checkpoint, home;
-    unsigned copy, authority, other, at;
+    uint64_t checkpoint;
+    unsigned copy, authority, other, at, i, count, changed = 0;
     enum NTFSResidentRecovery result = NTFS_RESIDENT_RECOVERY_NONE;
 
     if (!io->write || !io->flush || !(image = NTFSOpenLogImage(io)) ||
@@ -682,7 +813,8 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
     }
     writer.page.page = work->records;
     writer.home = work->committed;
-    if (!VerifyResidentLog(image, work, &writer, &checkpoint, &home))
+    count = VerifyResidentLog(image, work, &writer, &checkpoint);
+    if (!count)
         goto done;
 
     memcpy(work->scratch, work->pending, NTFS_WRITE_LOG_PAGE);
@@ -697,15 +829,21 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
     other = authority ^ 1u;
     if (state[authority] < RESIDENT_RESTART_PENDING ||
         !LogPagesAtOrBelow(source, &restart[authority], work->scratch, writer.clean_lsn) ||
-        NTFSLogImageCheckWritableMount(image) != 1 ||
-        !NTFSLogImageRead(image, home, work->home, NTFS_NATIVE_FILE_BYTES))
+        NTFSLogImageCheckWritableMount(image) != 1)
         goto done;
 
-    for (at = 0; at < NTFS_NATIVE_FILE_BYTES; at += NTFS_LOG_SECTOR_BYTES)
-        if (memcmp(work->home + at, work->committed + at, NTFS_LOG_SECTOR_BYTES) &&
-            (state[authority] == RESIDENT_RESTART_CLOSED ||
-             memcmp(work->home + at, work->original + at, NTFS_LOG_SECTOR_BYTES)))
+    for (i = 0; i < count; ++i) {
+        if (!NTFSLogImageRead(image, work->sectors[i], work->home[i], NTFS_NATIVE_FILE_BYTES))
             goto done;
+        for (at = 0; at < NTFS_NATIVE_FILE_BYTES; at += NTFS_LOG_SECTOR_BYTES) {
+            if (!memcmp(work->home[i] + at, work->committed + i * NTFS_NATIVE_FILE_BYTES + at, NTFS_LOG_SECTOR_BYTES))
+                continue;
+            if (state[authority] == RESIDENT_RESTART_CLOSED ||
+                memcmp(work->home[i] + at, work->original[i] + at, NTFS_LOG_SECTOR_BYTES))
+                goto done;
+            changed |= 1u << i;
+        }
+    }
     if (state[authority] == RESIDENT_RESTART_CLOSED) {
         memcpy(work->clean, work->restarts[authority], NTFS_WRITE_LOG_PAGE);
     } else {
@@ -718,9 +856,8 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
     result = NTFS_RESIDENT_RECOVERY_IO_ERROR;
     /* A remount after an I/O failure can still see a pending restart in
      * the device cache. Make its publication durable before changing home. */
-    if (memcmp(work->home, work->committed, NTFS_NATIVE_FILE_BYTES) &&
-        (!NTFSLogImageFlush(image) ||
-         !NTFSLogImageWrite(image, home, work->committed, NTFS_NATIVE_FILE_BYTES)))
+    if (changed && (!NTFSLogImageFlush(image) ||
+        !WriteResidentHomes(image, work->sectors, work->committed, count, changed)))
         goto done;
     /* Keep the authoritative restart until its peer is durably closed.
      * A second interruption always leaves either replay or repair possible. */

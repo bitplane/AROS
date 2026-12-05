@@ -272,8 +272,9 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
     } else if (!NTFSLogPatchIndex(block->data, size, &patch)) {
         goto fail;
     }
+    /* Older FILE headers place their fixups where 3.1 stores the record number. */
     if (kind == FILE_RECORD && (NTFSGet16(block->data + 22) & 1) &&
-        NTFSGet32(block->data + 44) != block->vbo / size)
+        NTFSGet16(block->data + 4) != 42 && NTFSGet32(block->data + 44) != block->vbo / size)
         goto fail;
     if (patch.operation != NTFS_LOG_UPDATE_ROOT_DATA && patch.operation != NTFS_LOG_UPDATE_INDEX_DATA &&
         (undo || (patch.operation != NTFS_LOG_UPDATE_ROOT_NAME && patch.operation != NTFS_LOG_UPDATE_INDEX_NAME)))

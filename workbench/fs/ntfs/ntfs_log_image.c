@@ -1106,22 +1106,54 @@ done:
     return ok;
 }
 
+static int DescribeLogFileRecord(const struct NTFSLogImage *image, struct NTFSResidentWrite *change,
+                                  const uint8_t *record, uint64_t id)
+{
+    uint64_t vbo = id * FILE_RECORD_BYTES, vcn;
+    uint8_t mft[FILE_RECORD_BYTES];
+    unsigned i;
+
+    if (!ReadStream(image, &image->mft, 0, mft, sizeof(mft)) ||
+        NTFSDecodeRecord(mft, sizeof(mft), "FILE") != NTFS_RECORD_OK)
+        return 0;
+    *change = (struct NTFSResidentWrite){
+        .reference = (uint64_t)NTFSGet16(mft + 16) << 48, /* base $MFT record */
+        .before_record = record
+    };
+    change->sectors_per_cluster = image->geometry.cluster_bytes / BOOT_SECTOR_BYTES;
+    change->sector_in_cluster = (vbo % image->geometry.cluster_bytes) / BOOT_SECTOR_BYTES;
+    vcn = vbo / image->geometry.cluster_bytes;
+    change->vcn = vcn;
+    for (i = 0; i < image->mft.count; ++i) {
+        const struct DataRun *run = &image->mft.runs[i];
+
+        if (vcn < run->clusters) {
+            /* The recovery walker needs the sectors of one FILE record
+             * to be physically contiguous, even if they span clusters. */
+            uint64_t remaining = (run->clusters - vcn) * image->geometry.cluster_bytes -
+                vbo % image->geometry.cluster_bytes;
+
+            if (remaining < FILE_RECORD_BYTES)
+                return 0;
+            change->lcn = run->lcn + vcn;
+            return 1;
+        }
+        vcn -= run->clusters;
+    }
+    return 0;
+}
+
 int NTFSLogImageDescribeResident(const struct NTFSLogImage *image, struct NTFSResidentWrite *change,
                                  const uint8_t *record, uint64_t id)
 {
-    uint64_t vbo, vcn;
-    uint8_t mft[FILE_RECORD_BYTES];
-    unsigned first, used, i, pos, length, list_bytes = 0, resident_bytes = 0;
+    unsigned first, used, pos, length, list_bytes = 0, resident_bytes = 0;
     uint16_t instance = 0;
     const uint8_t *resident = NULL, *list = NULL;
     int have_info = 0;
 
     if (image->log.count != 1 || id < 16 || id > UINT32_MAX)
         return 0;
-    vbo = id * FILE_RECORD_BYTES;
-    if (!ReadStream(image, &image->mft, 0, mft, sizeof(mft)) ||
-        NTFSDecodeRecord(mft, sizeof(mft), "FILE") != NTFS_RECORD_OK ||
-        !FileBounds(record, &first, &used) || NTFSGet16(record + 22) != NTFS_RECORD_IN_USE ||
+    if (!FileBounds(record, &first, &used) || NTFSGet16(record + 22) != NTFS_RECORD_IN_USE ||
         NTFSGet16(record + 18) != 1 || NTFSGet32(record + 44) != id || NTFSGet64(record + 32))
         return 0;
     for (pos = first; (length = AttributeSize(record + pos, used - pos)) != 0; pos += length) {
@@ -1148,7 +1180,7 @@ int NTFSLogImageDescribeResident(const struct NTFSLogImage *image, struct NTFSRe
         if (type != ATTRIBUTE_DATA || attr[9])
             continue;
         value = ResidentValue(attr, length, &value_bytes);
-        if (resident || !value || !value_bytes || NTFSGet16(attr + 12))
+        if (resident || !value || NTFSGet16(attr + 12))
             return 0;
         resident = value;
         resident_bytes = value_bytes;
@@ -1159,31 +1191,11 @@ int NTFSLogImageDescribeResident(const struct NTFSLogImage *image, struct NTFSRe
                                          id | ((uint64_t)NTFSGet16(record + 16) << 48), instance)))
         return 0;
 
-    change->reference = (uint64_t)NTFSGet16(mft + 16) << 48; /* base $MFT record */
-    change->before_record = record;
+    if (!DescribeLogFileRecord(image, change, record, id))
+        return 0;
     change->value_offset = resident - record;
     change->bytes = resident_bytes;
-    change->sectors_per_cluster = image->geometry.cluster_bytes / BOOT_SECTOR_BYTES;
-    change->sector_in_cluster = (vbo % image->geometry.cluster_bytes) / BOOT_SECTOR_BYTES;
-    vcn = vbo / image->geometry.cluster_bytes;
-    change->vcn = vcn;
-    for (i = 0; i < image->mft.count; ++i) {
-        const struct DataRun *run = &image->mft.runs[i];
-
-        if (vcn < run->clusters) {
-            /* The recovery walker needs the sectors of one FILE record
-             * to be physically contiguous, even if they span clusters. */
-            uint64_t remaining = (run->clusters - vcn) * image->geometry.cluster_bytes -
-                vbo % image->geometry.cluster_bytes;
-
-            if (remaining < FILE_RECORD_BYTES)
-                return 0;
-            change->lcn = run->lcn + vcn;
-            return 1;
-        }
-        vcn -= run->clusters;
-    }
-    return 0;
+    return 1;
 }
 
 int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResidentWrite *change,
@@ -1199,6 +1211,157 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
     change->value_offset += offset;
     change->after = data;
     change->bytes = bytes;
+    return 1;
+}
+
+/* Resize the data and both size copies for a file with one name in a
+ * resident directory index. The parent key stays in its original position. */
+static const uint8_t *ResizeFileName(const uint8_t *record, unsigned *bytes)
+{
+    unsigned first, used, pos, size;
+    const uint8_t *name = NULL;
+
+    if (!FileBounds(record, &first, &used) || NTFSGet16(record + 4) < 48)
+        return NULL;
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos;
+
+        if (NTFSGet32(attr) == ATTRIBUTE_LIST)
+            return NULL;
+        if (NTFSGet32(attr) == ATTRIBUTE_NAME) {
+            if (name || attr[9] || NTFSGet16(attr + 12))
+                return NULL;
+            name = ResidentValue(attr, size, bytes);
+            if (!name || *bytes < 66 || 66u + 2u * name[64] != *bytes || !name[64] || name[65] > 3)
+                return NULL;
+        }
+    }
+    return name;
+}
+
+struct ResizeIndexKey {
+    const uint8_t *name;
+    uint64_t reference;
+    unsigned name_bytes;
+    uint8_t *key;
+};
+
+static int FindResizeKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    struct ResizeIndexKey *match = context;
+
+    if (child)
+        return 0;
+    if (!bytes || NTFSGet64(key - 16) != match->reference)
+        return 1;
+    if (match->key || bytes != match->name_bytes ||
+        NTFSGet64(key) != NTFSGet64(match->name) ||
+        memcmp(key + 64, match->name + 64, bytes - 64))
+        return 0;
+    match->key = (uint8_t *)key;
+    return 1;
+}
+
+static uint8_t *ResizeParentKey(uint8_t *parent, const uint8_t *name, unsigned name_bytes,
+                                 uint64_t reference)
+{
+    struct ResizeIndexKey match = { .name = name, .reference = reference, .name_bytes = name_bytes };
+    uint64_t parent_ref = NTFSGet64(name);
+    unsigned fixups = NTFSGet16(parent + 4);
+    unsigned first, used, pos, size, root_bytes = 0;
+    const uint8_t *root = NULL;
+
+    /* The older header has no record number before the fixup array. */
+    if (!FileBounds(parent, &first, &used) ||
+        (fixups != 42 && (fixups < 48 || NTFSGet32(parent + 44) != (parent_ref & NTFS_REFERENCE_RECORD))) ||
+        NTFSGet16(parent + 22) != (NTFS_RECORD_IN_USE | NTFS_RECORD_DIRECTORY) ||
+        NTFSGet16(parent + 16) != (parent_ref >> 48) || NTFSGet64(parent + 32))
+        return NULL;
+    for (pos = first; (size = AttributeSize(parent + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = parent + pos;
+        uint32_t type = NTFSGet32(attr);
+
+        if (type == ATTRIBUTE_LIST || type == ATTRIBUTE_INDEX_ALLOCATION)
+            return NULL;
+        if (type != ATTRIBUTE_INDEX_ROOT || !HasFilenameIndexName(attr, size))
+            continue;
+        if (root || NTFSGet16(attr + 12) ||
+            !(root = ResidentValue(attr, size, &root_bytes)) || root_bytes < 32 ||
+            NTFSGet32(root) != ATTRIBUTE_NAME || NTFSGet32(root + 4) != 1)
+            return NULL;
+    }
+    if (!root || used - pos < 4 || NTFSGet32(parent + pos) != UINT32_MAX ||
+        !NTFSLogVisitIndexKeys((uint8_t *)root, root_bytes, 1, FindResizeKey, &match))
+        return NULL;
+    return match.key;
+}
+
+int NTFSLogImageLoadResize(const struct NTFSLogImage *image, struct NTFSResidentResize *resize, uint64_t id)
+{
+    const uint8_t *name;
+    unsigned first, used, name_bytes;
+
+    return id >= 16 && id <= UINT32_MAX &&
+        ReadStream(image, &image->mft, id * FILE_RECORD_BYTES, resize->before[0], FILE_RECORD_BYTES) &&
+        NTFSDecodeRecord(resize->before[0], FILE_RECORD_BYTES, "FILE") == NTFS_RECORD_OK &&
+        (name = ResizeFileName(resize->before[0], &name_bytes)) &&
+        ReadFileRecord(image, NTFSGet64(name), resize->before[1], &first, &used);
+}
+
+int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSResidentResize *resize, unsigned size)
+{
+    struct NTFSResidentWrite *file = &resize->changes[0], *directory = &resize->changes[1];
+    uint8_t *record = resize->after[0], *parent = resize->after[1], *key;
+    const uint8_t *name;
+    uint64_t id = NTFSGet32(resize->before[0] + 44), parent_id, reference;
+    unsigned name_bytes, pos, first, used;
+    struct NTFSLogPatch patch;
+
+    if (size > FILE_RECORD_BYTES ||
+        !NTFSLogImageDescribeResident(image, file, resize->before[0], id) ||
+        !(name = ResizeFileName(resize->before[0], &name_bytes)))
+        return 0;
+    parent_id = NTFSGet64(name) & NTFS_REFERENCE_RECORD;
+    if (parent_id < ROOT_FILE_RECORD || parent_id > UINT32_MAX || parent_id == id ||
+        !DescribeLogFileRecord(image, directory, resize->before[1], parent_id))
+        return 0;
+    reference = id | ((uint64_t)NTFSGet16(resize->before[0] + 16) << 48);
+    memcpy(record, resize->before[0], FILE_RECORD_BYTES);
+    memcpy(parent, resize->before[1], FILE_RECORD_BYTES);
+    key = ResizeParentKey(parent, name, name_bytes, reference);
+    if (!key || !FileBounds(record, &first, &used))
+        return 0;
+    for (pos = first; pos < file->value_offset; pos += NTFSGet32(record + pos + 4))
+        if (NTFSGet32(record + pos) == ATTRIBUTE_DATA && !record[pos + 9])
+            break;
+    if (pos >= file->value_offset || (unsigned)(name - resize->before[0]) + name_bytes > pos)
+        return 0;
+
+    if (size != file->bytes) {
+        unsigned offset = file->value_offset - pos, new_used;
+
+        /* Resize by replacing the tail with zeros. The old prefix is
+         * already in the record and stays byte-for-byte intact. */
+        patch = (struct NTFSLogPatch){
+            .operation = NTFS_LOG_UPDATE_RESIDENT, .record_offset = pos,
+            .attribute_offset = offset + (size < file->bytes ? size : file->bytes),
+            .data = (const uint8_t [FILE_RECORD_BYTES]){0},
+            .bytes = size > file->bytes ? size - file->bytes : 0,
+            .replaced = size < file->bytes ? file->bytes - size : 0
+        };
+        if (!NTFSLogPatchFile(record, FILE_RECORD_BYTES, &patch))
+            return 0;
+        memset(record + file->value_offset + size, 0, ((size + offset + 7u) & ~7u) - size - offset);
+        new_used = NTFSGet32(record + 24);
+        if (new_used < used)
+            memset(record + new_used, 0, used - new_used);
+    }
+    NTFSPut64(record + (name - resize->before[0]) + 40, (size + 7u) & ~7u);
+    NTFSPut64(record + (name - resize->before[0]) + 48, size);
+    NTFSPut64(key + 40, (size + 7u) & ~7u);
+    NTFSPut64(key + 48, size);
+    file->after_record = record;
+    directory->after_record = parent;
     return 1;
 }
 
