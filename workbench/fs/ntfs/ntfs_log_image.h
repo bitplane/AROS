@@ -45,9 +45,15 @@ int NTFSLogImageSameStream(const struct NTFSLogImage *, const struct NTFSLogImag
 int NTFSLogImageCanRecover(const struct NTFSLogImage *);
 int NTFSLogImageFinishRecovery(const struct NTFSLogImage *, uint64_t, uint32_t);
 
+struct NTFSLogHomeSector {
+    uint64_t at;
+    uint8_t data[NTFS_LOG_SECTOR_BYTES];
+};
+
 /* Returns 1 after publishing, 0 when the format cannot be safely closed
  * in place, or -1 after a write or flush error. */
-int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *, uint64_t, uint32_t);
+int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *, uint64_t, uint32_t,
+                                  const struct NTFSLogHomeSector *, unsigned);
 
 /* Returns -1 for hibernation, 0 for invalid metadata, 1 for supported data. */
 int NTFSLogImageCheckRecovery(const struct NTFSLogImage *);

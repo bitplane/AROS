@@ -11,6 +11,9 @@
 #include "ntfs_log_patch.h"
 #include "ntfs_record.h"
 
+#define RECOVERY_FILE_BYTES 1024u
+#define FIRST_USER_FILE_RECORD 24u
+
 enum Kind { RAW, FILE_RECORD, INDEX_RECORD };
 
 struct Block {
@@ -21,6 +24,7 @@ struct Block {
     enum Kind kind;
     int valid;
     int changed;
+    int fixed_replay;
     uint8_t data[];
 };
 
@@ -29,6 +33,7 @@ struct NTFSLogReplay {
     unsigned blocks_count;
     unsigned blocks_capacity;
     unsigned blocks_limit;
+    int try_in_place;
     const struct NTFSLogGeometry *geometry;
     const struct NTFSLogImage *image;
     uint64_t newest;
@@ -79,7 +84,11 @@ static struct Block *LoadBlock(struct NTFSLogReplay *replay, uint64_t at, uint64
     block = malloc(sizeof(*block) + bytes);
     if (!block)
         return NULL;
-    *block = (struct Block){ .at = at, .vbo = vbo, .target = *target, .bytes = bytes, .kind = kind };
+    *block = (struct Block){
+        .at = at, .vbo = vbo, .target = *target, .bytes = bytes, .kind = kind,
+        .fixed_replay = replay->try_in_place && kind == FILE_RECORD &&
+            vbo / RECOVERY_FILE_BYTES >= FIRST_USER_FILE_RECORD
+    };
     if (!NTFSLogImageRead(replay->image, at, block->data, bytes)) {
         free(block);
         return NULL;
@@ -233,7 +242,7 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
         ++replay->applied[undo];
         return 1;
     }
-    size = kind == FILE_RECORD ? 1024 : replay->geometry->index_bytes;
+    size = kind == FILE_RECORD ? RECOVERY_FILE_BYTES : replay->geometry->index_bytes;
     if (NTFSGet16(body + 22) * 512u != size || at + size > (uint64_t)count * replay->geometry->cluster_bytes ||
         at % size)
         goto fail;
@@ -256,6 +265,12 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
         if (!undo && page_lsn >= record->lsn)
             return 1;
     }
+    /* A skipped redo stays skipped because publication keeps the
+     * original home LSN. Check every operation that can change it. */
+    if (block->fixed_replay && (!block->valid || update->redo != NTFS_LOG_UPDATE_RESIDENT ||
+        update->undo != NTFS_LOG_UPDATE_RESIDENT || update->redo_present != update->redo_bytes ||
+        !NTFSLogIsFixedDataPatch(block->data, size, &patch)))
+        block->fixed_replay = 0;
     initialize = patch.bytes >= 4 &&
         (patch.operation == NTFS_LOG_INITIALIZE_FILE ||
          (kind == INDEX_RECORD && patch.operation == NTFS_LOG_UPDATE_NONRESIDENT &&
@@ -382,16 +397,29 @@ void NTFSFreeLogRecovery(struct NTFSLogReplay *replay)
     free(replay);
 }
 
-/* The on-disk log can be closed without touching home blocks only if
- * replay's final contents already match them. LSNs and protection tags
- * belong to the recovery copy and need not be copied to the medium. */
-static int RecoveryHomesCurrent(const struct NTFSLogImage *image, const struct NTFSLogReplay *replay)
+/* The encoded buffer's saved trailer words belong to the contents.
+ * Only the LSN, fixup tag and physical tags at the sector ends change. */
+static void SetHomeProtection(uint8_t *data, unsigned bytes, unsigned tag, uint16_t sequence, uint64_t lsn)
 {
-    uint8_t disk[4096];
+    unsigned end;
+
+    NTFSPut64(data + 8, lsn);
+    NTFSPut16(data + tag, sequence);
+    for (end = NTFS_LOG_SECTOR_BYTES; end <= bytes; end += NTFS_LOG_SECTOR_BYTES)
+        NTFSPut16(data + end - 2, sequence);
+}
+
+static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct NTFSLogReplay *replay,
+                                 struct NTFSLogHomeSector **homes, unsigned *count)
+{
+    uint8_t disk[4096], replacement[RECOVERY_FILE_BYTES];
     unsigned i;
 
     for (i = 0; i < replay->blocks_count; ++i) {
         const struct Block *block = replay->blocks[i];
+        uint64_t original_lsn = 0;
+        uint16_t original_tag = 0;
+        unsigned tag = 0, at;
 
         if (!block->changed)
             continue;
@@ -399,20 +427,42 @@ static int RecoveryHomesCurrent(const struct NTFSLogImage *image, const struct N
             !NTFSLogImageRead(image, block->at, disk, block->bytes))
             return 0;
         if (block->kind != RAW) {
-            unsigned tag = NTFSGet16(block->data + 4), end;
-            uint16_t sequence = NTFSGet16(block->data + tag);
-
+            tag = NTFSGet16(block->data + 4);
             if (NTFSGet16(disk + 4) != tag ||
                 NTFSDecodeRecord(disk, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK)
                 return 0;
-            /* Compare the saved trailer words as part of the contents. */
-            NTFSPut64(disk + 8, NTFSGet64(block->data + 8));
-            NTFSPut16(disk + tag, sequence);
-            for (end = NTFS_LOG_SECTOR_BYTES; end <= block->bytes; end += NTFS_LOG_SECTOR_BYTES)
-                NTFSPut16(disk + end - 2, sequence);
+            original_lsn = NTFSGet64(disk + 8);
+            original_tag = NTFSGet16(disk + tag);
+            SetHomeProtection(disk, block->bytes, tag, NTFSGet16(block->data + tag), NTFSGet64(block->data + 8));
         }
-        if (memcmp(disk, block->data, block->bytes))
+        if (!memcmp(disk, block->data, block->bytes))
+            continue;
+        if (!block->fixed_replay || block->bytes != sizeof(replacement))
             return 0;
+
+        /* Keep the original LSN and fixup tag. An interrupted write
+         * can then leave a mix of old and new data bytes, even if the
+         * first sector carries saved trailer words from the update. The
+         * same fixed writes can replay against either version. */
+        SetHomeProtection(disk, block->bytes, tag, original_tag, original_lsn);
+        memcpy(replacement, block->data, sizeof(replacement));
+        SetHomeProtection(replacement, sizeof(replacement), tag, original_tag, original_lsn);
+        if (!*homes) {
+            unsigned candidates = 0, n;
+
+            for (n = i; n < replay->blocks_count; ++n)
+                candidates += replay->blocks[n]->fixed_replay && replay->blocks[n]->changed;
+            *homes = malloc(candidates * (RECOVERY_FILE_BYTES / NTFS_LOG_SECTOR_BYTES) * sizeof(**homes));
+            if (!*homes)
+                return 0;
+        }
+        for (at = 0; at < sizeof(replacement); at += NTFS_LOG_SECTOR_BYTES) {
+            if (!memcmp(disk + at, replacement + at, NTFS_LOG_SECTOR_BYTES))
+                continue;
+            (*homes)[*count].at = block->at + at;
+            memcpy((*homes)[*count].data, replacement + at, NTFS_LOG_SECTOR_BYTES);
+            ++*count;
+        }
     }
     return 1;
 }
@@ -474,6 +524,7 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     replay->image = image;
     replay->geometry = NTFSLogImageGeometry(image);
     replay->blocks_limit = block_limit;
+    replay->try_in_place = limits && io->write && io->flush;
     walk = NTFSOpenLogWalk(source, limits);
     if (!walk || (!limits && NTFSLogHasIncompleteTail(walk)))
         goto done;
@@ -576,11 +627,14 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
         *status = NTFS_MOUNT_REPLAY_SKIPPED;
         return NULL;
     }
-    if (replay && replay->newest_bytes && bounded.write && bounded.flush) {
+    if (replay && replay->newest_bytes && replay->try_in_place) {
         struct NTFSLogImage *image = NTFSOpenLogImage(&bounded);
-        int closed = image && RecoveryHomesCurrent(image, replay) ?
-            NTFSLogImageCloseMountRecovery(image, replay->newest, replay->newest_bytes) : 0;
+        struct NTFSLogHomeSector *homes = NULL;
+        unsigned count = 0;
+        int closed = image && PrepareRecoveryHomes(image, replay, &homes, &count) ?
+            NTFSLogImageCloseMountRecovery(image, replay->newest, replay->newest_bytes, homes, count) : 0;
 
+        free(homes);
         NTFSCloseLogImage(image);
         if (closed > 0) {
             NTFSFreeLogRecovery(replay);

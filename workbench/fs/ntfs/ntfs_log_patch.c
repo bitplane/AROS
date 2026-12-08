@@ -11,6 +11,7 @@
 #define FILE_HEADER 48u
 #define INDEX_HEADER 24u
 #define ATTRIBUTE_END UINT32_MAX
+#define ATTRIBUTE_DATA 0x80u
 #define ATTRIBUTE_INDEX_ROOT 0x90u
 #define ATTRIBUTE_COMPRESSED 1u
 #define INDEX_ENTRY_HEADER 16u
@@ -254,6 +255,32 @@ static int FindAttribute(const uint8_t *file, unsigned first, unsigned used,
             return 0;
     }
     return 0;
+}
+
+/* An in-place recovery may repeat after a cut. Accept only writes
+ * of a fixed byte range inside an existing unnamed resident $DATA value. */
+int NTFSLogIsFixedDataPatch(const uint8_t *file, unsigned size, const struct NTFSLogPatch *patch)
+{
+    const uint8_t *attr;
+    unsigned first, used, length, value, bytes;
+
+    if (size < FILE_HEADER || patch->operation != NTFS_LOG_UPDATE_RESIDENT ||
+        !patch->bytes || patch->bytes != patch->replaced ||
+        NTFSGet16(file + 22) != 1 || NTFSGet64(file + 32))
+        return 0;
+    first = NTFSGet16(file + 20);
+    used = NTFSGet32(file + 24);
+    if (first < FILE_HEADER || first < NTFSGet16(file + 4) + 2u * NTFSGet16(file + 6) ||
+        first > used || used > size ||
+        !FindAttribute(file, first, used, patch->record_offset, &length) || !length)
+        return 0;
+    attr = file + patch->record_offset;
+    if (NTFSGet32(attr) != ATTRIBUTE_DATA || attr[8] || attr[9] || NTFSGet16(attr + 12))
+        return 0;
+    value = NTFSGet16(attr + 20);
+    bytes = NTFSGet32(attr + 16);
+    return value >= 24 && Fits(value, bytes, length) && patch->attribute_offset >= value &&
+        Fits(patch->attribute_offset, patch->bytes, value + bytes);
 }
 
 /* Keep the bytes after the last attribute stable except for the bytes

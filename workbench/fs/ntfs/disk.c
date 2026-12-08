@@ -731,10 +731,11 @@ LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULON
             bug("[NTFS] Interrupted AROS log could not be verified, using the unreplayed read-only volume.\n");
             return 0;
         }
+        /* ProbeFixedWriteMedia verified that a device sector is 512 bytes. */
         replay_io = &writable.image;
     }
 
-    /* Replay that would change a home block remains in memory. */
+    /* Recovery writes only home updates that can be safely repeated. */
     volume->native_replay = NTFSPrepareMountLogRecovery(replay_io, &status);
     if (!SameWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;

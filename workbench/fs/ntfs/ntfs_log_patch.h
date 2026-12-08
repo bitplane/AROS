@@ -16,6 +16,7 @@ struct NTFSLogPatch {
     unsigned attribute_offset;
 };
 
+int NTFSLogIsFixedDataPatch(const uint8_t *, unsigned, const struct NTFSLogPatch *);
 int NTFSLogPatchFile(uint8_t *, unsigned, const struct NTFSLogPatch *);
 int NTFSLogPatchIndex(uint8_t *, unsigned, const struct NTFSLogPatch *);
 
