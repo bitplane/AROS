@@ -41,6 +41,17 @@ int NTFSReadLogRecord(struct NTFSLogWalk *, uint64_t, struct NTFSLogRecord *);
 /* Optional proof reads stay on the current checked page. */
 int NTFSReadCachedLogRecord(struct NTFSLogWalk *, uint64_t, struct NTFSLogRecord *);
 
+#define NTFS_LOG_APPEND_BYTES 4096u
+struct NTFSLogAppend {
+    uint64_t home, first_lsn, last;
+    unsigned page_data, header_bytes, used, last_bytes;
+    unsigned major, client, client_sequence;
+    uint8_t page[NTFS_LOG_APPEND_BYTES];
+};
+
+struct NTFSLogAppend *NTFSStartLogAppend(struct NTFSLogWalk *, const struct NTFSLogRecord *);
+int NTFSFinishLogAppend(struct NTFSLogAppend *);
+
 struct NTFSLogTailRepair {
     uint64_t authority;
     uint64_t prefix_home;

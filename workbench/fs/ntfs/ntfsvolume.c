@@ -247,7 +247,7 @@ static int InspectImageLog(FILE *file)
         puts("The native NTFS log requires recovery");
         if (walk) {
             uint64_t redo = 0;
-            int matched = NTFSVisitLogUpdates(walk, &analysis, CountLogRedo, &redo);
+            int matched = NTFSVisitLogUpdates(walk, &analysis, CountLogRedo, &redo, NULL);
 
             if (!matched && !NTFSAnalyzeLog(walk, &analysis)) {
                 NTFSCloseLogWalk(walk);

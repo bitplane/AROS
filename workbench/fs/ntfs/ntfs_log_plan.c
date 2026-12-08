@@ -61,10 +61,14 @@ struct CompensationRecord {
     struct NTFSLogRecord *saved;
 };
 
+struct UndoRecord {
+    uint64_t lsn, previous;
+};
+
 struct ReplayTables {
     struct NTFSLogTarget *attributes;
     struct DirtyCluster *dirty;
-    uint64_t *undo;
+    struct UndoRecord *undo;
     struct CompensationRecord *compensations;
     size_t compensation_count, compensation_capacity, compensation_limit;
     size_t dirty_count;
@@ -401,7 +405,7 @@ static int CountUndo(struct NTFSLogWalk *walk, const struct Transactions *transa
 
     for (i = 0; i < transactions->count; ++i) {
         const struct Transaction *transaction = &transactions->entries[i];
-        uint64_t lsn = transaction->undo_head;
+        uint64_t lsn = transaction->undo_head, expected = lsn;
         int undo = 0;
 
         /* A prepared transaction with no recorded outcome requires
@@ -421,16 +425,19 @@ static int CountUndo(struct NTFSLogWalk *walk, const struct Transactions *transa
             if (update.undo != NTFS_LOG_NOOP && update.undo != NTFS_LOG_COMPENSATION) {
                 if (tables) {
                     if (tables->undo_count == tables->undo_capacity) {
-                        uint64_t *entries = GrowArray(tables->undo, &tables->undo_capacity,
+                        struct UndoRecord *entries = GrowArray(tables->undo, &tables->undo_capacity,
                                                       sizeof(*entries), tables->undo_limit);
 
                         if (!entries)
                             return 0;
                         tables->undo = entries;
                     }
-                    tables->undo[tables->undo_count++] = record.lsn;
+                    tables->undo[tables->undo_count++] = (struct UndoRecord){
+                        record.lsn, expected == record.lsn ? transaction->last : 0
+                    };
                 }
                 ++analysis->undo_records;
+                expected = record.undo_next;
                 undo = 1;
             }
             lsn = record.undo_next;
@@ -463,6 +470,8 @@ static int AnalyzeLog(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analysis
             if (!NTFSLogUpdate(&record, &update) ||
                 (lsn >= result.start && !TrackTransaction(&transactions, &record, &update, legacy, tables)))
                 goto done;
+            if (lsn == result.newest)
+                result.newest_compensation = update.undo == NTFS_LOG_COMPENSATION && StructuralOperation(update.redo);
             if (tables && lsn >= result.start) {
                 uint16_t id = NTFSGet16(record.data + 12);
                 uint16_t clusters = NTFSGet16(record.data + 14);
@@ -526,9 +535,9 @@ static int CompareDirty(const void *a, const void *b)
 
 static int CompareUndo(const void *a, const void *b)
 {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    const struct UndoRecord *x = a, *y = b;
 
-    return (x < y) - (x > y);
+    return (x->lsn < y->lsn) - (x->lsn > y->lsn);
 }
 
 static int MergeDirtyClusters(struct ReplayTables *tables)
@@ -726,8 +735,71 @@ static int VisitUpdate(struct NTFSLogWalk *walk, const struct ReplayTables *tabl
     return visit(context, &tables->attributes[id / tables->attribute_stride], record, &update, undo);
 }
 
+static int AppendCompensation(struct NTFSLogAppend *append, const struct NTFSLogRecord *original,
+                              uint64_t previous)
+{
+    struct NTFSLogUpdate update;
+    unsigned at, header_bytes, bytes, span;
+    uint8_t *header, *body;
+    uint64_t expected = original->lsn, lsn;
+
+    if (!previous || !NTFSLogUpdate(original, &update) ||
+        !StructuralOperation(update.redo) || !StructuralOperation(update.undo) ||
+        update.redo_present != update.redo_bytes)
+        return 0;
+    for (at = append->page_data; at < append->used;) {
+        const uint8_t *record = append->page + at;
+
+        if (NTFSGet32(record + 36) == original->transaction) {
+            previous = NTFSGet64(record);
+            expected = NTFSGet64(record + 16);
+        }
+        at += (append->header_bytes + NTFSGet32(record + 24) + 7u) & ~7u;
+    }
+    if (expected != original->lsn)
+        return 0;
+
+    header_bytes = UPDATE_HEADER_BYTES + 8u * NTFSGet16(original->data + 14);
+    bytes = header_bytes + update.undo_bytes;
+    if (bytes > UINT16_MAX)
+        return 0;
+    span = (append->header_bytes + bytes + 7u) & ~7u;
+    if (span > sizeof(append->page) - append->used)
+        return 0;
+
+    header = append->page + append->used;
+    lsn = append->first_lsn + (append->used - append->page_data) / 8u;
+    NTFSPut64(header, lsn);
+    NTFSPut64(header + 8, previous);
+    NTFSPut64(header + 16, original->undo_next);
+    NTFSPut32(header + 24, bytes);
+    NTFSPut16(header + 28, append->client_sequence);
+    NTFSPut16(header + 30, append->client);
+    NTFSPut32(header + 32, CLIENT_OPERATION);
+    NTFSPut32(header + 36, original->transaction);
+    if (!update.undo_bytes)
+        NTFSPut16(header + 40, REDO_IMPLICIT_ZEROS);
+
+    body = header + append->header_bytes;
+    NTFSPut16(body, update.undo);
+    NTFSPut16(body + 2, NTFS_LOG_COMPENSATION);
+    NTFSPut16(body + 4, header_bytes);
+    NTFSPut16(body + 6, update.undo_bytes);
+    /* In a Windows compensation record UndoLength accounts for
+     * the original redo payload. There is no undo payload here. */
+    NTFSPut16(body + 8, bytes);
+    NTFSPut16(body + 10, update.redo_bytes);
+    memcpy(body + 12, original->data + 12, header_bytes - 12);
+    if (update.undo_bytes)
+        memcpy(body + header_bytes, update.undo_data, update.undo_bytes);
+    append->used += span;
+    append->last = lsn;
+    append->last_bytes = bytes;
+    return 1;
+}
+
 int NTFSVisitLogUpdates(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analysis,
-                        NTFSVisitLogUpdate visit, void *context)
+                        NTFSVisitLogUpdate visit, void *context, struct NTFSLogAppend **append)
 {
     const struct NTFSLogLimits *limits = NTFSLogWalkLimits(walk);
     struct ReplayTables tables = {
@@ -736,6 +808,7 @@ int NTFSVisitLogUpdates(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analys
         .compensation_limit = limits ? limits->compensation_records : 0
     };
     struct CompensationRecord **sources = NULL;
+    struct NTFSLogAppend *pending = NULL;
     uint64_t lsn, prior = 0;
     size_t i, source = 0, compensation = 0, saved_bytes = 0;
     int ok = 0;
@@ -763,6 +836,8 @@ int NTFSVisitLogUpdates(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analys
         if (compensation < tables.compensation_count && tables.compensations[compensation].lsn == lsn)
             entry = &tables.compensations[compensation++];
         record.prior_redo = prior;
+        if (append && tables.undo_count && lsn == analysis->newest)
+            pending = NTFSStartLogAppend(walk, &record);
         if (!VisitUpdate(walk, &tables, &record, entry ? entry->saved : NULL, 0, visit, context))
             goto done;
         if (entry)
@@ -777,12 +852,21 @@ int NTFSVisitLogUpdates(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analys
     for (i = 0; i < tables.undo_count; ++i) {
         struct NTFSLogRecord record;
 
-        if (!NTFSReadLogRecord(walk, tables.undo[i], &record) ||
+        if (!NTFSReadLogRecord(walk, tables.undo[i].lsn, &record) ||
             !VisitUpdate(walk, &tables, &record, NULL, 1, visit, context))
             goto done;
+        if (pending && !AppendCompensation(pending, &record, tables.undo[i].previous)) {
+            free(pending);
+            pending = NULL;
+        }
+    }
+    if (pending && NTFSFinishLogAppend(pending)) {
+        *append = pending;
+        pending = NULL;
     }
     ok = 1;
 done:
+    free(pending);
     for (i = 0; i < tables.compensation_count; ++i)
         free(tables.compensations[i].saved);
     free(sources);

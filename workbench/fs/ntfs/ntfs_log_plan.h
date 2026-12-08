@@ -15,6 +15,7 @@ struct NTFSLogAnalysis {
     uint64_t records;
     uint64_t undo_records;
     uint32_t newest_bytes;
+    int newest_compensation;
     uint32_t dirty_pages;
     uint32_t transactions;
 };
@@ -87,6 +88,7 @@ typedef int (*NTFSVisitLogUpdate)(void *, const struct NTFSLogTarget *,
 
 /* Visit redo candidates and then undo candidates in transaction order. The
  * visitor must only prepare changes, because later records may fail checks. */
-int NTFSVisitLogUpdates(struct NTFSLogWalk *, struct NTFSLogAnalysis *, NTFSVisitLogUpdate, void *);
+int NTFSVisitLogUpdates(struct NTFSLogWalk *, struct NTFSLogAnalysis *, NTFSVisitLogUpdate, void *,
+                        struct NTFSLogAppend **);
 
 #endif

@@ -1662,14 +1662,23 @@ static int PublishLogTailRepair(const struct NTFSLogImage *image, const struct N
 }
 
 int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t newest, uint32_t newest_bytes,
-                                  const struct NTFSLogHomeSector *homes, unsigned count, const struct NTFSLogTailRepair *repair)
+                                  const struct NTFSLogHomeSector *homes, unsigned count,
+                                  const struct NTFSLogTailRepair *repair, const struct NTFSLogAppend *append,
+                                  int newest_compensation)
 {
-    uint8_t sectors[2][NTFS_LOG_SECTOR_BYTES];
+    uint8_t sectors[2][NTFS_LOG_SECTOR_BYTES], pending[NTFS_LOG_SECTOR_BYTES];
     uint32_t peer, authority, page_bytes;
     unsigned i;
+    int advance;
 
-    if (!NTFSLogImageNativePlacement(image) || !RecoveryMirrorCurrent(image) ||
-        !NTFSBuildLogCloseSectors(&image->source, newest, newest_bytes, sectors, &peer))
+    if (!NTFSLogImageNativePlacement(image) || !RecoveryMirrorCurrent(image))
+        return 0;
+    if (append) {
+        newest = append->last;
+        newest_bytes = append->last_bytes;
+    }
+    if (!NTFSBuildLogCloseSectors(&image->source, newest, newest_bytes, sectors, &peer,
+                                 append || newest_compensation ? pending : NULL, &advance))
         return 0;
     for (i = 0; i < count; ++i)
         if (homes[i].at % NTFS_LOG_SECTOR_BYTES || !NTFSLogImageRange(image, homes[i].at, NTFS_LOG_SECTOR_BYTES))
@@ -1679,6 +1688,21 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
      * FILE sector and its bitmap sector can reach disk in either order.
      * Both can be replayed until every home write has been flushed. */
     if (!NTFSLogImageFlush(image))
+        return -1;
+    if (append) {
+        /* The erased header keeps staging invisible. Publish it only
+         * after every other sector is durable. */
+        for (i = NTFS_LOG_SECTOR_BYTES; i < sizeof(append->page); i += NTFS_LOG_SECTOR_BYTES)
+            if (!WriteStream(image, &image->log, append->home + i, append->page + i, NTFS_LOG_SECTOR_BYTES))
+                return -1;
+        if (!NTFSLogImageFlush(image) ||
+            !WriteStream(image, &image->log, append->home, append->page, NTFS_LOG_SECTOR_BYTES) ||
+            !NTFSLogImageFlush(image))
+            return -1;
+    }
+    /* On retry a durable compensation page may already be present
+     * with an older restart. Advance it before publishing homes. */
+    if (advance && (!WriteStream(image, &image->log, peer, pending, sizeof(pending)) || !NTFSLogImageFlush(image)))
         return -1;
     for (i = 0; i < count; ++i)
         if (!NTFSLogImageWrite(image, homes[i].at, homes[i].data, NTFS_LOG_SECTOR_BYTES))
@@ -1690,6 +1714,8 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
 
     /* Keep the pending authority until its peer is durably closed. */
     page_bytes = NTFSGet32(sectors[0] + 16);
+    if (advance)
+        peer = page_bytes - peer; /* the newer pending copy is now authoritative */
     authority = page_bytes - peer;
     if (!WriteStream(image, &image->log, peer, sectors[peer != 0], sizeof(sectors[0])) ||
         !NTFSLogImageFlush(image) ||

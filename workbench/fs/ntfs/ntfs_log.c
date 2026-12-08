@@ -405,13 +405,14 @@ int NTFSCloseLogRestartPage(uint8_t *scratch, uint8_t *output, uint32_t bytes,
  * each copy's tag leaves its other sectors intact across publication. */
 int NTFSBuildLogCloseSectors(const struct NTFSLogSource *source, uint64_t newest,
                              uint32_t record_bytes, uint8_t sectors[2][NTFS_LOG_SECTOR_BYTES],
-                             uint32_t *peer_offset)
+                             uint32_t *peer_offset, uint8_t *pending, int *advance)
 {
     uint8_t header[NTFS_LOG_SECTOR_BYTES], *work = NULL;
     struct NTFSLogRestart restart;
     uint32_t bytes, scratch_bytes, at;
     int ok = 0;
 
+    *advance = 0;
     if (!NTFSReadLogHeader(source, header) || memcmp(header, "RSTR", 4) ||
         !(scratch_bytes = NTFSLogScratchBytes(header)))
         return 0;
@@ -419,8 +420,20 @@ int NTFSBuildLogCloseSectors(const struct NTFSLogSource *source, uint64_t newest
     work = malloc(2u * bytes > scratch_bytes ? 2u * bytes : scratch_bytes);
     if (!work || NTFSSelectLogRestart(source, header, work, scratch_bytes, &restart) != 1 ||
         restart.clean || restart.size != source->size ||
-        !source->read(source->context, restart.restart_page_offset, work, bytes) ||
-        !NTFSCloseLogRestartPage(work, work + bytes, bytes, source->size, newest, record_bytes))
+        !source->read(source->context, restart.restart_page_offset, work, bytes))
+        goto done;
+    if (pending && restart.lsn < newest) {
+        unsigned area = NTFSGet16(work + 24), client = area + NTFSGet16(work + area + 22);
+
+        /* Both forms must share the original trailing sectors. */
+        if (area + 36u > NTFS_LOG_SECTOR_BYTES - 2 || client + 16u > NTFS_LOG_SECTOR_BYTES - 2)
+            goto done;
+        memcpy(pending, work, NTFS_LOG_SECTOR_BYTES);
+        NTFSPut64(pending + area, newest);
+        NTFSPut32(pending + area + 32, record_bytes);
+        *advance = 1;
+    }
+    if (!NTFSCloseLogRestartPage(work, work + bytes, bytes, source->size, newest, record_bytes))
         goto done;
 
     for (at = 0; at < 2u * bytes; at += bytes) {
@@ -435,6 +448,8 @@ int NTFSBuildLogCloseSectors(const struct NTFSLogSource *source, uint64_t newest
                    bytes - NTFS_LOG_SECTOR_BYTES))
             goto done;
         memcpy(sectors[at / bytes], closed, NTFS_LOG_SECTOR_BYTES);
+        if (*advance && at != restart.restart_page_offset)
+            RetagRestart(pending, NTFS_LOG_SECTOR_BYTES, NTFSGet16(before + tag_offset));
     }
     *peer_offset = bytes - restart.restart_page_offset;
     ok = 1;

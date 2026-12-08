@@ -350,6 +350,72 @@ int NTFSReadCachedLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSL
     return ReadLogRecord(walk, lsn, record, 1);
 }
 
+struct NTFSLogAppend *NTFSStartLogAppend(struct NTFSLogWalk *walk, const struct NTFSLogRecord *last)
+{
+    const struct NTFSLogRestart *r = &walk->restart;
+    uint8_t sector[NTFS_LOG_SECTOR_BYTES];
+    uint64_t offset = NTFSLogOffset(last->next, r->sequence_bits);
+    uint64_t home = offset - offset % r->record_page;
+    struct NTFSLogAppend *append;
+    unsigned i;
+
+    if (walk->repair || r->replay_floor || NTFSLogHasIncompleteTail(walk) ||
+        r->lsn > last->lsn || (r->lsn == last->lsn && r->last_record_bytes != last->bytes) ||
+        r->record_page != NTFS_LOG_APPEND_BYTES || walk->cached_source != walk->record_end_home ||
+        home == walk->record_end_home || home < walk->first || home >= r->size ||
+        (r->major == 2 && home > UINT32_MAX) || offset - home != r->page_data)
+        return NULL;
+    for (i = 0; i < walk->tail_count; ++i)
+        if (walk->tails[i].home == home)
+            return NULL;
+
+    /* An erased header makes this page invisible until publication.
+     * Its other sectors may contain an interrupted staging write. */
+    if (!walk->source.read(walk->source.context, home, sector, sizeof(sector)))
+        return NULL;
+    for (i = 0; i < sizeof(sector); ++i)
+        if (sector[i] != 0xff)
+            return NULL;
+
+    append = calloc(1, sizeof(*append));
+    if (!append)
+        return NULL;
+    append->home = home;
+    append->first_lsn = last->next;
+    append->page_data = append->used = r->page_data;
+    append->header_bytes = r->record_header;
+    append->major = r->major;
+    append->client = r->client;
+    append->client_sequence = r->client_sequence;
+    return append;
+}
+
+int NTFSFinishLogAppend(struct NTFSLogAppend *append)
+{
+    uint8_t *page = append->page, *encoded;
+
+    if (!append->last || !(encoded = malloc(sizeof(append->page))))
+        return 0;
+    memcpy(page, "RCRD", 4);
+    NTFSPut16(page + 4, 40);
+    NTFSPut16(page + 6, sizeof(append->page) / NTFS_LOG_SECTOR_BYTES + 1);
+    NTFSPut64(page + 8, append->last);
+    NTFSPut32(page + 16, LOG_PAGE_RECORD_END);
+    NTFSPut16(page + 20, 1);
+    NTFSPut16(page + 22, 1);
+    NTFSPut16(page + 24, append->used);
+    NTFSPut64(page + 32, append->last);
+    if (append->major == 2)
+        NTFSPut32(page + NTFS_LOG2_PAGE_FILE_OFFSET, append->home);
+    if (NTFSEncodeRecord(page, encoded, sizeof(append->page), "RCRD") != NTFS_RECORD_OK) {
+        free(encoded);
+        return 0;
+    }
+    memcpy(page, encoded, sizeof(append->page));
+    free(encoded);
+    return 1;
+}
+
 static uint64_t IncompleteLSN(const struct NTFSLogWalk *walk)
 {
     return walk->torn_last > walk->last_page_lsn ? walk->torn_last : walk->last_page_lsn;
