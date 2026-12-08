@@ -350,70 +350,142 @@ int NTFSReadCachedLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSL
     return ReadLogRecord(walk, lsn, record, 1);
 }
 
-struct NTFSLogAppend *NTFSStartLogAppend(struct NTFSLogWalk *walk, const struct NTFSLogRecord *last)
+static int AddLogAppendPage(struct NTFSLogWalk *walk, struct NTFSLogAppend *append,
+                            uint64_t home, uint64_t lsn)
 {
     const struct NTFSLogRestart *r = &walk->restart;
     uint8_t sector[NTFS_LOG_SECTOR_BYTES];
-    uint64_t offset = NTFSLogOffset(last->next, r->sequence_bits);
-    uint64_t home = offset - offset % r->record_page;
-    struct NTFSLogAppend *append;
+    struct NTFSLogAppendPage *page;
     unsigned i;
 
-    if (walk->repair || r->replay_floor || NTFSLogHasIncompleteTail(walk) ||
-        r->lsn > last->lsn || (r->lsn == last->lsn && r->last_record_bytes != last->bytes) ||
-        r->record_page != NTFS_LOG_APPEND_BYTES || walk->cached_source != walk->record_end_home ||
-        home == walk->record_end_home || home < walk->first || home >= r->size ||
-        (r->major == 2 && home > UINT32_MAX) || offset - home != r->page_data)
-        return NULL;
+    /* Even an erased slot is unavailable if reaching it would wrap
+     * into the oldest page still needed by this restart. */
+    if (append->page_count >= walk->limits->append_pages ||
+        home < walk->first || home >= r->size || (r->major == 2 && home > UINT32_MAX) ||
+        ((lsn - append->oldest_page_lsn) >> (64 - r->sequence_bits)))
+        return 0;
     for (i = 0; i < walk->tail_count; ++i)
         if (walk->tails[i].home == home)
-            return NULL;
+            return 0;
 
     /* An erased header makes this page invisible until publication.
      * Its other sectors may contain an interrupted staging write. */
     if (!walk->source.read(walk->source.context, home, sector, sizeof(sector)))
-        return NULL;
+        return 0;
     for (i = 0; i < sizeof(sector); ++i)
         if (sector[i] != 0xff)
-            return NULL;
+            return 0;
+
+    page = calloc(1, sizeof(*page));
+    if (!page)
+        return 0;
+    page->home = home;
+    page->first_lsn = lsn;
+    page->used = append->page_data;
+    if (append->page)
+        append->page->next = page;
+    else
+        append->first = page;
+    append->page = page;
+    ++append->page_count;
+    return 1;
+}
+
+struct NTFSLogAppend *NTFSStartLogAppend(struct NTFSLogWalk *walk, const struct NTFSLogRecord *last,
+                                        uint64_t oldest)
+{
+    const struct NTFSLogRestart *r = &walk->restart;
+    uint64_t offset = NTFSLogOffset(last->next, r->sequence_bits);
+    uint64_t home = offset - offset % r->record_page, oldest_offset;
+    unsigned offset_bits = 64 - r->sequence_bits;
+    struct NTFSLogAppend *append;
+
+    if (!walk->limits || !walk->limits->append_pages || walk->repair || r->replay_floor || NTFSLogHasIncompleteTail(walk) ||
+        r->lsn > last->lsn || (r->lsn == last->lsn && r->last_record_bytes != last->bytes) ||
+        r->record_page != NTFS_LOG_APPEND_BYTES || walk->cached_source != walk->record_end_home ||
+        offset - home != r->page_data || oldest > last->lsn || r->oldest > last->lsn)
+        return NULL;
+
+    if (r->oldest && r->oldest < oldest)
+        oldest = r->oldest;
+    if (r->lsn && r->lsn < oldest)
+        oldest = r->lsn;
+    oldest_offset = NTFSLogOffset(oldest, r->sequence_bits);
+    if (oldest_offset < walk->first || oldest_offset >= r->size)
+        return NULL;
 
     append = calloc(1, sizeof(*append));
     if (!append)
         return NULL;
-    append->home = home;
-    append->first_lsn = last->next;
-    append->page_data = append->used = r->page_data;
+    append->oldest_page_lsn = ((oldest >> offset_bits) << offset_bits) |
+        ((oldest_offset - oldest_offset % r->record_page) / 8);
+    append->page_data = r->page_data;
     append->header_bytes = r->record_header;
     append->major = r->major;
     append->client = r->client;
     append->client_sequence = r->client_sequence;
+    if (!AddLogAppendPage(walk, append, home, last->next)) {
+        free(append);
+        return NULL;
+    }
     return append;
 }
 
 int NTFSFinishLogAppend(struct NTFSLogAppend *append)
 {
-    uint8_t *page = append->page, *encoded;
+    struct NTFSLogAppendPage *current = append->page;
+    uint8_t *page = current->data, *encoded;
 
-    if (!append->last || !(encoded = malloc(sizeof(append->page))))
+    if (current->used == append->page_data || !(encoded = malloc(sizeof(current->data))))
         return 0;
     memcpy(page, "RCRD", 4);
     NTFSPut16(page + 4, 40);
-    NTFSPut16(page + 6, sizeof(append->page) / NTFS_LOG_SECTOR_BYTES + 1);
+    NTFSPut16(page + 6, sizeof(current->data) / NTFS_LOG_SECTOR_BYTES + 1);
     NTFSPut64(page + 8, append->last);
     NTFSPut32(page + 16, LOG_PAGE_RECORD_END);
     NTFSPut16(page + 20, 1);
     NTFSPut16(page + 22, 1);
-    NTFSPut16(page + 24, append->used);
+    NTFSPut16(page + 24, current->used);
     NTFSPut64(page + 32, append->last);
     if (append->major == 2)
-        NTFSPut32(page + NTFS_LOG2_PAGE_FILE_OFFSET, append->home);
-    if (NTFSEncodeRecord(page, encoded, sizeof(append->page), "RCRD") != NTFS_RECORD_OK) {
+        NTFSPut32(page + NTFS_LOG2_PAGE_FILE_OFFSET, current->home);
+    if (NTFSEncodeRecord(page, encoded, sizeof(current->data), "RCRD") != NTFS_RECORD_OK) {
         free(encoded);
         return 0;
     }
-    memcpy(page, encoded, sizeof(append->page));
+    memcpy(page, encoded, sizeof(current->data));
     free(encoded);
     return 1;
+}
+
+int NTFSNextLogAppendPage(struct NTFSLogWalk *walk, struct NTFSLogAppend *append)
+{
+    const struct NTFSLogRestart *r = &walk->restart;
+    const uint64_t step = UINT64_C(1) << (64 - r->sequence_bits);
+    unsigned wraps = 0;
+    uint64_t home = NextPage(walk, append->page->home, &wraps);
+    uint64_t base = append->page->first_lsn & ~(step - 1), lsn;
+
+    if (wraps && base > UINT64_MAX - step)
+        return 0;
+    lsn = (base + wraps * step) | ((home + r->page_data) / 8);
+    return lsn > append->last && NTFSFinishLogAppend(append) && AddLogAppendPage(walk, append, home, lsn);
+}
+
+void NTFSFreeLogAppend(struct NTFSLogAppend *append)
+{
+    struct NTFSLogAppendPage *page;
+
+    if (!append)
+        return;
+    page = append->first;
+    while (page) {
+        struct NTFSLogAppendPage *next = page->next;
+
+        free(page);
+        page = next;
+    }
+    free(append);
 }
 
 static uint64_t IncompleteLSN(const struct NTFSLogWalk *walk)

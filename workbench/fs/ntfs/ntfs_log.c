@@ -140,6 +140,7 @@ int NTFSDecodeLogRestart(uint8_t *page, uint32_t bytes, uint64_t stream_bytes,
     if (NTFSGet16(entry + 16) == LOG_NO_CLIENT && NTFSGet16(entry + 18) == LOG_NO_CLIENT &&
         NTFSGet32(entry + 28) == 8 && !memcmp(entry + 32, "N\0T\0F\0S\0", 8)) {
         restart->ntfs_client = 1;
+        restart->oldest = NTFSGet64(entry);
         restart->checkpoint = NTFSGet64(entry + 8);
         restart->client_sequence = NTFSGet16(entry + 20);
     }

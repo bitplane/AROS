@@ -27,7 +27,7 @@ enum NTFSLogState {
 
 struct NTFSLogRestart {
     uint64_t lsn;
-    uint64_t checkpoint;
+    uint64_t checkpoint, oldest;
     uint64_t size;
     uint64_t replay_floor; /* nonzero when a pending restart lost its peer */
     uint32_t system_page;

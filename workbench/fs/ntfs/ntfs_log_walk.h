@@ -14,7 +14,7 @@ struct NTFSLogLimits {
     uint32_t transactions;
     uint32_t dirty_clusters;
     uint32_t undo_records;
-    uint32_t compensation_records;
+    uint32_t compensation_records, append_pages;
 };
 struct NTFSLogRecord {
     uint64_t lsn;
@@ -42,15 +42,23 @@ int NTFSReadLogRecord(struct NTFSLogWalk *, uint64_t, struct NTFSLogRecord *);
 int NTFSReadCachedLogRecord(struct NTFSLogWalk *, uint64_t, struct NTFSLogRecord *);
 
 #define NTFS_LOG_APPEND_BYTES 4096u
+struct NTFSLogAppendPage {
+    struct NTFSLogAppendPage *next;
+    uint64_t home, first_lsn;
+    unsigned used;
+    uint8_t data[NTFS_LOG_APPEND_BYTES];
+};
 struct NTFSLogAppend {
-    uint64_t home, first_lsn, last;
-    unsigned page_data, header_bytes, used, last_bytes;
+    struct NTFSLogAppendPage *first, *page;
+    uint64_t last, oldest_page_lsn;
+    unsigned page_data, header_bytes, page_count, last_bytes;
     unsigned major, client, client_sequence;
-    uint8_t page[NTFS_LOG_APPEND_BYTES];
 };
 
-struct NTFSLogAppend *NTFSStartLogAppend(struct NTFSLogWalk *, const struct NTFSLogRecord *);
+struct NTFSLogAppend *NTFSStartLogAppend(struct NTFSLogWalk *, const struct NTFSLogRecord *, uint64_t);
+int NTFSNextLogAppendPage(struct NTFSLogWalk *, struct NTFSLogAppend *);
 int NTFSFinishLogAppend(struct NTFSLogAppend *);
+void NTFSFreeLogAppend(struct NTFSLogAppend *);
 
 struct NTFSLogTailRepair {
     uint64_t authority;

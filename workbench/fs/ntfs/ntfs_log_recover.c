@@ -671,7 +671,7 @@ void NTFSFreeLogRecovery(struct NTFSLogReplay *replay)
     }
     free(replay->blocks);
     free(replay->tail);
-    free(replay->append);
+    NTFSFreeLogAppend(replay->append);
     free(replay);
 }
 
@@ -951,8 +951,9 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
         !EncodeUpdates(replay, limits != NULL))
         goto done;
     replay->newest_compensation = analysis.newest_compensation;
-    if (replay->append && replay->structural_undone != analysis.undo_records) {
-        free(replay->append);
+    if (replay->append && (replay->structural_undone != analysis.undo_records ||
+        replay->structural_undone > replay->structural_limit - replay->structural_count)) {
+        NTFSFreeLogAppend(replay->append);
         replay->append = NULL;
     }
     view = (struct RecoveryView){ &io->volume, replay };
@@ -1033,7 +1034,8 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
         .transactions = 256,
         .dirty_clusters = 16384,
         .undo_records = 8192,
-        .compensation_records = io->write && io->flush ? 8192 : 0
+        .compensation_records = io->write && io->flush ? 8192 : 0,
+        .append_pages = 32
     };
     struct MountReads reads = { .io = io, .bytes_left = 32u * 1024 * 1024, .calls_left = 8192 };
     struct NTFSImageIO bounded = {
@@ -1059,11 +1061,22 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
         struct NTFSLogHomeSector *homes = NULL;
         struct NTFSLogNameCollation *collation = NULL;
         unsigned count = 0;
-        int closed = image &&
-            PrepareRecoveryHomes(image, replay, &overlay, &updated, &collation, &homes, &count) ?
-            NTFSLogImageCloseMountRecovery(image, replay->newest, replay->newest_bytes, homes, count,
-                                          replay->tail, replay->append, replay->newest_compensation) : 0;
+        int closed = 0;
 
+        if (image && PrepareRecoveryHomes(image, replay, &overlay, &updated, &collation, &homes, &count)) {
+            const struct NTFSLogAppend *append = replay->append;
+
+            if (append) {
+                /* A retry visits the new pages during analysis and redo.
+                 * Each published CLR replaces one undo read in both passes. */
+                unsigned reads_needed = 2 * (append->page_count + 1);
+
+                if (reads.calls_left < reads_needed || reads.bytes_left < reads_needed * NTFS_LOG_APPEND_BYTES)
+                    append = NULL;
+            }
+            closed = NTFSLogImageCloseMountRecovery(image, replay->newest, replay->newest_bytes, homes, count,
+                                                    replay->tail, append, replay->newest_compensation);
+        }
         free(homes);
         free(collation);
         NTFSCloseLogImage(updated);
@@ -1082,7 +1095,7 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
 
         free(replay->tail);
         replay->tail = NULL;
-        free(replay->append);
+        NTFSFreeLogAppend(replay->append);
         replay->append = NULL;
         for (i = 0; i < replay->blocks_count; ++i) {
             struct Block *block = replay->blocks[i];

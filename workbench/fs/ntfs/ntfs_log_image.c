@@ -1661,6 +1661,25 @@ static int PublishLogTailRepair(const struct NTFSLogImage *image, const struct N
         NTFSLogImageFlush(image);
 }
 
+static int PublishLogAppend(const struct NTFSLogImage *image, const struct NTFSLogAppend *append)
+{
+    const struct NTFSLogAppendPage *page;
+    unsigned at;
+
+    for (page = append->first; page; page = page->next) {
+        /* Each erased header stays invisible until the preceding page
+         * and this page's body have reached the disk. */
+        for (at = NTFS_LOG_SECTOR_BYTES; at < sizeof(page->data); at += NTFS_LOG_SECTOR_BYTES)
+            if (!WriteStream(image, &image->log, page->home + at, page->data + at, NTFS_LOG_SECTOR_BYTES))
+                return 0;
+        if (!NTFSLogImageFlush(image) ||
+            !WriteStream(image, &image->log, page->home, page->data, NTFS_LOG_SECTOR_BYTES) ||
+            !NTFSLogImageFlush(image))
+            return 0;
+    }
+    return 1;
+}
+
 int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t newest, uint32_t newest_bytes,
                                   const struct NTFSLogHomeSector *homes, unsigned count,
                                   const struct NTFSLogTailRepair *repair, const struct NTFSLogAppend *append,
@@ -1689,17 +1708,8 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
      * Both can be replayed until every home write has been flushed. */
     if (!NTFSLogImageFlush(image))
         return -1;
-    if (append) {
-        /* The erased header keeps staging invisible. Publish it only
-         * after every other sector is durable. */
-        for (i = NTFS_LOG_SECTOR_BYTES; i < sizeof(append->page); i += NTFS_LOG_SECTOR_BYTES)
-            if (!WriteStream(image, &image->log, append->home + i, append->page + i, NTFS_LOG_SECTOR_BYTES))
-                return -1;
-        if (!NTFSLogImageFlush(image) ||
-            !WriteStream(image, &image->log, append->home, append->page, NTFS_LOG_SECTOR_BYTES) ||
-            !NTFSLogImageFlush(image))
-            return -1;
-    }
+    if (append && !PublishLogAppend(image, append))
+        return -1;
     /* On retry a durable compensation page may already be present
      * with an older restart. Advance it before publishing homes. */
     if (advance && (!WriteStream(image, &image->log, peer, pending, sizeof(pending)) || !NTFSLogImageFlush(image)))
