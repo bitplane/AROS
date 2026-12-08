@@ -20,6 +20,8 @@
 #define VOLUME_FILE_RECORD 3u
 #define ROOT_FILE_RECORD 5u
 #define BITMAP_FILE_RECORD 6u
+#define UPCASE_FILE_RECORD 10u
+#define FILE_NAME_BYTES 66u
 #define MOUNT_ROOT_INDEX_PAGES 512u
 #define LOG_INDEX_BYTES 4096u
 #define ATTRIBUTE_LIST 0x20u
@@ -889,15 +891,22 @@ static int HasFilenameIndexName(const uint8_t *attr, unsigned bytes)
         sizeof(name) <= bytes - at && !memcmp(attr + at, name, sizeof(name));
 }
 
-static int CheckMountRoot(const struct NTFSLogImage *image)
+static int CheckMountRoot(const struct NTFSLogImage *image, const uint8_t *saved)
 {
     uint8_t record[FILE_RECORD_BYTES], *value = NULL, *allocation = NULL;
     unsigned first, used, pos, size, bytes = 0, allocation_bytes = 0, i;
     struct MountRootIndex *index;
     int ok = 0;
 
-    if (!ReadSystemRecord(image, ROOT_FILE_RECORD, record, &first, &used))
+    if (saved) {
+        memcpy(record, saved, sizeof(record));
+        if (NTFSDecodeRecord(record, sizeof(record), "FILE") != NTFS_RECORD_OK ||
+            !FileBounds(record, &first, &used) ||
+            NTFSGet16(record + 22) != (NTFS_RECORD_IN_USE | NTFS_RECORD_DIRECTORY) || NTFSGet64(record + 32))
+            return 0;
+    } else if (!ReadSystemRecord(image, ROOT_FILE_RECORD, record, &first, &used)) {
         return 0;
+    }
     index = malloc(sizeof(*index));
     if (!index)
         return 0;
@@ -950,11 +959,11 @@ done:
     return ok;
 }
 
-static int CheckMountVolume(const struct NTFSLogImage *image, unsigned allowed_flags)
+static int CheckMountVolume(const struct NTFSLogImage *image, unsigned allowed_flags, const uint8_t *saved_root)
 {
     uint8_t record[FILE_RECORD_BYTES];
     unsigned first, used;
-    int root = CheckMountRoot(image);
+    int root = CheckMountRoot(image, saved_root);
 
     if (root <= 0)
         return root;
@@ -965,12 +974,12 @@ static int CheckMountVolume(const struct NTFSLogImage *image, unsigned allowed_f
 
 int NTFSLogImageCheckMount(const struct NTFSLogImage *image)
 {
-    return CheckMountVolume(image, NTFS_FLAG_ALLOWED);
+    return CheckMountVolume(image, NTFS_FLAG_ALLOWED, NULL);
 }
 
-int NTFSLogImageCheckWritableMount(const struct NTFSLogImage *image)
+int NTFSLogImageCheckWritableMount(const struct NTFSLogImage *image, const uint8_t *saved_root)
 {
-    return CheckMountVolume(image, 0);
+    return CheckMountVolume(image, 0, saved_root);
 }
 
 int NTFSLogImageCheckRecovery(const struct NTFSLogImage *image)
@@ -1228,14 +1237,12 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *image, struct NTFSResid
     return 1;
 }
 
-/* Resize the data and both size copies for a file with one name in a
- * resident directory index. The parent key stays in its original position. */
-static const uint8_t *ResizeFileName(const uint8_t *record, unsigned *bytes)
+static const uint8_t *SingleFileName(const uint8_t *record, unsigned *bytes, unsigned *attribute)
 {
     unsigned first, used, pos, size;
     const uint8_t *name = NULL;
 
-    if (!FileBounds(record, &first, &used) || NTFSGet16(record + 4) < 48)
+    if (!FileBounds(record, &first, &used))
         return NULL;
     for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
         const uint8_t *attr = record + pos;
@@ -1246,23 +1253,26 @@ static const uint8_t *ResizeFileName(const uint8_t *record, unsigned *bytes)
             if (name || attr[9] || NTFSGet16(attr + 12))
                 return NULL;
             name = ResidentValue(attr, size, bytes);
-            if (!name || *bytes < 66 || 66u + 2u * name[64] != *bytes || !name[64] || name[65] > 3)
+            if (!name || *bytes < FILE_NAME_BYTES || FILE_NAME_BYTES + 2u * name[64] != *bytes ||
+                !name[64] || name[65] > 3)
                 return NULL;
+            if (attribute)
+                *attribute = pos;
         }
     }
-    return name;
+    return used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX ? name : NULL;
 }
 
-struct ResizeIndexKey {
+struct ResidentIndexKey {
     const uint8_t *name;
     uint64_t reference;
     unsigned name_bytes;
     uint8_t *key;
 };
 
-static int FindResizeKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+static int FindResidentKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
 {
-    struct ResizeIndexKey *match = context;
+    struct ResidentIndexKey *match = context;
 
     if (child)
         return 0;
@@ -1276,41 +1286,59 @@ static int FindResizeKey(void *context, const uint8_t *key, unsigned bytes, cons
     return 1;
 }
 
-static uint8_t *ResizeParentKey(uint8_t *parent, const uint8_t *name, unsigned name_bytes,
-                                 uint64_t reference)
+static int FileRecordNumberMatches(const uint8_t *file, uint64_t number)
 {
-    struct ResizeIndexKey match = { .name = name, .reference = reference, .name_bytes = name_bytes };
-    uint64_t parent_ref = NTFSGet64(name);
-    unsigned fixups = NTFSGet16(parent + 4);
-    unsigned first, used, pos, size, root_bytes = 0;
-    const uint8_t *root = NULL;
+    unsigned fixups = NTFSGet16(file + 4);
 
     /* The older header has no record number before the fixup array. */
-    if (!FileBounds(parent, &first, &used) ||
-        (fixups != 42 && (fixups < 48 || NTFSGet32(parent + 44) != (parent_ref & NTFS_REFERENCE_RECORD))) ||
-        NTFSGet16(parent + 22) != (NTFS_RECORD_IN_USE | NTFS_RECORD_DIRECTORY) ||
-        NTFSGet16(parent + 16) != (parent_ref >> 48) || NTFSGet64(parent + 32))
+    return fixups == 42 || (fixups >= 48 && NTFSGet32(file + 44) == number);
+}
+
+static int DirectoryRecordMatches(const uint8_t *record, uint64_t reference, unsigned *first, unsigned *used)
+{
+    return FileBounds(record, first, used) &&
+        FileRecordNumberMatches(record, reference & NTFS_REFERENCE_RECORD) &&
+        NTFSGet16(record + 22) == (NTFS_RECORD_IN_USE | NTFS_RECORD_DIRECTORY) &&
+        NTFSGet16(record + 16) == (reference >> 48) && !NTFSGet64(record + 32);
+}
+
+static uint8_t *ResidentDirectoryIndex(uint8_t *parent, uint64_t reference)
+{
+    unsigned first, used, pos, size;
+    uint8_t *index = NULL;
+
+    if (!DirectoryRecordMatches(parent, reference, &first, &used))
         return NULL;
     for (pos = first; (size = AttributeSize(parent + pos, used - pos)) != 0; pos += size) {
-        const uint8_t *attr = parent + pos;
-        uint32_t type = NTFSGet32(attr);
+        uint8_t *attr = parent + pos;
+        uint32_t type = NTFSGet32(attr), root_bytes;
+        const uint8_t *root;
 
         if (type == ATTRIBUTE_LIST || type == ATTRIBUTE_INDEX_ALLOCATION)
             return NULL;
         if (type != ATTRIBUTE_INDEX_ROOT || !HasFilenameIndexName(attr, size))
             continue;
-        if (root || NTFSGet16(attr + 12) ||
+        if (index || NTFSGet16(attr + 12) ||
             !(root = ResidentValue(attr, size, &root_bytes)) || root_bytes < 32 ||
-            NTFSGet32(root) != ATTRIBUTE_NAME || NTFSGet32(root + 4) != 1)
+            NTFSGet32(root) != ATTRIBUTE_NAME || NTFSGet32(root + 4) != 1 || root[28])
             return NULL;
+        index = attr;
     }
-    if (!root || used - pos < 4 || NTFSGet32(parent + pos) != UINT32_MAX ||
-        !NTFSLogVisitIndexKeys((uint8_t *)root, root_bytes, 1, FindResizeKey, &match))
+    return used - pos >= 4 && NTFSGet32(parent + pos) == UINT32_MAX ? index : NULL;
+}
+
+static uint8_t *FindDirectoryKey(uint8_t *index, const uint8_t *name, unsigned bytes,
+                                 uint64_t reference)
+{
+    struct ResidentIndexKey match = { .name = name, .reference = reference, .name_bytes = bytes };
+
+    if (!NTFSLogVisitIndexKeys(index + NTFSGet16(index + 20), NTFSGet32(index + 16), 1,
+                              FindResidentKey, &match))
         return NULL;
     return match.key;
 }
 
-int NTFSLogImageLoadResize(const struct NTFSLogImage *image, struct NTFSResidentResize *resize, uint64_t id)
+int NTFSLogImageLoadFileAndParent(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *resize, uint64_t id)
 {
     const uint8_t *name;
     unsigned first, used, name_bytes;
@@ -1318,11 +1346,11 @@ int NTFSLogImageLoadResize(const struct NTFSLogImage *image, struct NTFSResident
     return id >= 16 && id <= UINT32_MAX &&
         ReadStream(image, &image->mft, id * FILE_RECORD_BYTES, resize->before[0], FILE_RECORD_BYTES) &&
         NTFSDecodeRecord(resize->before[0], FILE_RECORD_BYTES, "FILE") == NTFS_RECORD_OK &&
-        (name = ResizeFileName(resize->before[0], &name_bytes)) &&
+        (name = SingleFileName(resize->before[0], &name_bytes, NULL)) &&
         ReadFileRecord(image, NTFSGet64(name), resize->before[1], &first, &used);
 }
 
-int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSResidentResize *resize, unsigned size)
+int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *resize, unsigned size)
 {
     struct NTFSResidentWrite *file = &resize->changes[0], *directory = &resize->changes[1];
     uint8_t *record = resize->after[0], *parent = resize->after[1], *key;
@@ -1331,9 +1359,9 @@ int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSResident
     unsigned name_bytes, pos, first, used;
     struct NTFSLogPatch patch;
 
-    if (size > FILE_RECORD_BYTES ||
+    if (size > FILE_RECORD_BYTES || NTFSGet16(resize->before[0] + 4) < 48 ||
         !NTFSLogImageDescribeResident(image, file, resize->before[0], id) ||
-        !(name = ResizeFileName(resize->before[0], &name_bytes)))
+        !(name = SingleFileName(resize->before[0], &name_bytes, NULL)))
         return 0;
     parent_id = NTFSGet64(name) & NTFS_REFERENCE_RECORD;
     if (parent_id < ROOT_FILE_RECORD || parent_id > UINT32_MAX || parent_id == id ||
@@ -1342,8 +1370,8 @@ int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSResident
     reference = id | ((uint64_t)NTFSGet16(resize->before[0] + 16) << 48);
     memcpy(record, resize->before[0], FILE_RECORD_BYTES);
     memcpy(parent, resize->before[1], FILE_RECORD_BYTES);
-    key = ResizeParentKey(parent, name, name_bytes, reference);
-    if (!key || !FileBounds(record, &first, &used))
+    key = ResidentDirectoryIndex(parent, NTFSGet64(name));
+    if (!key || !(key = FindDirectoryKey(key, name, name_bytes, reference)) || !FileBounds(record, &first, &used))
         return 0;
     for (pos = first; pos < file->value_offset; pos += NTFSGet32(record + pos + 4))
         if (NTFSGet32(record + pos) == ATTRIBUTE_DATA && !record[pos + 9])
@@ -1377,6 +1405,312 @@ int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSResident
     file->after_record = record;
     directory->after_record = parent;
     return 1;
+}
+
+static int ValidRenameName(const uint8_t *name, unsigned units)
+{
+    unsigned i;
+    uint16_t unit = 0;
+
+    if (!units || units > 255)
+        return 0;
+    for (i = 0; i < units; ++i) {
+        unit = NTFSGet16(name + 2 * i);
+        if (unit < 32 || unit == 127 || unit >= 0xfffe ||
+            (unit < 128 && strchr("<>:\"/\\|?*", unit)))
+            return 0;
+        if (unit >= 0xd800 && unit <= 0xdfff) {
+            if (unit >= 0xdc00 || ++i == units)
+                return 0;
+            unit = NTFSGet16(name + 2 * i);
+            if (unit < 0xdc00 || unit > 0xdfff)
+                return 0;
+        }
+    }
+    return unit != ' ' && unit != '.';
+}
+
+/* Reconstruct the requested name from the redo record. All other bytes,
+ * including the directory updates, must match the independent plan. */
+int NTFSLogImageRenameTarget(const uint8_t *before, const uint8_t *after, struct NTFSNativeName *target,
+                             unsigned *count)
+{
+    unsigned old_bytes, new_bytes;
+    const uint8_t *old = SingleFileName(before, &old_bytes, NULL);
+    const uint8_t *name = SingleFileName(after, &new_bytes, NULL);
+
+    if (!old || !name || name[65] != 1 ||
+        (NTFSGet64(old) == NTFSGet64(name) && old_bytes == new_bytes &&
+         !memcmp(old + FILE_NAME_BYTES, name + FILE_NAME_BYTES, new_bytes - FILE_NAME_BYTES)))
+        return 0;
+    *target = (struct NTFSNativeName){ NTFSGet64(name), name + FILE_NAME_BYTES, name[64] };
+    *count = NTFSGet64(old) == target->parent ? 2 : 3;
+    return 1;
+}
+
+static int UserDirectoryNumber(uint64_t number)
+{
+    return number == ROOT_FILE_RECORD || (number >= 16 && number <= UINT32_MAX);
+}
+
+int NTFSLogImageLoadRenameParent(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                 uint64_t parent, uint64_t *reference)
+{
+    unsigned bytes, first, used;
+    const uint8_t *name = SingleFileName(edit->before[0], &bytes, NULL);
+
+    if (!name || !UserDirectoryNumber(parent))
+        return 0;
+    if ((NTFSGet64(name) & NTFS_REFERENCE_RECORD) == parent) {
+        *reference = NTFSGet64(name);
+        return 1;
+    }
+    if (!ReadSystemRecord(image, parent, edit->before[2], &first, &used))
+        return 0;
+    *reference = parent | (uint64_t)NTFSGet16(edit->before[2] + 16) << 48;
+    return 1;
+}
+
+struct RenameIndexScan {
+    const struct NTFSLogImage *image;
+    const struct NTFSNativeName *name;
+    uint64_t reference;
+    struct DataStream upcase;
+    uint8_t sector[BOOT_SECTOR_BYTES];
+    uint32_t offset;
+    const uint8_t *insert;
+    unsigned ordinal;
+    int conflict;
+};
+
+static int ReadRenameUpcase(struct RenameIndexScan *scan, uint16_t *unit)
+{
+    uint32_t at = 2u * *unit, aligned = at & ~(BOOT_SECTOR_BYTES - 1);
+
+    if (aligned != scan->offset) {
+        if (!ReadStream(scan->image, &scan->upcase, aligned, scan->sector, sizeof(scan->sector)))
+            return 0;
+        scan->offset = aligned;
+    }
+    *unit = NTFSGet16(scan->sector + at - aligned);
+    return 1;
+}
+
+static int FindRenamePosition(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    struct RenameIndexScan *scan = context;
+    int order;
+    unsigned i;
+
+    if (child)
+        return 0;
+    if (!bytes) {
+        if (!scan->insert)
+            scan->insert = key - 16;
+        return 1;
+    }
+    if (bytes < FILE_NAME_BYTES || bytes != FILE_NAME_BYTES + 2u * key[64] || !key[64] || key[65] > 3 ||
+        NTFSGet64(key) != scan->name->parent || NTFSGet64(key - 16) == scan->reference)
+        return 0;
+    order = (int)scan->name->units - key[64];
+    for (i = 0; i < scan->name->units && i < key[64]; ++i) {
+        uint16_t a = NTFSGet16(scan->name->text + 2 * i), b = NTFSGet16(key + FILE_NAME_BYTES + 2 * i);
+
+        if (a != b) {
+            if (!ReadRenameUpcase(scan, &a) || !ReadRenameUpcase(scan, &b))
+                return 0;
+            if (a != b) {
+                order = (int)a - b;
+                break;
+            }
+        }
+    }
+    if (!order) {
+        scan->conflict = 1;
+        return 0;
+    }
+    if (!scan->insert) {
+        if (order < 0)
+            scan->insert = key - 16;
+        else if (key[65] != 2)
+            ++scan->ordinal;
+    } else if (order > 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static int RenameableRecord(const uint8_t *record, uint64_t id)
+{
+    unsigned first, used, pos, size;
+    int valid = 0;
+
+    unsigned flags = NTFSGet16(record + 22);
+
+    if (id < 16 || id > UINT32_MAX || !FileBounds(record, &first, &used) ||
+        (flags & ~NTFS_RECORD_DIRECTORY) != NTFS_RECORD_IN_USE ||
+        NTFSGet16(record + 18) != 1 || !FileRecordNumberMatches(record, id) || NTFSGet64(record + 32))
+        return 0;
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr), bytes;
+
+        if (type == 0xc0) /* $REPARSE_POINT */
+            return 0;
+        if (type == 0x10) { /* $STANDARD_INFORMATION */
+            const uint8_t *info = ResidentValue(attr, size, &bytes);
+
+            if (valid || !info || bytes < 36 || NTFSGet32(info + 32) & 0x7c044u)
+                return 0;
+            valid = 1;
+        }
+    }
+    return valid;
+}
+
+static enum NTFSNativeRename CheckNativeMove(const struct NTFSLogImage *image, const struct NTFSNativeFileEdit *edit,
+                                            uint64_t id, uint64_t from, uint64_t target)
+{
+    uint8_t storage[FILE_RECORD_BYTES];
+    uint64_t remaining = image->mft.size / FILE_RECORD_BYTES, parent = target;
+
+    while (remaining--) {
+        uint64_t number = parent & NTFS_REFERENCE_RECORD;
+        const uint8_t *record, *name;
+        unsigned first, used, bytes;
+
+        if (number == id)
+            return NTFS_NATIVE_RENAME_LOOP;
+        if (!UserDirectoryNumber(number))
+            break;
+        if (parent == target) {
+            record = edit->before[2];
+        } else if (parent == from) {
+            record = edit->before[1];
+        } else {
+            if (!ReadFileRecord(image, parent, storage, &first, &used))
+                break;
+            record = storage;
+        }
+        if (!DirectoryRecordMatches(record, parent, &first, &used))
+            break;
+        if (number == ROOT_FILE_RECORD)
+            return NTFS_NATIVE_RENAME_COMPLETE;
+        name = SingleFileName(record, &bytes, NULL);
+        if (!name)
+            break;
+        parent = NTFSGet64(name);
+    }
+    return NTFS_NATIVE_RENAME_UNSUPPORTED;
+}
+
+enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                             uint64_t id, const struct NTFSNativeName *name, unsigned *count,
+                                             unsigned *ordinal)
+{
+    uint8_t *file = edit->after[0], *parent = edit->after[1], *destination;
+    uint8_t *source_index, *target_index, *old_key, *fname;
+    uint8_t entry[16 + ((FILE_NAME_BYTES + 2 * 255 + 7) & ~7u)] = {0};
+    uint8_t upcase[FILE_RECORD_BYTES];
+    const uint8_t *old;
+    uint64_t old_parent, reference;
+    unsigned bytes, name_at, value, entry_bytes, to, i;
+    struct RenameIndexScan *scan = NULL;
+    struct NTFSLogPatch patch;
+    enum NTFSNativeRename result = NTFS_NATIVE_RENAME_UNSUPPORTED;
+
+    if (!ValidRenameName(name->text, name->units) ||
+        !RenameableRecord(edit->before[0], id) ||
+        !(old = SingleFileName(edit->before[0], &bytes, &name_at)) || old[65] == 2)
+        return result;
+    old_parent = NTFSGet64(old);
+    to = old_parent == name->parent ? 1 : 2;
+    if (to == 1 && bytes == FILE_NAME_BYTES + 2u * name->units &&
+        !memcmp(old + FILE_NAME_BYTES, name->text, 2 * name->units))
+        return NTFS_NATIVE_RENAME_UNCHANGED;
+    if (!UserDirectoryNumber(old_parent & NTFS_REFERENCE_RECORD) ||
+        !UserDirectoryNumber(name->parent & NTFS_REFERENCE_RECORD) ||
+        (old_parent & NTFS_REFERENCE_RECORD) == id)
+        return result;
+    if (to == 2 && (NTFSGet16(edit->before[0] + 22) & NTFS_RECORD_DIRECTORY)) {
+        enum NTFSNativeRename checked = CheckNativeMove(image, edit, id, old_parent, name->parent);
+
+        if (checked != NTFS_NATIVE_RENAME_COMPLETE)
+            return checked;
+    }
+    reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
+    destination = edit->after[to];
+    memcpy(file, edit->before[0], FILE_RECORD_BYTES);
+    memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
+    if (to == 2)
+        memcpy(destination, edit->before[2], FILE_RECORD_BYTES);
+    source_index = ResidentDirectoryIndex(parent, old_parent);
+    target_index = ResidentDirectoryIndex(destination, name->parent);
+    if (!source_index || !target_index || !(old_key = FindDirectoryKey(source_index, old, bytes, reference)))
+        return result;
+
+    patch = (struct NTFSLogPatch){
+        .operation = NTFS_LOG_DELETE_ROOT_ENTRY, .record_offset = source_index - parent,
+        .attribute_offset = old_key - 16 - source_index
+    };
+    if (!NTFSLogPatchFile(parent, FILE_RECORD_BYTES, &patch))
+        return result;
+    scan = calloc(1, sizeof(*scan));
+    if (!scan)
+        goto done;
+    scan->image = image;
+    scan->name = name;
+    scan->reference = reference;
+    scan->offset = UINT32_MAX;
+    if (!ReadStream(image, &image->mft, UPCASE_FILE_RECORD * FILE_RECORD_BYTES, upcase, sizeof(upcase)) ||
+        !FindData(upcase, image, &scan->upcase) || scan->upcase.size != 2u * 65536 ||
+        !NTFSLogVisitIndexKeys(target_index + NTFSGet16(target_index + 20), NTFSGet32(target_index + 16), 1,
+                              FindRenamePosition, scan)) {
+        if (scan->conflict)
+            result = NTFS_NATIVE_RENAME_EXISTS;
+        goto done;
+    }
+
+    fname = entry + 16;
+    memcpy(fname, old, FILE_NAME_BYTES);
+    NTFSPut64(fname, name->parent);
+    fname[64] = name->units;
+    fname[65] = 1; /* The new spelling need not be a DOS 8.3 name. */
+    memcpy(fname + FILE_NAME_BYTES, name->text, 2 * name->units);
+    entry_bytes = FILE_NAME_BYTES + 2u * name->units;
+    NTFSPut64(entry, reference);
+    NTFSPut16(entry + 8, (16 + entry_bytes + 7u) & ~7u);
+    NTFSPut16(entry + 10, entry_bytes);
+    value = NTFSGet16(file + name_at + 20);
+    patch = (struct NTFSLogPatch){
+        .operation = NTFS_LOG_UPDATE_RESIDENT, .record_offset = name_at,
+        .attribute_offset = value, .data = fname, .bytes = entry_bytes, .replaced = bytes
+    };
+    if (!NTFSLogPatchFile(file, FILE_RECORD_BYTES, &patch)) {
+        result = NTFS_NATIVE_RENAME_NO_SPACE;
+        goto done;
+    }
+    memset(file + name_at + value + entry_bytes, 0, (8u - ((value + entry_bytes) & 7u)) & 7u);
+    patch = (struct NTFSLogPatch){
+        .operation = NTFS_LOG_INSERT_ROOT_ENTRY, .record_offset = target_index - destination,
+        .attribute_offset = scan->insert - target_index, .data = entry, .bytes = NTFSGet16(entry + 8)
+    };
+    if (!NTFSLogPatchFile(destination, FILE_RECORD_BYTES, &patch)) {
+        result = NTFS_NATIVE_RENAME_NO_SPACE;
+        goto done;
+    }
+    if (!DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
+        !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], old_parent & NTFS_REFERENCE_RECORD) ||
+        (to == 2 && !DescribeLogFileRecord(image, &edit->changes[2], edit->before[2], name->parent & NTFS_REFERENCE_RECORD)))
+        goto done;
+    *count = to + 1;
+    *ordinal = scan->ordinal;
+    for (i = 0; i < *count; ++i)
+        edit->changes[i].after_record = edit->after[i];
+    result = NTFS_NATIVE_RENAME_COMPLETE;
+done:
+    free(scan);
+    return result;
 }
 
 /* A staged image starts a new sequence. Remove inactive pages from

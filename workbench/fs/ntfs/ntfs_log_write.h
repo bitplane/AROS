@@ -14,6 +14,7 @@
 #define NTFS_STAGE_MAX_WRITES 256u
 #define NTFS_NATIVE_FILE_BYTES 1024u
 #define NTFS_RESIZE_RECORDS 2u
+#define NTFS_NATIVE_RECORDS 3u
 
 struct NTFSStagedWrite {
     uint64_t record;
@@ -27,10 +28,10 @@ struct NTFSResidentWrite {
     const uint8_t *before_record, *after, *after_record;
 };
 
-struct NTFSResidentResize {
-    struct NTFSResidentWrite changes[NTFS_RESIZE_RECORDS];
-    uint8_t before[NTFS_RESIZE_RECORDS][NTFS_NATIVE_FILE_BYTES];
-    uint8_t after[NTFS_RESIZE_RECORDS][NTFS_NATIVE_FILE_BYTES];
+struct NTFSNativeFileEdit {
+    struct NTFSResidentWrite changes[NTFS_NATIVE_RECORDS];
+    uint8_t before[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
+    uint8_t after[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
 };
 
 struct NTFSNativeIO {
@@ -38,11 +39,33 @@ struct NTFSNativeIO {
     int (*read_log)(void *, uint64_t, void *, uint32_t);
 };
 
+enum NTFSNativeRename {
+    NTFS_NATIVE_RENAME_UNSUPPORTED,
+    NTFS_NATIVE_RENAME_COMPLETE,
+    NTFS_NATIVE_RENAME_UNCHANGED,
+    NTFS_NATIVE_RENAME_EXISTS,
+    NTFS_NATIVE_RENAME_NO_SPACE,
+    NTFS_NATIVE_RENAME_LOOP,
+    NTFS_NATIVE_RENAME_STALE
+};
+
+struct NTFSNativeName {
+    uint64_t parent;
+    const uint8_t *text;
+    unsigned units;
+};
+
 struct NTFSLogImage *NTFSOpenNativeLogImage(const struct NTFSNativeIO *);
 int NTFSCommitResidentResize(const struct NTFSNativeIO *, uint64_t, uint16_t,
                               unsigned, unsigned, const uint8_t *, uint8_t *);
-int NTFSLogImageLoadResize(const struct NTFSLogImage *, struct NTFSResidentResize *, uint64_t);
-int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSResidentResize *, unsigned);
+int NTFSLogImageLoadFileAndParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t);
+int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, unsigned);
+enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t,
+                                       const uint8_t *, unsigned, unsigned *);
+enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                             uint64_t, const struct NTFSNativeName *, unsigned *, unsigned *);
+int NTFSLogImageRenameTarget(const uint8_t *, const uint8_t *, struct NTFSNativeName *, unsigned *);
+int NTFSLogImageLoadRenameParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, uint64_t *);
 int NTFSCommitResidentWrite(const struct NTFSNativeIO *, uint64_t, uint16_t,
                              unsigned, const uint8_t *, unsigned, uint8_t *);
 int NTFSStageResidentWrites(const struct NTFSImageIO *, const struct NTFSStagedWrite *, unsigned);

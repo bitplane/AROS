@@ -597,22 +597,42 @@ static int FlushForNativeWrite(void *context)
     return FlushJournalDevice(write->volume);
 }
 
-static LONG UpdateNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data,
-                                     ULONG bytes, BOOL resize)
+static struct NTFSNativeIO NativeWriteIO(struct FSData *volume, struct NativeWrite *write)
 {
-    struct FSData *volume = mft->data;
-    struct NativeWrite write = {
+    *write = (struct NativeWrite){
         .volume = volume, .metadata_left = NATIVE_METADATA_READ_BYTES,
         .log_left = NATIVE_LOG_READ_BYTES, .calls_left = 8192
     };
-    const struct NTFSNativeIO io = {
+    return (struct NTFSNativeIO){
         .image = {
-            .volume = { &write, (volume->total_sectors + 1) << SECTORSIZE_SHIFT, ReadForNativeWrite },
+            .volume = { write, (volume->total_sectors + 1) << SECTORSIZE_SHIFT, ReadForNativeWrite },
             .write = WriteForNativeWrite,
             .flush = FlushForNativeWrite
         },
         .read_log = ReadForNativeLog
     };
+}
+
+static LONG NativeWriteError(const struct NativeWrite *write)
+{
+    struct FSData *volume = write->volume;
+
+    if (write->attempted) {
+        /* Media may contain a published commit or a partial home write.
+         * A remount has to recover it before any further access. */
+        volume->overwrite = FALSE;
+        volume->journal_failed = TRUE;
+        return ERROR_UNKNOWN;
+    }
+    return CheckWriteMedia(volume) ? ERROR_NOT_IMPLEMENTED : ERROR_DEVICE_NOT_MOUNTED;
+}
+
+static LONG UpdateNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data,
+                                     ULONG bytes, BOOL resize)
+{
+    struct FSData *volume = mft->data;
+    struct NativeWrite write;
+    const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
     UBYTE committed[NTFS_NATIVE_FILE_BYTES];
     UQUAD size;
     int ok;
@@ -635,14 +655,7 @@ static LONG UpdateNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, con
             mft->size = size;
         return 0;
     }
-    if (write.attempted) {
-        /* Media may contain a published commit or a partial home write.
-         * A remount has to recover it before any further access. */
-        volume->overwrite = FALSE;
-        volume->journal_failed = TRUE;
-        return ERROR_UNKNOWN;
-    }
-    return CheckWriteMedia(volume) ? ERROR_NOT_IMPLEMENTED : ERROR_DEVICE_NOT_MOUNTED;
+    return NativeWriteError(&write);
 }
 
 LONG WriteNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data, ULONG bytes)
@@ -653,6 +666,35 @@ LONG WriteNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
 LONG ResizeNativeResidentData(struct NTFSMFTEntry *mft, UQUAD size)
 {
     return UpdateNativeResidentData(mft, size, NULL, 0, TRUE);
+}
+
+LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE *name, ULONG units,
+                           unsigned *ordinal, BOOL *changed)
+{
+    struct FSData *volume = mft->data;
+    struct NativeWrite write;
+    const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
+    enum NTFSNativeRename result;
+
+    if (volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
+        return ERROR_NOT_IMPLEMENTED;
+    if (!CheckWriteMedia(volume))
+        return ERROR_DEVICE_NOT_MOUNTED;
+    result = NTFSCommitRename(&io, mft->mftrec_no, mft->indexed_sequence, parent, name, units, ordinal);
+    if ((result == NTFS_NATIVE_RENAME_COMPLETE || result == NTFS_NATIVE_RENAME_UNCHANGED) &&
+        CheckWriteMedia(volume)) {
+        *changed = result == NTFS_NATIVE_RENAME_COMPLETE;
+        return 0;
+    }
+    if (result == NTFS_NATIVE_RENAME_EXISTS)
+        return ERROR_OBJECT_EXISTS;
+    if (result == NTFS_NATIVE_RENAME_NO_SPACE)
+        return ERROR_DISK_FULL;
+    if (result == NTFS_NATIVE_RENAME_LOOP)
+        return ERROR_OBJECT_IN_USE;
+    if (result == NTFS_NATIVE_RENAME_STALE)
+        return ERROR_DEVICE_NOT_MOUNTED;
+    return NativeWriteError(&write);
 }
 
 LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULONG initial_change)
@@ -670,18 +712,8 @@ LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULON
     if (!SameWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
     if (volume->native_logging && volume->overwrite) {
-        struct NativeWrite write = {
-            .volume = volume, .metadata_left = NATIVE_METADATA_READ_BYTES,
-            .log_left = NATIVE_LOG_READ_BYTES, .calls_left = 8192
-        };
-        const struct NTFSNativeIO writable = {
-            .image = {
-                .volume = { &write, io.volume.size, ReadForNativeWrite },
-                .write = WriteForNativeWrite,
-                .flush = FlushForNativeWrite
-            },
-            .read_log = ReadForNativeLog
-        };
+        struct NativeWrite write;
+        const struct NTFSNativeIO writable = NativeWriteIO(volume, &write);
         enum NTFSResidentRecovery result = NTFSRecoverResidentWrite(&writable);
 
         if (!SameWriteMedia(volume))

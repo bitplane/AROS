@@ -239,8 +239,9 @@ LONG OpRenameFile(struct ExtFileLock *sdirlock, UBYTE *sname, ULONG snamelen,
     struct ExtFileLock *source, *destination;
     ULONG component;
     LONG err;
+    BOOL journal = glob->data->timestamps && glob->data->journal_units == NTFS_JOURNAL_UNITS;
 
-    if (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS)
+    if (!journal && (!glob->data->native_logging || !glob->data->overwrite))
         return ERROR_DISK_WRITE_PROTECTED;
     if (!snamelen || !dnamelen)
         return ERROR_INVALID_COMPONENT_NAME;
@@ -249,7 +250,10 @@ LONG OpRenameFile(struct ExtFileLock *sdirlock, UBYTE *sname, ULONG snamelen,
         return err;
     err = LockFileByName(sdirlock, sname, snamelen, EXCLUSIVE_LOCK, &source);
     if (!err) {
-        err = RenameJournalEntry(source, destination, dname + component, dnamelen - component);
+        if (journal)
+            err = RenameJournalEntry(source, destination, dname + component, dnamelen - component);
+        else
+            err = RenameNativeEntry(source, destination, dname + component, dnamelen - component);
         FreeLock(source);
     }
     if (component)

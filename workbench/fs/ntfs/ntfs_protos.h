@@ -91,6 +91,8 @@ LONG SetJournalProtection(struct ExtFileLock *, ULONG);
 void ReadDOSMetadata(struct NTFSMFTEntry *, struct FileInfoBlock *);
 LONG SetJournalMetadata(struct ExtFileLock *, const UBYTE *, ULONG, ULONG);
 LONG DeleteJournalEntry(struct ExtFileLock *);
+LONG RenameNativeFileRecord(struct NTFSMFTEntry *, UQUAD, const UBYTE *, ULONG, unsigned *, BOOL *);
+LONG RenameNativeEntry(struct ExtFileLock *, struct ExtFileLock *, const UBYTE *, ULONG);
 LONG RenameJournalEntry(struct ExtFileLock *, struct ExtFileLock *, const UBYTE *, ULONG);
 LONG LinkJournalEntry(struct ExtFileLock *, const UBYTE *, ULONG, struct ExtFileLock *);
 LONG CreateJournalEntry(struct ExtFileLock *, UBYTE *, ULONG, BOOL, struct ExtFileLock **);

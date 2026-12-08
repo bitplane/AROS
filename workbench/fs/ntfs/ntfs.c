@@ -4981,6 +4981,58 @@ static const struct MFTAttr *NameAttributeAtValue(const UBYTE *record, ULONG val
     return NULL;
 }
 
+LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, const UBYTE *name, ULONG length)
+{
+    struct FSData *volume = lock->data;
+    struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;
+    UBYTE encoded[2 * NTFS_MAX_NAME_UNITS];
+    ULONG units, visible;
+    UQUAD old_parent, parent;
+    UWORD parent_sequence = 0;
+    unsigned ordinal;
+    BOOL changed, directory = (lock->gl->attr & ATTR_DIRECTORY) != 0;
+    LONG err;
+
+    if (!entry || entry->mftrec_no < MFT_FIRST_USER_RECORD ||
+        (lock->gl->attr & ATTR_SYSTEM) || (lock->gl->protection & FIBF_DELETE))
+        return ERROR_DELETE_PROTECTED;
+    if (lock->fl_Access != EXCLUSIVE_LOCK)
+        return ERROR_OBJECT_IN_USE;
+    if (relative && relative->data != volume)
+        return ERROR_RENAME_ACROSS_DEVICES;
+    if (relative && !(relative->gl->attr & ATTR_DIRECTORY))
+        return ERROR_OBJECT_WRONG_TYPE;
+    units = NTFSNameToDisk(volume, name, length, encoded, TRUE);
+    if (!units)
+        return ERROR_INVALID_COMPONENT_NAME;
+    old_parent = lock->gl->dir_cluster / volume->mft_size;
+    parent = relative ? relative->gl->first_cluster / volume->mft_size : MFT_REC_ROOT;
+    if (relative && parent != MFT_REC_ROOT) {
+        const struct NTFSMFTEntry *locked = relative->entry ? relative->entry->entry : NULL;
+
+        if (locked && locked->mftrec_no == parent)
+            parent_sequence = locked->indexed_sequence;
+        else if (relative->dir->ioh.mft.mftrec_no == parent && relative->dir->ioh.mft.buf)
+            parent_sequence = NTFSGet16(relative->dir->ioh.mft.buf + 16);
+        if (!parent_sequence)
+            return ERROR_DEVICE_NOT_MOUNTED;
+    }
+    err = RenameNativeFileRecord(entry, parent | ((UQUAD)parent_sequence << 48), encoded, units, &ordinal, &changed);
+    if (err || !changed)
+        return err;
+
+    PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE);
+    lock->gl->dir_cluster = parent * volume->mft_size;
+    PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, ordinal, TRUE);
+    lock->entry->cluster = lock->gl->dir_cluster;
+    lock->entry->no = ordinal;
+    visible = NTFSNamePrefix(volume, (const char *)name, length, sizeof(lock->gl->name) - 1);
+    memcpy(lock->gl->name, name, visible);
+    lock->gl->name[visible] = '\0';
+    NotifyEntryMoved(lock, old_parent, directory);
+    return 0;
+}
+
 LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
                         const UBYTE *name, ULONG length)
 {
