@@ -369,56 +369,92 @@ static int FixedDataSizes(const uint8_t *attr, unsigned at, unsigned length,
         within + 24 <= NTFS_LOG_SECTOR_BYTES - 2;
 }
 
-/* Keep the record and index layout stable across a partially applied
- * replay. These ranges preserve attribute boundaries, file references
- * and the ordering of directory keys. */
-int NTFSLogIsFixedFilePatch(const uint8_t *file, unsigned size, const struct NTFSLogPatch *patch)
+/* If the complete resize fits before the first sector trailer, the
+ * attribute, its successors and the FILE header change together. */
+static int RepeatableResidentTail(const uint8_t *file, unsigned used, unsigned at, unsigned length,
+                                  const struct NTFSLogPatch *patch)
+{
+    const uint8_t *attr = file + at;
+    const unsigned limit = NTFS_LOG_SECTOR_BYTES - 2;
+    unsigned value = NTFSGet16(attr + 20), bytes = NTFSGet32(attr + 16);
+    unsigned offset = patch->attribute_offset, before, after, end, largest;
+
+    if (NTFSGet16(file + 22) != 1 || NTFSGet64(file + 32) ||
+        NTFSGet32(attr) != ATTRIBUTE_DATA || attr[8] || attr[9] || NTFSGet16(attr + 12) ||
+        value < 24 || !Fits(value, bytes, length) || offset < value || patch->bytes == patch->replaced ||
+        !Fits(offset, patch->bytes, limit) || !Fits(offset, patch->replaced, limit))
+        return 0;
+    before = offset + patch->replaced;
+    after = offset + patch->bytes;
+    end = value + bytes;
+    if ((end != before && end != after) || length != ((end + 7u) & ~7u))
+        return 0;
+    largest = before > after ? before : after;
+    return Fits(used - length, (largest + 7u) & ~7u, limit);
+}
+
+/* Fixed writes keep attribute boundaries, file references and directory
+ * order stable. A resident tail resize needs one atomic sector. */
+enum NTFSLogPatchShape NTFSLogFilePatchShape(const uint8_t *file, unsigned size,
+                                            const struct NTFSLogPatch *patch)
 {
     const uint8_t *attr;
     unsigned first, used, length, value, bytes, offset, flags;
+    int fixed;
 
-    if (size < FILE_HEADER || !patch->bytes || patch->bytes != patch->replaced ||
-        NTFSGet64(file + 32))
-        return 0;
+    if (size < FILE_HEADER || NTFSGet64(file + 32))
+        return NTFS_LOG_PATCH_UNSAFE;
     flags = NTFSGet16(file + 22);
     if (flags != 1 && flags != 3)
-        return 0;
+        return NTFS_LOG_PATCH_UNSAFE;
     first = NTFSGet16(file + 20);
     used = NTFSGet32(file + 24);
     if (first < FILE_HEADER || first < NTFSGet16(file + 4) + 2u * NTFSGet16(file + 6) ||
         first > used || used > size ||
         !FindAttribute(file, first, used, patch->record_offset, &length) || !length)
-        return 0;
+        return NTFS_LOG_PATCH_UNSAFE;
+    if (patch->bytes != patch->replaced)
+        return patch->operation == NTFS_LOG_UPDATE_RESIDENT &&
+            RepeatableResidentTail(file, used, patch->record_offset, length, patch) ?
+            NTFS_LOG_PATCH_RESIDENT_TAIL : NTFS_LOG_PATCH_UNSAFE;
+    if (!patch->bytes)
+        return NTFS_LOG_PATCH_UNSAFE;
     if (patch->operation == NTFS_LOG_UPDATE_ROOT_NAME)
-        return flags == 3 && FixedRootName(file, patch->record_offset, length, patch);
+        return flags == 3 && FixedRootName(file, patch->record_offset, length, patch) ?
+            NTFS_LOG_PATCH_FIXED : NTFS_LOG_PATCH_UNSAFE;
     attr = file + patch->record_offset;
     if (attr[9] || NTFSGet16(attr + 12))
-        return 0;
+        return NTFS_LOG_PATCH_UNSAFE;
     if (patch->operation == NTFS_LOG_UPDATE_SIZES)
         return flags == 1 && attr[8] && NTFSGet32(attr) == ATTRIBUTE_DATA &&
-            FixedDataSizes(attr, patch->record_offset, length, patch);
+            FixedDataSizes(attr, patch->record_offset, length, patch) ?
+            NTFS_LOG_PATCH_FIXED : NTFS_LOG_PATCH_UNSAFE;
     if (patch->operation != NTFS_LOG_UPDATE_RESIDENT || attr[8])
-        return 0;
+        return NTFS_LOG_PATCH_UNSAFE;
     value = NTFSGet16(attr + 20);
     bytes = NTFSGet32(attr + 16);
     if (value < 24 || !Fits(value, bytes, length) || patch->attribute_offset < value)
-        return 0;
+        return NTFS_LOG_PATCH_UNSAFE;
     offset = patch->attribute_offset - value;
     if (!Fits(offset, patch->bytes, bytes))
-        return 0;
+        return NTFS_LOG_PATCH_UNSAFE;
     switch (NTFSGet32(attr)) {
     case ATTRIBUTE_DATA:
-        return flags == 1;
+        fixed = flags == 1;
+        break;
     case ATTRIBUTE_STANDARD_INFO:
-        return (bytes == 48 || bytes == 72) && ChangesOnly(attr + value, offset, patch, 0, 36) &&
+        fixed = (bytes == 48 || bytes == 72) && ChangesOnly(attr + value, offset, patch, 0, 36) &&
             ChangesBasicFlags(attr + value, offset, patch, 32);
+        break;
     case ATTRIBUTE_FILE_NAME:
-        return bytes >= 66 && bytes == 66u + 2u * attr[value + 64] &&
+        fixed = bytes >= 66 && bytes == 66u + 2u * attr[value + 64] &&
             ChangesOnly(attr + value, offset, patch, FILE_NAME_DUPLICATE_OFFSET, 60) &&
             ChangesBasicFlags(attr + value, offset, patch, FILE_NAME_FLAGS_OFFSET);
+        break;
     default:
-        return 0;
+        return NTFS_LOG_PATCH_UNSAFE;
     }
+    return fixed ? NTFS_LOG_PATCH_FIXED : NTFS_LOG_PATCH_UNSAFE;
 }
 
 /* Keep the bytes after the last attribute stable except for the bytes
@@ -471,8 +507,12 @@ static int WriteResident(uint8_t *file, unsigned size, unsigned used, unsigned a
 
     end = offset + patch->bytes;
     if (end > value + value_bytes || patch->bytes < patch->replaced) {
-        if (patch->bytes < patch->replaced && offset + patch->replaced != value + value_bytes)
-            return 0;
+        if (patch->bytes < patch->replaced && offset + patch->replaced != value + value_bytes) {
+            /* The same shrink can be replayed after a home sector reached
+             * disk but before the recovered log was closed. */
+            return end == value + value_bytes && RepeatableResidentTail(file, used, at, length, patch) &&
+                (!patch->bytes || !memcmp(attr + offset, patch->data, patch->bytes));
+        }
         new_length = (end + 7u) & ~7u;
         if (!ResizeAttribute(file, size, used, at, length, new_length))
             return 0;

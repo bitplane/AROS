@@ -16,7 +16,13 @@ struct NTFSLogPatch {
     unsigned attribute_offset;
 };
 
-int NTFSLogIsFixedFilePatch(const uint8_t *, unsigned, const struct NTFSLogPatch *);
+enum NTFSLogPatchShape {
+    NTFS_LOG_PATCH_UNSAFE,
+    NTFS_LOG_PATCH_FIXED,
+    NTFS_LOG_PATCH_RESIDENT_TAIL
+};
+
+enum NTFSLogPatchShape NTFSLogFilePatchShape(const uint8_t *, unsigned, const struct NTFSLogPatch *);
 int NTFSLogIsFixedIndexPatch(const uint8_t *, unsigned, const struct NTFSLogPatch *, uint64_t);
 int NTFSLogPatchFile(uint8_t *, unsigned, const struct NTFSLogPatch *);
 int NTFSLogPatchIndex(uint8_t *, unsigned, const struct NTFSLogPatch *);

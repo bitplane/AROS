@@ -24,7 +24,8 @@ struct Block {
     enum Kind kind;
     int valid;
     int changed;
-    int fixed_replay;
+    enum NTFSLogPatchShape replay_shape;
+    uint64_t first_patch_lsn;
     uint8_t data[];
 };
 
@@ -90,8 +91,9 @@ static struct Block *LoadBlock(struct NTFSLogReplay *replay, uint64_t at, uint64
         return NULL;
     *block = (struct Block){
         .at = at, .vbo = vbo, .target = *target, .bytes = bytes, .kind = kind,
-        .fixed_replay = replay->try_in_place && (kind == INDEX_RECORD ||
-            (kind == FILE_RECORD && vbo / RECOVERY_FILE_BYTES >= FIRST_USER_FILE_RECORD))
+        .replay_shape = replay->try_in_place && (kind == INDEX_RECORD ||
+            (kind == FILE_RECORD && vbo / RECOVERY_FILE_BYTES >= FIRST_USER_FILE_RECORD)) ?
+            NTFS_LOG_PATCH_FIXED : NTFS_LOG_PATCH_UNSAFE
     };
     if (!NTFSLogImageRead(replay->image, at, block->data, bytes)) {
         free(block);
@@ -178,7 +180,9 @@ static int PatchRaw(struct NTFSLogReplay *replay, const uint8_t *lcns, unsigned 
                           replay->geometry->cluster_bytes, RAW, target);
         if (!block)
             return 0;
-        block->fixed_replay = repeatable && (block->changed ? block->fixed_replay : replay->try_in_place);
+        block->replay_shape = repeatable &&
+            (block->changed ? block->replay_shape == NTFS_LOG_PATCH_FIXED : replay->try_in_place) ?
+            NTFS_LOG_PATCH_FIXED : NTFS_LOG_PATCH_UNSAFE;
         if (bitmap) {
             uint64_t over = (start + part - at) * 8;
 
@@ -230,6 +234,29 @@ static int DecodeRawFileCreate(const struct NTFSLogUpdate *update, uint64_t id, 
         (NTFSGet16(record + 22) & ~2u) == 1 && NTFSGet16(record + 18) == 1 &&
         NTFSGet64(record + 8) == lsn && NTFSGet16(record + 16) == sequence &&
         NTFSGet32(record + 44) == id && !NTFSGet64(record + 32);
+}
+
+static void CheckRepeatablePatch(struct Block *block, const struct NTFSLogRecord *record,
+                                 const struct NTFSLogUpdate *update, const struct NTFSLogPatch *patch)
+{
+    enum NTFSLogPatchShape shape = NTFS_LOG_PATCH_UNSAFE;
+
+    if (block->valid && update->redo == patch->operation && update->undo == patch->operation &&
+        update->redo_present == update->redo_bytes) {
+        if (block->kind == FILE_RECORD)
+            shape = NTFSLogFilePatchShape(block->data, block->bytes, patch);
+        else if (NTFSLogIsFixedIndexPatch(block->data, block->bytes, patch, block->target.file))
+            shape = NTFS_LOG_PATCH_FIXED;
+    }
+
+    /* The redo and undo of a single tail resize share an LSN. A
+     * different update could depend on the first resize's old layout. */
+    if ((shape == NTFS_LOG_PATCH_RESIDENT_TAIL || block->replay_shape == NTFS_LOG_PATCH_RESIDENT_TAIL) &&
+        block->first_patch_lsn && block->first_patch_lsn != record->lsn)
+        shape = NTFS_LOG_PATCH_UNSAFE;
+    if (!block->first_patch_lsn)
+        block->first_patch_lsn = record->lsn;
+    block->replay_shape = shape;
 }
 
 static int Apply(void *context, const struct NTFSLogTarget *target,
@@ -314,7 +341,7 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
                 goto fail;
         memcpy(block->data, zeroed, size);
         block->valid = block->changed = 1;
-        block->fixed_replay = 0;
+        block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
         ++replay->applied[0];
         return 1;
     }
@@ -329,12 +356,9 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
             return 1;
     }
     /* A skipped redo stays skipped because publication keeps the
-     * original home LSN. Check every operation that can change it. */
-    if (block->fixed_replay && (!block->valid || update->redo != patch.operation ||
-        update->undo != patch.operation || update->redo_present != update->redo_bytes ||
-        !(kind == FILE_RECORD ? NTFSLogIsFixedFilePatch(block->data, size, &patch) :
-          NTFSLogIsFixedIndexPatch(block->data, size, &patch, target->file))))
-        block->fixed_replay = 0;
+     * original home LSN. A changing update can only narrow eligibility. */
+    if (block->replay_shape)
+        CheckRepeatablePatch(block, record, update, &patch);
     initialize = patch.bytes >= 4 &&
         (patch.operation == NTFS_LOG_INITIALIZE_FILE ||
          (kind == INDEX_RECORD && patch.operation == NTFS_LOG_UPDATE_NONRESIDENT &&
@@ -525,7 +549,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
         }
         if (!memcmp(disk, block->data, block->bytes))
             continue;
-        if (!block->fixed_replay || block->bytes % NTFS_LOG_SECTOR_BYTES ||
+        if (!block->replay_shape || block->bytes % NTFS_LOG_SECTOR_BYTES ||
             (block->kind == INDEX_RECORD && !CheckIndexHome(image, block, overlay, updated)))
             return 0;
         if (block->kind == RAW) {
@@ -537,12 +561,16 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
              * cut. The overlay still has the same logical contents. */
             SetHomeProtection(disk, block->bytes, tag, original_tag, original_lsn);
             SetHomeProtection(block->data, block->bytes, tag, original_tag, original_lsn);
+            if (block->replay_shape == NTFS_LOG_PATCH_RESIDENT_TAIL &&
+                memcmp(disk + NTFS_LOG_SECTOR_BYTES, block->data + NTFS_LOG_SECTOR_BYTES,
+                       block->bytes - NTFS_LOG_SECTOR_BYTES))
+                return 0;
         }
         if (!*homes) {
             unsigned sectors = 0, n;
 
             for (n = i; n < replay->blocks_count; ++n)
-                if (replay->blocks[n]->fixed_replay && replay->blocks[n]->changed)
+                if (replay->blocks[n]->replay_shape && replay->blocks[n]->changed)
                     sectors += replay->blocks[n]->bytes / NTFS_LOG_SECTOR_BYTES;
             *homes = malloc(sectors * sizeof(**homes));
             if (!*homes)
