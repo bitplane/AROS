@@ -1690,6 +1690,161 @@ static int RenameableRecord(const uint8_t *record, uint64_t id)
     return valid;
 }
 
+static int DescribeRecordBitmap(const struct NTFSLogImage *image, uint64_t id, struct NTFSNativeBitmap *bitmap)
+{
+    uint8_t record[FILE_RECORD_BYTES];
+    struct DataStream *stream;
+    unsigned first, used, pos, size, attr_size = 0;
+    const uint8_t *attr = NULL;
+    uint64_t cluster = image->geometry.cluster_bytes, vcn = id / (cluster * 8), offset = vcn;
+    int ok = 0;
+
+    if (!ReadSystemRecord(image, 0, record, &first, &used))
+        return 0;
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *candidate = record + pos;
+        uint32_t type = NTFSGet32(candidate);
+
+        if (type == ATTRIBUTE_LIST)
+            return 0;
+        if (type == ATTRIBUTE_BITMAP && !candidate[9]) {
+            if (attr || !candidate[8] || NTFSGet16(candidate + 12))
+                return 0;
+            attr = candidate;
+            attr_size = size;
+        }
+    }
+    if (!attr || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX ||
+        id / 8 >= NTFSGet64(attr + 48))
+        return 0;
+    stream = malloc(sizeof(*stream));
+    if (!stream)
+        return 0;
+    if (DecodeStream(attr, attr_size, image, stream)) {
+        unsigned i;
+
+        for (i = 0; i < stream->count; ++i) {
+            const struct DataRun *run = &stream->runs[i];
+
+            if (offset < run->clusters) {
+                uint64_t lcn = run->lcn + offset, physical = lcn * cluster;
+                unsigned bit = id % (cluster * 8);
+
+                if (NTFSLogImageRange(image, physical, cluster) &&
+                    !OverlapsStream(image, &image->mft, physical, cluster)) {
+                    *bitmap = (struct NTFSNativeBitmap){
+                        .reference = (uint64_t)NTFSGet16(record + 16) << 48,
+                        .vcn = vcn, .lcn = lcn,
+                        .at = physical + ((bit / 8) & ~(BOOT_SECTOR_BYTES - 1u)),
+                        .bit = bit, .sectors_per_cluster = cluster / BOOT_SECTOR_BYTES
+                    };
+                    ok = 1;
+                }
+                break;
+            }
+            offset -= run->clusters;
+        }
+    }
+    free(stream);
+    return ok;
+}
+
+static int ResidentFileCanBeDeleted(const uint8_t *record, int directory)
+{
+    unsigned first, used, pos, size;
+
+    if (!FileBounds(record, &first, &used))
+        return 0;
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr);
+
+        if (attr[8] || NTFSGet16(attr + 12))
+            return 0;
+        switch (type) {
+        case 0x10: /* $STANDARD_INFORMATION */
+        case ATTRIBUTE_NAME:
+        case 0x50: /* Resident $SECURITY_DESCRIPTOR */
+        case 0xd0: /* $EA_INFORMATION */
+        case 0xe0: /* Resident $EA */
+            break;
+        case ATTRIBUTE_DATA:
+            if (directory)
+                return 0;
+            break;
+        case ATTRIBUTE_INDEX_ROOT:
+            if (!directory || !HasFilenameIndexName(attr, size))
+                return 0;
+            break;
+        default:
+            return 0;
+        }
+    }
+    return used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX;
+}
+
+static int CheckDeleteDirectoryKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    int *found = context;
+
+    (void)key;
+    if (bytes)
+        *found = 1;
+    return child == NULL;
+}
+
+enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                             uint64_t id, struct NTFSNativeBitmap *bitmap)
+{
+    uint8_t *file = edit->after[0], *parent = edit->after[1], *key, *index;
+    const uint8_t *name;
+    uint64_t parent_ref, parent_id, reference;
+    unsigned bytes;
+    uint16_t sequence = NTFSGet16(edit->before[0] + 16);
+    int directory = (NTFSGet16(edit->before[0] + 22) & NTFS_RECORD_DIRECTORY) != 0;
+    struct NTFSLogPatch patch;
+
+    if (!sequence || !RenameableRecord(edit->before[0], id) || !ResidentFileCanBeDeleted(edit->before[0], directory) ||
+        !(name = SingleFileName(edit->before[0], &bytes, NULL)) || name[65] == 2)
+        return NTFS_NATIVE_DELETE_UNSUPPORTED;
+    parent_ref = NTFSGet64(name);
+    parent_id = parent_ref & NTFS_REFERENCE_RECORD;
+    if (!UserDirectoryNumber(parent_id) || parent_id == id)
+        return NTFS_NATIVE_DELETE_UNSUPPORTED;
+
+    memcpy(file, edit->before[0], FILE_RECORD_BYTES);
+    memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
+    reference = id | (uint64_t)sequence << 48;
+    if (directory) {
+        int nonempty = 0;
+
+        index = ResidentDirectoryIndex(file, reference);
+        if (!index || !NTFSLogVisitIndexKeys(index + NTFSGet16(index + 20), NTFSGet32(index + 16), 1,
+                                           CheckDeleteDirectoryKey, &nonempty))
+            return NTFS_NATIVE_DELETE_UNSUPPORTED;
+        if (nonempty)
+            return NTFS_NATIVE_DELETE_NOT_EMPTY;
+    }
+    index = ResidentDirectoryIndex(parent, parent_ref);
+    if (!index || !(key = FindDirectoryKey(index, name, bytes, reference)))
+        return NTFS_NATIVE_DELETE_UNSUPPORTED;
+    patch = (struct NTFSLogPatch){
+        .operation = NTFS_LOG_DELETE_ROOT_ENTRY, .record_offset = index - parent,
+        .attribute_offset = key - 16 - index
+    };
+    if (!NTFSLogPatchFile(parent, FILE_RECORD_BYTES, &patch) ||
+        !DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
+        !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], parent_id) ||
+        !DescribeRecordBitmap(image, id, bitmap))
+        return NTFS_NATIVE_DELETE_UNSUPPORTED;
+    NTFSPut16(file + 16, sequence == UINT16_MAX ? 1 : sequence + 1);
+    NTFSPut16(file + 18, 0);
+    NTFSPut16(file + 22, NTFSGet16(file + 22) & ~NTFS_RECORD_IN_USE);
+    edit->changes[0].after_record = file;
+    edit->changes[1].after_record = parent;
+    return NTFS_NATIVE_DELETE_COMPLETE;
+}
+
 static enum NTFSNativeRename CheckNativeMove(const struct NTFSLogImage *image, const struct NTFSNativeFileEdit *edit,
                                             uint64_t id, uint64_t from, uint64_t target)
 {

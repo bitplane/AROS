@@ -697,6 +697,27 @@ LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE 
     return NativeWriteError(&write);
 }
 
+LONG DeleteNativeFileRecord(struct NTFSMFTEntry *mft)
+{
+    struct FSData *volume = mft->data;
+    struct NativeWrite write;
+    const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
+    enum NTFSNativeDelete result;
+
+    if (volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
+        return ERROR_NOT_IMPLEMENTED;
+    if (!CheckWriteMedia(volume))
+        return ERROR_DEVICE_NOT_MOUNTED;
+    result = NTFSCommitDelete(&io, mft->mftrec_no, mft->indexed_sequence);
+    if (result == NTFS_NATIVE_DELETE_COMPLETE && CheckWriteMedia(volume))
+        return 0;
+    if (result == NTFS_NATIVE_DELETE_NOT_EMPTY)
+        return ERROR_DIRECTORY_NOT_EMPTY;
+    if (result == NTFS_NATIVE_DELETE_STALE)
+        return ERROR_DEVICE_NOT_MOUNTED;
+    return NativeWriteError(&write);
+}
+
 LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULONG initial_change)
 {
     enum NTFSMountReplayStatus status;

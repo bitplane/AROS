@@ -4925,6 +4925,24 @@ done:
     return err;
 }
 
+LONG DeleteNativeEntry(struct ExtFileLock *lock)
+{
+    struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;
+    LONG err;
+
+    if (!entry || entry->mftrec_no < MFT_FIRST_USER_RECORD ||
+        (lock->gl->attr & ATTR_SYSTEM) || (lock->gl->protection & FIBF_DELETE))
+        return ERROR_DELETE_PROTECTED;
+    if (lock->fl_Access != EXCLUSIVE_LOCK)
+        return ERROR_OBJECT_IN_USE;
+    err = DeleteNativeFileRecord(entry);
+    if (!err) {
+        PublishIndexEdit(lock->data, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE);
+        NotifyEntryRemoved(lock);
+    }
+    return err;
+}
+
 static LONG CheckMoveAncestry(struct FSData *volume, UQUAD source, UQUAD parent_reference)
 {
     UQUAD records = volume->journal_mft_records;

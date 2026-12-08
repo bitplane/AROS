@@ -28,6 +28,12 @@ struct NTFSResidentWrite {
     const uint8_t *before_record, *after, *after_record;
 };
 
+struct NTFSNativeBitmap {
+    uint64_t reference, vcn, lcn, at;
+    uint32_t bit;
+    uint16_t sectors_per_cluster;
+};
+
 struct NTFSNativeFileEdit {
     struct NTFSResidentWrite changes[NTFS_NATIVE_RECORDS];
     uint8_t before[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
@@ -49,6 +55,13 @@ enum NTFSNativeRename {
     NTFS_NATIVE_RENAME_STALE
 };
 
+enum NTFSNativeDelete {
+    NTFS_NATIVE_DELETE_UNSUPPORTED,
+    NTFS_NATIVE_DELETE_COMPLETE,
+    NTFS_NATIVE_DELETE_NOT_EMPTY,
+    NTFS_NATIVE_DELETE_STALE
+};
+
 struct NTFSNativeName {
     uint64_t parent;
     const uint8_t *text;
@@ -60,6 +73,9 @@ int NTFSCommitResidentResize(const struct NTFSNativeIO *, uint64_t, uint16_t,
                               unsigned, unsigned, const uint8_t *, uint8_t *);
 int NTFSLogImageLoadFileAndParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t);
 int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, unsigned);
+enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *, uint64_t, uint16_t);
+enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                             uint64_t, struct NTFSNativeBitmap *);
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t,
                                        const uint8_t *, unsigned, unsigned *);
 enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
