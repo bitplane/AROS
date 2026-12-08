@@ -3,9 +3,11 @@
  * Distributed under the same terms as AROS itself.
  */
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "ntfs_log.h"
+#include "ntfs_log_memory.h"
 #include "ntfs_record.h"
 
 #define LOG_MAX_PAGE_BYTES 65536u
@@ -267,6 +269,17 @@ static int CheckpointClosesLog(const struct NTFSLogSource *source, const struct 
     return 1;
 }
 
+/* A restart copy can keep its own update-sequence tag when only
+ * its first sector changes. The saved sector trailers are unchanged. */
+static void RetagRestart(uint8_t *page, uint32_t bytes, uint16_t tag)
+{
+    unsigned at;
+
+    NTFSPut16(page + NTFSGet16(page + 4), tag);
+    for (at = NTFS_LOG_SECTOR_BYTES; at <= bytes; at += NTFS_LOG_SECTOR_BYTES)
+        NTFSPut16(page + at - 2, tag);
+}
+
 /* Closing the log can publish a clean copy at the pending copy's LSN.
  * Require the exact closure and verify that no later log record exists. */
 static int MatchesClosedRestart(const struct NTFSLogSource *source, uint8_t *page,
@@ -274,6 +287,7 @@ static int MatchesClosedRestart(const struct NTFSLogSource *source, uint8_t *pag
                                  const struct NTFSLogRestart *closed)
 {
     uint32_t bytes = closed->system_page, record_page = closed->record_page;
+    unsigned tag_offset;
     uint64_t at = 2u * bytes, first_record = at + (closed->major == 1 ? 2u : 32u) * record_page;
 
     if (bytes > scratch_bytes / 2 || !source->read(source->context, pending_offset, page, bytes))
@@ -282,6 +296,12 @@ static int MatchesClosedRestart(const struct NTFSLogSource *source, uint8_t *pag
         return -1;
     if (!source->read(source->context, bytes - pending_offset, page, bytes))
         return 0;
+    /* The two restart copies need not use the same fixup tag. Use the
+     * checked closed copy's tag for the otherwise exact comparison. */
+    tag_offset = NTFSGet16(page + bytes + 4);
+    if (NTFSGet16(page + 4) != tag_offset)
+        return -1;
+    RetagRestart(page + bytes, bytes, NTFSGet16(page + tag_offset));
     if (memcmp(page, page + bytes, bytes) || closed->size != source->size ||
         first_record >= closed->size || at % record_page || closed->size % record_page)
         return -1;
@@ -379,6 +399,48 @@ int NTFSCloseLogRestartPage(uint8_t *scratch, uint8_t *output, uint32_t bytes,
     NTFSPut64(client, 0);
     NTFSPut64(client + 8, 0);
     return NTFSEncodeRecord(scratch, output, bytes, "RSTR") == NTFS_RECORD_OK;
+}
+
+/* Build both replacements before the caller starts writing. Retaining
+ * each copy's tag leaves its other sectors intact across publication. */
+int NTFSBuildLogCloseSectors(const struct NTFSLogSource *source, uint64_t newest,
+                             uint32_t record_bytes, uint8_t sectors[2][NTFS_LOG_SECTOR_BYTES],
+                             uint32_t *peer_offset)
+{
+    uint8_t header[NTFS_LOG_SECTOR_BYTES], *work = NULL;
+    struct NTFSLogRestart restart;
+    uint32_t bytes, scratch_bytes, at;
+    int ok = 0;
+
+    if (!NTFSReadLogHeader(source, header) || memcmp(header, "RSTR", 4) ||
+        !(scratch_bytes = NTFSLogScratchBytes(header)))
+        return 0;
+    bytes = NTFSGet32(header + 16);
+    work = malloc(2u * bytes > scratch_bytes ? 2u * bytes : scratch_bytes);
+    if (!work || NTFSSelectLogRestart(source, header, work, scratch_bytes, &restart) != 1 ||
+        restart.clean || restart.size != source->size ||
+        !source->read(source->context, restart.restart_page_offset, work, bytes) ||
+        !NTFSCloseLogRestartPage(work, work + bytes, bytes, source->size, newest, record_bytes))
+        goto done;
+
+    for (at = 0; at < 2u * bytes; at += bytes) {
+        uint8_t *before = work, *closed = work + bytes;
+        unsigned tag_offset = NTFSGet16(closed + 4);
+
+        if (!source->read(source->context, at, before, bytes) || NTFSGet16(before + 4) != tag_offset ||
+            NTFSGet16(before + 6) != NTFSGet16(closed + 6))
+            goto done;
+        RetagRestart(closed, bytes, NTFSGet16(before + tag_offset));
+        if (memcmp(before + NTFS_LOG_SECTOR_BYTES, closed + NTFS_LOG_SECTOR_BYTES,
+                   bytes - NTFS_LOG_SECTOR_BYTES))
+            goto done;
+        memcpy(sectors[at / bytes], closed, NTFS_LOG_SECTOR_BYTES);
+    }
+    *peer_offset = bytes - restart.restart_page_offset;
+    ok = 1;
+done:
+    free(work);
+    return ok;
 }
 
 uint32_t NTFSBuildCleanLogRestart(const struct NTFSLogSource *source, const uint8_t *header,

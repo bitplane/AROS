@@ -1048,6 +1048,49 @@ static int WriteStream(const struct NTFSLogImage *image, const struct DataStream
     return !bytes;
 }
 
+/* A mount can close the log without touching a home block only if the
+ * mirror is already current. Resolve its mapping before comparing it. */
+static int RecoveryMirrorCurrent(const struct NTFSLogImage *image)
+{
+    const unsigned mirrored = 4 * FILE_RECORD_BYTES;
+    uint64_t mirror = image->mirror * image->geometry.cluster_bytes;
+    struct DataStream *stream = malloc(sizeof(*stream));
+    uint8_t *pages = malloc(2 * mirrored);
+    int ok = stream && pages &&
+        ReadStream(image, &image->mft, FILE_RECORD_BYTES, pages, FILE_RECORD_BYTES) &&
+        FindData(pages, image, stream) &&
+        StreamPlacement(image, stream, 0, mirror, mirrored) &&
+        ReadStream(image, &image->mft, 0, pages, mirrored) &&
+        NTFSLogImageRead(image, mirror, pages + mirrored, mirrored) &&
+        !memcmp(pages, pages + mirrored, mirrored);
+
+    free(pages);
+    free(stream);
+    return ok;
+}
+
+int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t newest, uint32_t newest_bytes)
+{
+    uint8_t sectors[2][NTFS_LOG_SECTOR_BYTES];
+    uint32_t peer, authority, page_bytes;
+
+    if (!NTFSLogImageNativePlacement(image) || !RecoveryMirrorCurrent(image) ||
+        !NTFSBuildLogCloseSectors(&image->source, newest, newest_bytes, sectors, &peer))
+        return 0;
+
+    /* Both first sectors are prepared. Flush any preceding device writes,
+     * then keep the pending authority until its peer is durably closed. */
+    page_bytes = NTFSGet32(sectors[0] + 16);
+    authority = page_bytes - peer;
+    if (!NTFSLogImageFlush(image) ||
+        !WriteStream(image, &image->log, peer, sectors[peer != 0], sizeof(sectors[0])) ||
+        !NTFSLogImageFlush(image) ||
+        !WriteStream(image, &image->log, authority, sectors[authority != 0], sizeof(sectors[0])) ||
+        !NTFSLogImageFlush(image))
+        return -1;
+    return 1;
+}
+
 /* The caller must discard its private copy if any write fails. */
 int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image, uint64_t newest, uint32_t newest_bytes)
 {

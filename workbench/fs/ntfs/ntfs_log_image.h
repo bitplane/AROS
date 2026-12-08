@@ -21,7 +21,8 @@ struct NTFSLogReplay;
 enum NTFSMountReplayStatus {
     NTFS_MOUNT_REPLAY_NONE,
     NTFS_MOUNT_REPLAY_SKIPPED,
-    NTFS_MOUNT_REPLAY_READY
+    NTFS_MOUNT_REPLAY_READY,
+    NTFS_MOUNT_REPLAY_CLOSE_FAILED
 };
 struct NTFSLogGeometry {
     uint64_t clusters;
@@ -43,6 +44,10 @@ int NTFSLogImageRange(const struct NTFSLogImage *, uint64_t, unsigned);
 int NTFSLogImageSameStream(const struct NTFSLogImage *, const struct NTFSLogImage *);
 int NTFSLogImageCanRecover(const struct NTFSLogImage *);
 int NTFSLogImageFinishRecovery(const struct NTFSLogImage *, uint64_t, uint32_t);
+
+/* Returns 1 after publishing, 0 when the format cannot be safely closed
+ * in place, or -1 after a write or flush error. */
+int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *, uint64_t, uint32_t);
 
 /* Returns -1 for hibernation, 0 for invalid metadata, 1 for supported data. */
 int NTFSLogImageCheckRecovery(const struct NTFSLogImage *);

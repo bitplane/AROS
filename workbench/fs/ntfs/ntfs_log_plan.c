@@ -443,8 +443,10 @@ static int AnalyzeLog(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analysis
             goto done;
         }
         ++result.records;
-        if (lsn == result.newest)
+        if (lsn == result.newest) {
+            result.newest_bytes = record.bytes;
             break;
+        }
         lsn = record.next;
     }
     if (!CountUndo(walk, &transactions, &result, tables))

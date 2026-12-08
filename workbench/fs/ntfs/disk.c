@@ -700,9 +700,12 @@ LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE 
 LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULONG initial_change)
 {
     enum NTFSMountReplayStatus status;
+    struct NativeWrite write;
+    struct NTFSNativeIO writable;
     struct NTFSImageIO io = { .volume = {
         volume, partition_sectors << SECTORSIZE_SHIFT, ReadNativeVolume
     } };
+    const struct NTFSImageIO *replay_io = &io;
 
     if (partition_sectors != volume->total_sectors + 1)
         return 0;
@@ -712,9 +715,10 @@ LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULON
     if (!SameWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
     if (volume->native_logging && volume->overwrite) {
-        struct NativeWrite write;
-        const struct NTFSNativeIO writable = NativeWriteIO(volume, &write);
-        enum NTFSResidentRecovery result = NTFSRecoverResidentWrite(&writable);
+        enum NTFSResidentRecovery result;
+
+        writable = NativeWriteIO(volume, &write);
+        result = NTFSRecoverResidentWrite(&writable);
 
         if (!SameWriteMedia(volume))
             return ERROR_DEVICE_NOT_MOUNTED;
@@ -727,11 +731,11 @@ LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULON
             bug("[NTFS] Interrupted AROS log could not be verified, using the unreplayed read-only volume.\n");
             return 0;
         }
+        replay_io = &writable.image;
     }
 
-    /* General replay stays private to this mount. The original journal
-     * remains available for the next system to recover the volume. */
-    volume->native_replay = NTFSPrepareMountLogRecovery(&io, &status);
+    /* Replay that would change a home block remains in memory. */
+    volume->native_replay = NTFSPrepareMountLogRecovery(replay_io, &status);
     if (!SameWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
     if (status != NTFS_MOUNT_REPLAY_NONE)
@@ -740,6 +744,8 @@ LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULON
         volume->write_media_checked = TRUE;
     if (status == NTFS_MOUNT_REPLAY_SKIPPED)
         bug("[NTFS] Windows log replay unavailable, using the unreplayed read-only volume.\n");
+    if (status == NTFS_MOUNT_REPLAY_CLOSE_FAILED)
+        bug("[NTFS] Windows log close failed, using read-only replay.\n");
     return 0;
 }
 

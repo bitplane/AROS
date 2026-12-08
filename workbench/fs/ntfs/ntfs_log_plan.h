@@ -14,6 +14,7 @@ struct NTFSLogAnalysis {
     uint64_t newest;
     uint64_t records;
     uint64_t undo_records;
+    uint32_t newest_bytes;
     uint32_t dirty_pages;
     uint32_t transactions;
 };

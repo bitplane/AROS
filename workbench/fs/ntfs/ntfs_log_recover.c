@@ -382,6 +382,41 @@ void NTFSFreeLogRecovery(struct NTFSLogReplay *replay)
     free(replay);
 }
 
+/* The on-disk log can be closed without touching home blocks only if
+ * replay's final contents already match them. LSNs and protection tags
+ * belong to the recovery copy and need not be copied to the medium. */
+static int RecoveryHomesCurrent(const struct NTFSLogImage *image, const struct NTFSLogReplay *replay)
+{
+    uint8_t disk[4096];
+    unsigned i;
+
+    for (i = 0; i < replay->blocks_count; ++i) {
+        const struct Block *block = replay->blocks[i];
+
+        if (!block->changed)
+            continue;
+        if (block->bytes > sizeof(disk) ||
+            !NTFSLogImageRead(image, block->at, disk, block->bytes))
+            return 0;
+        if (block->kind != RAW) {
+            unsigned tag = NTFSGet16(block->data + 4), end;
+            uint16_t sequence = NTFSGet16(block->data + tag);
+
+            if (NTFSGet16(disk + 4) != tag ||
+                NTFSDecodeRecord(disk, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK)
+                return 0;
+            /* Compare the saved trailer words as part of the contents. */
+            NTFSPut64(disk + 8, NTFSGet64(block->data + 8));
+            NTFSPut16(disk + tag, sequence);
+            for (end = NTFS_LOG_SECTOR_BYTES; end <= block->bytes; end += NTFS_LOG_SECTOR_BYTES)
+                NTFSPut16(disk + end - 2, sequence);
+        }
+        if (memcmp(disk, block->data, block->bytes))
+            return 0;
+    }
+    return 1;
+}
+
 static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, unsigned block_limit,
                                                  const struct NTFSLogLimits *limits, int *hibernated,
                                                  enum NTFSMountReplayStatus *status)
@@ -450,13 +485,8 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     if (!updated || !NTFSLogImageSameStream(image, updated) ||
         !VerifyTargets(replay, updated))
         goto done;
-    if (!limits) {
-        struct NTFSLogRecord last;
-
-        if (!NTFSReadLogRecord(walk, replay->newest, &last))
-            goto done;
-        replay->newest_bytes = last.bytes;
-    }
+    if (!NTFSLogHasIncompleteTail(walk))
+        replay->newest_bytes = analysis.newest_bytes;
     checked = limits ? NTFSLogImageCheckMount(updated) : NTFSLogImageCheckRecovery(updated);
     if (hibernated)
         *hibernated = checked < 0;
@@ -485,7 +515,7 @@ struct NTFSLogReplay *NTFSPrepareLogRecovery(const struct NTFSImageIO *io, unsig
 }
 
 struct MountReads {
-    const struct NTFSLogSource *source;
+    const struct NTFSImageIO *io;
     uint32_t bytes_left, calls_left;
     int limited;
 };
@@ -500,7 +530,21 @@ static int ReadForMountReplay(void *context, uint64_t at, void *data, uint32_t b
     }
     reads->bytes_left -= bytes;
     --reads->calls_left;
-    return reads->source->read(reads->source->context, at, data, bytes);
+    return reads->io->volume.read(reads->io->volume.context, at, data, bytes);
+}
+
+static int WriteMountReplay(void *context, uint64_t at, const void *data, uint32_t bytes)
+{
+    struct MountReads *reads = context;
+
+    return reads->io->write(reads->io->volume.context, at, data, bytes);
+}
+
+static int FlushMountReplay(void *context)
+{
+    struct MountReads *reads = context;
+
+    return reads->io->flush(reads->io->volume.context);
 }
 
 struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
@@ -515,8 +559,12 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
         .dirty_clusters = 16384,
         .undo_records = 8192
     };
-    struct MountReads reads = { .source = &io->volume, .bytes_left = 32u * 1024 * 1024, .calls_left = 8192 };
-    struct NTFSImageIO bounded = { .volume = { &reads, io->volume.size, ReadForMountReplay } };
+    struct MountReads reads = { .io = io, .bytes_left = 32u * 1024 * 1024, .calls_left = 8192 };
+    struct NTFSImageIO bounded = {
+        .volume = { &reads, io->volume.size, ReadForMountReplay },
+        .write = io->write ? WriteMountReplay : NULL,
+        .flush = io->flush ? FlushMountReplay : NULL
+    };
     struct NTFSLogReplay *replay;
 
     /* The handler separately verifies an explicitly writable mount when
@@ -527,6 +575,21 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
         NTFSFreeLogRecovery(replay);
         *status = NTFS_MOUNT_REPLAY_SKIPPED;
         return NULL;
+    }
+    if (replay && replay->newest_bytes && bounded.write && bounded.flush) {
+        struct NTFSLogImage *image = NTFSOpenLogImage(&bounded);
+        int closed = image && RecoveryHomesCurrent(image, replay) ?
+            NTFSLogImageCloseMountRecovery(image, replay->newest, replay->newest_bytes) : 0;
+
+        NTFSCloseLogImage(image);
+        if (closed > 0) {
+            NTFSFreeLogRecovery(replay);
+            *status = NTFS_MOUNT_REPLAY_NONE;
+            return NULL;
+        }
+        /* A close failure leaves the verified read-only overlay usable. */
+        if (closed < 0)
+            *status = NTFS_MOUNT_REPLAY_CLOSE_FAILED;
     }
     if (replay) {
         unsigned i, kept = 0;
