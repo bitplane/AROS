@@ -23,7 +23,8 @@ enum NTFSLogPatchShape {
     NTFS_LOG_PATCH_ALLOCATION,
     NTFS_LOG_PATCH_MOVING_ALLOCATION,
     NTFS_LOG_PATCH_STRUCTURE,
-    NTFS_LOG_PATCH_INDEX_IMAGE
+    NTFS_LOG_PATCH_INDEX_IMAGE,
+    NTFS_LOG_PATCH_FILE_IMAGE
 };
 
 enum NTFSLogPatchShape NTFSLogFilePatchShape(const uint8_t *, unsigned, const struct NTFSLogPatch *, const uint8_t *);

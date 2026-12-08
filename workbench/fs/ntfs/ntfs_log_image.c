@@ -2063,6 +2063,51 @@ static uint8_t *ResidentDirectoryIndex(uint8_t *parent, uint64_t reference)
     return used - pos >= 4 && NTFSGet32(parent + pos) == UINT32_MAX ? index : NULL;
 }
 
+unsigned NTFSLogResidentDirectoryIndexOffset(uint8_t *record, uint64_t reference)
+{
+    uint8_t *index = ResidentDirectoryIndex(record, reference);
+
+    return index ? (unsigned)(index - record) : 0;
+}
+
+struct DirectoryRecordSearch {
+    uint64_t reference;
+    int found, stale;
+};
+
+static int FindDirectoryRecord(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    struct DirectoryRecordSearch *search = context;
+
+    if (child || (bytes && (bytes < FILE_NAME_BYTES || bytes != FILE_NAME_BYTES + 2u * key[64])))
+        return 0;
+    if (bytes) {
+        uint64_t reference = NTFSGet64(key - 16);
+
+        if (reference == search->reference)
+            search->found = 1;
+        else if ((reference & NTFS_REFERENCE_RECORD) == (search->reference & NTFS_REFERENCE_RECORD))
+            search->stale = 1;
+    }
+    return 1;
+}
+
+int NTFSLogImageDirectoryOmitsRecord(const struct NTFSLogImage *image, uint64_t parent, uint64_t reference)
+{
+    struct DirectoryRecordSearch search = { .reference = reference };
+    uint8_t record[FILE_RECORD_BYTES], *index;
+    unsigned first, used;
+
+    if (!ReadFileRecord(image, parent, record, &first, &used) ||
+        !(index = ResidentDirectoryIndex(record, parent)) ||
+        !NTFSLogVisitIndexKeys(index + NTFSGet16(index + 20), NTFSGet32(index + 16),
+                               1, FindDirectoryRecord, &search))
+        return -1;
+    if (search.found)
+        return 0;
+    return search.stale ? -1 : 1;
+}
+
 static uint8_t *FindDirectoryKey(uint8_t *index, const uint8_t *name, unsigned bytes,
                                  uint64_t reference)
 {

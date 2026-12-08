@@ -9,6 +9,7 @@
 #include "ntfs_log_memory.h"
 #include "ntfs_log_image.h"
 #include "ntfs_log_patch.h"
+#include "ntfs_log_write.h"
 #include "ntfs_record.h"
 
 #define RECOVERY_FILE_BYTES 1024u
@@ -47,6 +48,7 @@ struct Block {
     unsigned moving_attribute_offset;
     uint64_t first_patch_lsn;
     uint64_t observed_lsn;
+    uint64_t create_parent; /* set after both raw FILE images prove the home sectors */
     struct StructuralEdits *structure;
     uint8_t *bitmap_logged;
     uint8_t data[];
@@ -73,6 +75,8 @@ struct RecoveryView {
     const struct NTFSLogSource *source;
     const struct NTFSLogReplay *replay;
 };
+
+static void SetHomeProtection(uint8_t *, unsigned, unsigned, uint16_t, uint64_t);
 
 static const char *BlockMagic(enum Kind kind)
 {
@@ -278,6 +282,18 @@ static int DecodeRawFileCreate(const struct NTFSLogUpdate *update, uint64_t id, 
         NTFSGet32(record + 44) == id && !NTFSGet64(record + 32);
 }
 
+static int SectorsMatchImages(const uint8_t *disk, const uint8_t *before,
+                              const uint8_t *after, unsigned size)
+{
+    unsigned at;
+
+    for (at = 0; at < size; at += NTFS_LOG_SECTOR_BYTES)
+        if (memcmp(disk + at, before + at, NTFS_LOG_SECTOR_BYTES) &&
+            memcmp(disk + at, after + at, NTFS_LOG_SECTOR_BYTES))
+            return 0;
+    return 1;
+}
+
 static int UndoRawFileCreate(struct Block *block, const struct NTFSLogRecord *record,
                              const struct NTFSLogUpdate *update, uint8_t *created)
 {
@@ -297,6 +313,7 @@ static int UndoRawFileCreate(struct Block *block, const struct NTFSLogRecord *re
      * An unused slot can be all zeroes and has no FILE fixups to encode. */
     memcpy(block->data, update->undo_data, block->bytes);
     block->restored_create = block->changed = 1;
+    block->replay_shape = block->create_parent ? NTFS_LOG_PATCH_FILE_IMAGE : NTFS_LOG_PATCH_UNSAFE;
     return 1;
 }
 
@@ -452,6 +469,49 @@ static int PlanIndexImage(const struct NTFSLogImage *image, struct Block *block,
     return 1;
 }
 
+/* The decoded log image already carries the tag and LSN to publish. */
+static int EncodeDirectoryImage(const uint8_t *source, uint64_t reference, uint8_t *copy, uint8_t *output)
+{
+    unsigned fixup = NTFSGet16(source + 4);
+
+    memcpy(copy, source, RECOVERY_FILE_BYTES);
+    if (!NTFSLogResidentDirectoryIndexOffset(copy, reference) ||
+        NTFSEncodeRecord(copy, output, RECOVERY_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
+        return 0;
+    SetHomeProtection(output, RECOVERY_FILE_BYTES, fixup, NTFSGet16(source + fixup), NTFSGet64(source + 8));
+    return 1;
+}
+
+/* A whole resident directory can be restored to either logged version
+ * if every home sector matches one of the two protected images. */
+static int PlanDirectoryImage(const struct NTFSLogImage *image, struct Block *block,
+                              const struct NTFSLogRecord *record, const struct NTFSLogUpdate *update,
+                              const struct NTFSLogPatch *patch, uint8_t *scratch)
+{
+    const uint8_t *before = update->undo_data, *after = update->redo_data;
+    uint8_t *old = scratch + RECOVERY_FILE_BYTES, *new = old + RECOVERY_FILE_BYTES;
+    uint8_t *copy = new + RECOVERY_FILE_BYTES;
+    uint64_t id = block->vbo / RECOVERY_FILE_BYTES, reference;
+
+    if (block->kind != FILE_RECORD || id > UINT32_MAX ||
+        (id != ROOT_DIRECTORY_RECORD && id < FIRST_USER_FILE_RECORD) ||
+        block->observed_lsn != record->lsn ||
+        update->redo != NTFS_LOG_INITIALIZE_FILE || update->undo != NTFS_LOG_INITIALIZE_FILE ||
+        update->redo_present != RECOVERY_FILE_BYTES || update->redo_bytes != RECOVERY_FILE_BYTES ||
+        update->undo_bytes != RECOVERY_FILE_BYTES || patch->record_offset || patch->attribute_offset ||
+        NTFSGet64(before + 8) >= record->lsn || NTFSGet64(after + 8) != record->lsn)
+        return 0;
+    reference = id | (uint64_t)NTFSGet16(after + 16) << 48;
+    if (!(reference >> 48) ||
+        !EncodeDirectoryImage(before, reference, copy, old) ||
+        !EncodeDirectoryImage(after, reference, copy, new) ||
+        !NTFSLogImageRead(image, block->at, scratch, RECOVERY_FILE_BYTES) ||
+        !SectorsMatchImages(scratch, old, new, RECOVERY_FILE_BYTES))
+        return 0;
+    block->replay_shape = NTFS_LOG_PATCH_FILE_IMAGE;
+    return 1;
+}
+
 static int Apply(void *context, const struct NTFSLogTarget *target,
                  const struct NTFSLogRecord *record, const struct NTFSLogUpdate *update, int undo)
 {
@@ -514,6 +574,7 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
         block->observed_lsn = record->lsn;
     if (raw_file) {
         uint8_t *disk = zeroed + RECOVERY_FILE_BYTES;
+        struct NTFSNativeNewFile created;
 
         if (block->replay_shape == NTFS_LOG_PATCH_STRUCTURE)
             block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
@@ -534,15 +595,14 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
                 goto fail;
             return 1;
         }
-        if (block->changed || !NTFSLogImageRead(replay->image, block->at, disk, size))
+        if (block->changed || !NTFSLogImageRead(replay->image, block->at, disk, size) ||
+            !SectorsMatchImages(disk, update->undo_data, update->redo_data, size))
             goto fail;
+        if (NTFSLogImageCreateTarget(zeroed, &created) && (created.name.parent >> 48) &&
+            (created.name.parent & UINT64_C(0xffffffffffff)) != block->vbo / size)
+            block->create_parent = created.name.parent;
         if (!memcmp(disk, update->redo_data, size))
             return 1;
-        /* Every sector must be old or new, including a blank old slot. */
-        for (n = 0; n < size; n += NTFS_LOG_SECTOR_BYTES)
-            if (memcmp(disk + n, update->redo_data + n, NTFS_LOG_SECTOR_BYTES) &&
-                memcmp(disk + n, update->undo_data + n, NTFS_LOG_SECTOR_BYTES))
-                goto fail;
         memcpy(block->data, zeroed, size);
         block->valid = block->changed = 1;
         block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
@@ -558,12 +618,15 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
             goto fail;
         skipped = !undo && page_lsn >= record->lsn;
     }
-    if (block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE && block->observed_lsn != record->lsn)
+    if ((block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE ||
+         block->replay_shape == NTFS_LOG_PATCH_FILE_IMAGE) && block->observed_lsn != record->lsn)
         block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
-    if (!undo && PlanIndexImage(replay->image, block, record, update, &patch)) {
-        /* This update replaces the live leaf even if its LSN is already present. */
+    if (!undo && (PlanIndexImage(replay->image, block, record, update, &patch) ||
+                  PlanDirectoryImage(replay->image, block, record, update, &patch, zeroed))) {
+        /* A complete image also repairs a partially written home with the new LSN. */
         skipped = 0;
     } else if (block->replay_shape != NTFS_LOG_PATCH_INDEX_IMAGE &&
+               block->replay_shape != NTFS_LOG_PATCH_FILE_IMAGE &&
                (!replay->try_in_place || !PlanStructuralEdit(replay, block, record, update, &patch, undo, skipped))) {
         if (block->replay_shape == NTFS_LOG_PATCH_STRUCTURE)
             block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
@@ -594,7 +657,8 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
     if (kind == FILE_RECORD && (NTFSGet16(block->data + 22) & 1) &&
         NTFSGet16(block->data + 4) != 42 && NTFSGet32(block->data + 44) != block->vbo / size)
         goto fail;
-    if (patch.operation != NTFS_LOG_UPDATE_ROOT_DATA && patch.operation != NTFS_LOG_UPDATE_INDEX_DATA &&
+    if (block->replay_shape != NTFS_LOG_PATCH_FILE_IMAGE &&
+        patch.operation != NTFS_LOG_UPDATE_ROOT_DATA && patch.operation != NTFS_LOG_UPDATE_INDEX_DATA &&
         (undo || (patch.operation != NTFS_LOG_UPDATE_ROOT_NAME && patch.operation != NTFS_LOG_UPDATE_INDEX_NAME)))
         NTFSPut64(block->data + 8, undo ? replay->newest : record->lsn);
     block->valid = block->changed = 1;
@@ -613,6 +677,8 @@ static int EncodeUpdates(const struct NTFSLogReplay *replay, int mount)
 
     for (i = 0; i < replay->blocks_count; ++i) {
         struct Block *block = replay->blocks[i];
+        unsigned fixup = 0;
+        uint16_t sequence = 0;
 
         if (!block->changed || block->kind == RAW || block->restored_create)
             continue;
@@ -623,17 +689,33 @@ static int EncodeUpdates(const struct NTFSLogReplay *replay, int mount)
             (!NTFSLogValidateIndex(block->data, block->bytes) ||
              NTFSGet64(block->data + 16) != block->vbo / replay->geometry->cluster_bytes))
             goto done;
-        if (block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE) {
+        if (block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE ||
+            block->replay_shape == NTFS_LOG_PATCH_FILE_IMAGE) {
+            int root = block->kind == FILE_RECORD;
+            unsigned offset = 0;
+
+            if (root) {
+                uint64_t reference = block->vbo / RECOVERY_FILE_BYTES |
+                    (uint64_t)NTFSGet16(block->data + 16) << 48;
+
+                offset = NTFSLogResidentDirectoryIndexOffset(block->data, reference);
+                if (!offset)
+                    goto done;
+                fixup = NTFSGet16(block->data + 4);
+                sequence = NTFSGet16(block->data + fixup);
+            }
             /* A mixed home cannot establish the index order. Check
              * the reconstructed leaf before making it visible. */
             if (!collation)
                 collation = NTFSLogImageOpenCollation(replay->image);
-            if (!collation || !NTFSLogIndexNamesInOrder(block->data, block->bytes, 0, 0,
+            if (!collation || !NTFSLogIndexNamesInOrder(block->data, block->bytes, offset, root,
                                                         NTFSLogCompareIndexNames, collation))
                 goto done;
         }
         if (NTFSEncodeRecord(block->data, storage, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK)
             goto done;
+        if (fixup)
+            SetHomeProtection(storage, block->bytes, fixup, sequence, NTFSGet64(block->data + 8));
         memcpy(block->data, storage, block->bytes);
     }
     ok = 1;
@@ -642,7 +724,7 @@ done:
     return ok;
 }
 
-static int VerifyTargets(const struct NTFSLogReplay *replay, const struct NTFSLogImage *updated)
+static int VerifyTargets(struct NTFSLogReplay *replay, const struct NTFSLogImage *updated)
 {
     unsigned i;
 
@@ -651,9 +733,22 @@ static int VerifyTargets(const struct NTFSLogReplay *replay, const struct NTFSLo
 
         if (!block->changed)
             continue;
-        if (block->restored_create &&
-            !NTFSLogImageRecordBitmapClear(updated, block->vbo / RECOVERY_FILE_BYTES, block->at))
-            return 0;
+        if (block->restored_create) {
+            uint64_t id = block->vbo / RECOVERY_FILE_BYTES;
+
+            if (!NTFSLogImageRecordBitmapClear(updated, id, block->at))
+                return 0;
+            if (block->create_parent) {
+                uint16_t sequence = NTFSGet16(block->data + 16) + 1u;
+                uint64_t reference = id | (uint64_t)(sequence ? sequence : 1u) << 48;
+                int unlinked = NTFSLogImageDirectoryOmitsRecord(updated, block->create_parent, reference);
+
+                if (!unlinked)
+                    return 0;
+                if (unlinked < 0)
+                    replay->try_in_place = 0;
+            }
+        }
         if (NTFSLogImageTarget(updated, block->target.file, block->target.attribute,
                                block->vbo, block->at, block->bytes))
             continue;
@@ -837,20 +932,21 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
             block->replay_shape == NTFS_LOG_PATCH_MOVING_ALLOCATION;
         int structural = block->replay_shape == NTFS_LOG_PATCH_STRUCTURE;
         int index_image = block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE;
+        int file_image = block->replay_shape == NTFS_LOG_PATCH_FILE_IMAGE;
 
         if (!block->changed)
             continue;
         if (block->bytes > sizeof(disk) ||
             !NTFSLogImageRead(image, block->at, disk, block->bytes))
             return 0;
-        if (block->restored_create) {
-            /* The rollback preimage is already encoded, or is blank.
-             * A home that still needs this change uses read-only replay. */
-            if (memcmp(disk, block->data, block->bytes))
+        if (file_image || block->restored_create) {
+            if (!memcmp(disk, block->data, block->bytes))
+                continue;
+            if (!file_image ||
+                !NTFSLogImageTarget(image, block->target.file, block->target.attribute,
+                                    block->vbo, block->at, block->bytes))
                 return 0;
-            continue;
-        }
-        if (block->kind != RAW) {
+        } else if (block->kind != RAW) {
             tag = NTFSGet16(block->data + 4);
             if (NTFSGet16(disk + 4) != tag ||
                 (!index_image && NTFSDecodeRecord(disk, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK))
@@ -891,7 +987,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
         if (block->kind == RAW) {
             if (!BitmapChangesFit(image, block, disk))
                 return 0;
-        } else if (!index_image) {
+        } else if (!index_image && !file_image) {
             /* Keeping the original LSN preserves the redo decisions.
              * Keeping the fixup tag lets either sector be read after a
              * cut. The overlay still has the same logical contents. */
