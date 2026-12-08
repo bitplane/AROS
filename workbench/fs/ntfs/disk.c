@@ -534,25 +534,41 @@ static int ReadNativeVolume(void *context, uint64_t at, void *data, uint32_t byt
         !TransferDisk(volume, FALSE, at >> SECTORSIZE_SHIFT, bytes >> SECTORSIZE_SHIFT, data);
 }
 
+/* Allow one full pass over the largest log plus its restart and tail probes. */
+#define NATIVE_LOG_READ_BYTES (NTFS_NATIVE_LOG_BYTES + 64u * 1024)
+#define NATIVE_METADATA_READ_BYTES (32u * 1024 * 1024)
+
 struct NativeWrite {
     struct FSData *volume;
-    ULONG bytes_left, calls_left;
+    ULONG metadata_left, log_left, calls_left;
     BOOL attempted;
 };
+
+static int ReadNativePreflight(struct NativeWrite *write, ULONG *budget,
+                               uint64_t at, void *data, uint32_t bytes)
+{
+    /* After publication the writer only rereads the pending restarts. */
+    if (!write->attempted) {
+        if (bytes > *budget || !write->calls_left)
+            return 0;
+        *budget -= bytes;
+        --write->calls_left;
+    }
+    return ReadNativeVolume(write->volume, at, data, bytes);
+}
 
 static int ReadForNativeWrite(void *context, uint64_t at, void *data, uint32_t bytes)
 {
     struct NativeWrite *write = context;
 
-    /* The budget applies to preflight, before any bytes are changed.
-     * After publication the writer only rereads the pending restarts. */
-    if (!write->attempted) {
-        if (bytes > write->bytes_left || !write->calls_left)
-            return 0;
-        write->bytes_left -= bytes;
-        --write->calls_left;
-    }
-    return ReadNativeVolume(write->volume, at, data, bytes);
+    return ReadNativePreflight(write, &write->metadata_left, at, data, bytes);
+}
+
+static int ReadForNativeLog(void *context, uint64_t at, void *data, uint32_t bytes)
+{
+    struct NativeWrite *write = context;
+
+    return ReadNativePreflight(write, &write->log_left, at, data, bytes);
 }
 
 static int WriteForNativeWrite(void *context, uint64_t at, const void *data, uint32_t bytes)
@@ -585,11 +601,17 @@ static LONG UpdateNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, con
                                      ULONG bytes, BOOL resize)
 {
     struct FSData *volume = mft->data;
-    struct NativeWrite write = { .volume = volume, .bytes_left = 32u * 1024 * 1024, .calls_left = 8192 };
-    const struct NTFSImageIO io = {
-        .volume = { &write, (volume->total_sectors + 1) << SECTORSIZE_SHIFT, ReadForNativeWrite },
-        .write = WriteForNativeWrite,
-        .flush = FlushForNativeWrite
+    struct NativeWrite write = {
+        .volume = volume, .metadata_left = NATIVE_METADATA_READ_BYTES,
+        .log_left = NATIVE_LOG_READ_BYTES, .calls_left = 8192
+    };
+    const struct NTFSNativeIO io = {
+        .image = {
+            .volume = { &write, (volume->total_sectors + 1) << SECTORSIZE_SHIFT, ReadForNativeWrite },
+            .write = WriteForNativeWrite,
+            .flush = FlushForNativeWrite
+        },
+        .read_log = ReadForNativeLog
     };
     UBYTE committed[NTFS_NATIVE_FILE_BYTES];
     UQUAD size;
@@ -648,11 +670,17 @@ LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULON
     if (!SameWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
     if (volume->native_logging && volume->overwrite) {
-        struct NativeWrite write = { .volume = volume, .bytes_left = 32u * 1024 * 1024, .calls_left = 8192 };
-        const struct NTFSImageIO writable = {
-            .volume = { &write, io.volume.size, ReadForNativeWrite },
-            .write = WriteForNativeWrite,
-            .flush = FlushForNativeWrite
+        struct NativeWrite write = {
+            .volume = volume, .metadata_left = NATIVE_METADATA_READ_BYTES,
+            .log_left = NATIVE_LOG_READ_BYTES, .calls_left = 8192
+        };
+        const struct NTFSNativeIO writable = {
+            .image = {
+                .volume = { &write, io.volume.size, ReadForNativeWrite },
+                .write = WriteForNativeWrite,
+                .flush = FlushForNativeWrite
+            },
+            .read_log = ReadForNativeLog
         };
         enum NTFSResidentRecovery result = NTFSRecoverResidentWrite(&writable);
 

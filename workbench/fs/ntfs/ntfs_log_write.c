@@ -318,30 +318,54 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart, uint8
 }
 
 
-static int LogPagesAtOrBelow(const struct NTFSLogSource *source, const struct NTFSLogRestart *restart,
-                             uint8_t *scratch, uint64_t ceiling)
+static int ErasedBytes(const uint8_t *page, unsigned bytes)
+{
+    unsigned i;
+
+    for (i = 0; i < bytes; i += 4)
+        if (NTFSGet32(page + i) != UINT32_MAX)
+            return 0;
+    return 1;
+}
+
+/* Batch device reads while validating each record page separately. A
+ * missing restart means the caller must prove the whole body is erased. */
+static int CheckLogBody(const struct NTFSLogSource *source, const struct NTFSLogRestart *restart,
+                        uint64_t ceiling)
 {
     const uint64_t first = 2 * NTFS_WRITE_LOG_PAGE;
-    uint64_t home, at;
+    const uint64_t home = first + (restart && restart->major == 2 ? 32u : 2u) * NTFS_WRITE_LOG_PAGE;
+    const unsigned buffer_bytes = 8 * NTFS_WRITE_LOG_PAGE;
+    uint8_t *buffer = malloc(buffer_bytes);
+    uint64_t at;
+    uint32_t bytes;
+    int ok = 0;
 
-    home = first + (restart->major == 1 ? 2u : 32u) * NTFS_WRITE_LOG_PAGE;
-    for (at = first; at < source->size; at += NTFS_WRITE_LOG_PAGE) {
-        unsigned pos = 0;
-        uint64_t last;
+    if (!buffer || source->size % NTFS_WRITE_LOG_PAGE)
+        goto done;
+    for (at = first; at < source->size; at += bytes) {
+        unsigned pos;
 
-        if (!source->read(source->context, at, scratch, NTFS_WRITE_LOG_PAGE))
-            return 0;
-        while (pos < NTFS_WRITE_LOG_PAGE && NTFSGet32(scratch + pos) == UINT32_MAX)
-            pos += 4;
-        if (pos == NTFS_WRITE_LOG_PAGE)
-            continue;
-        if (!NTFSDecodeLogPage(scratch, restart))
-            return 0;
-        last = restart->major == 1 && at < home ? NTFSGet64(scratch + 32) : NTFSGet64(scratch + 8);
-        if (last > ceiling || NTFSGet64(scratch + 32) > ceiling)
-            return 0;
+        bytes = source->size - at < buffer_bytes ? (unsigned)(source->size - at) : buffer_bytes;
+        if (!source->read(source->context, at, buffer, bytes))
+            goto done;
+        for (pos = 0; pos < bytes; pos += NTFS_WRITE_LOG_PAGE) {
+            uint8_t *page = buffer + pos;
+            uint64_t last;
+
+            if (ErasedBytes(page, NTFS_WRITE_LOG_PAGE))
+                continue;
+            if (!restart || !NTFSDecodeLogPage(page, restart))
+                goto done;
+            last = restart->major == 1 && at + pos < home ? NTFSGet64(page + 32) : NTFSGet64(page + 8);
+            if (last > ceiling || NTFSGet64(page + 32) > ceiling)
+                goto done;
+        }
     }
-    return 1;
+    ok = 1;
+done:
+    free(buffer);
+    return ok;
 }
 
 /* A clean restart can still coexist with a newer log page. Do
@@ -358,7 +382,7 @@ static int CleanWriteLogFloor(const struct NTFSLogSource *source, const uint8_t 
          restart.record_header != LOG_HEADER || restart.page_data != LOG_DATA ||
          restart.sequence_bits != 64 - LogOffsetBits(source->size))))
         return 0;
-    if (!LogPagesAtOrBelow(source, &restart, scratch, restart.lsn))
+    if (!CheckLogBody(source, &restart, restart.lsn))
         return 0;
     *floor = restart.lsn;
     return 1;
@@ -494,27 +518,6 @@ static int WriteResidentHomes(const struct NTFSLogImage *image, const uint64_t *
     return 1;
 }
 
-static int ErasedBytes(const uint8_t *page, unsigned bytes)
-{
-    unsigned i;
-
-    for (i = 0; i < bytes; i += 4)
-        if (NTFSGet32(page + i) != UINT32_MAX)
-            return 0;
-    return 1;
-}
-
-static int EmptyLogBody(const struct NTFSLogSource *source, uint8_t *page)
-{
-    uint64_t at;
-
-    for (at = 2 * NTFS_WRITE_LOG_PAGE; at < source->size; at += NTFS_WRITE_LOG_PAGE)
-        if (!source->read(source->context, at, page, NTFS_WRITE_LOG_PAGE) ||
-            !ErasedBytes(page, NTFS_WRITE_LOG_PAGE))
-            return 0;
-    return 1;
-}
-
 static int BuildEmptyRestart(uint8_t *scratch, uint8_t *clean, uint64_t size)
 {
     BuildLogRestart(scratch, size, 0, 0, 0);
@@ -536,7 +539,7 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
     int ok = 0;
 
     if (source->size < NTFS_WRITE_LOG_HOME + (count + 1) * NTFS_WRITE_LOG_PAGE ||
-        source->size > NTFS_MOUNT_LOG_BYTES || source->size % NTFS_WRITE_LOG_PAGE)
+        source->size > NTFS_NATIVE_LOG_BYTES || source->size % NTFS_WRITE_LOG_PAGE)
         goto done;
     scratch = calloc(3 + count, NTFS_WRITE_LOG_PAGE);
     if (!scratch)
@@ -555,7 +558,7 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
         uint8_t *clean = scratch + NTFS_WRITE_LOG_PAGE;
 
         if (!NTFSLogImageNativePlacement(image) || NTFSLogImageCheckWritableMount(image) != 1 ||
-            !EmptyLogBody(source, scratch) || !NTFSLogImageWriteLSN(image, &floor) ||
+            !CheckLogBody(source, NULL, 0) || !NTFSLogImageWriteLSN(image, &floor) ||
             !BuildEmptyRestart(scratch, clean, source->size) || !NTFSLogImagePublishRestarts(image, clean))
             goto done;
         log_lsn = 0;
@@ -591,7 +594,7 @@ done:
     return ok;
 }
 
-int NTFSCommitResidentWrite(const struct NTFSImageIO *io, uint64_t id, uint16_t sequence,
+int NTFSCommitResidentWrite(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
                              unsigned offset, const uint8_t *data, unsigned bytes, uint8_t *committed)
 {
     struct NTFSLogImage *image = NULL;
@@ -599,7 +602,7 @@ int NTFSCommitResidentWrite(const struct NTFSImageIO *io, uint64_t id, uint16_t 
     uint8_t before[NTFS_NATIVE_FILE_BYTES];
     int ok = 0;
 
-    if (io->flush && io->write && sequence && (image = NTFSOpenLogImage(io)) &&
+    if (io->image.flush && io->image.write && sequence && (image = NTFSOpenNativeLogImage(io)) &&
         NTFSLogImageCanRecover(image) &&
         NTFSLogImageResidentWrite(image, &change, before, id, offset, data, bytes) &&
         NTFSGet16(before + 16) == sequence)
@@ -608,7 +611,7 @@ int NTFSCommitResidentWrite(const struct NTFSImageIO *io, uint64_t id, uint16_t 
     return ok;
 }
 
-int NTFSCommitResidentResize(const struct NTFSImageIO *io, uint64_t id, uint16_t sequence,
+int NTFSCommitResidentResize(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
                               unsigned size, unsigned offset, const uint8_t *data, uint8_t *committed)
 {
     struct NTFSLogImage *image = NULL;
@@ -616,7 +619,7 @@ int NTFSCommitResidentResize(const struct NTFSImageIO *io, uint64_t id, uint16_t
     uint8_t *home = NULL;
     int ok = 0;
 
-    if (!io->flush || !io->write || !sequence || !(image = NTFSOpenLogImage(io)) ||
+    if (!io->image.flush || !io->image.write || !sequence || !(image = NTFSOpenNativeLogImage(io)) ||
         !NTFSLogImageCanRecover(image))
         goto done;
     resize = malloc(sizeof(*resize));
@@ -857,7 +860,7 @@ static enum NTFSResidentRecovery RepairEmptyRestarts(const struct NTFSLogImage *
                 memcmp(raw + at, work->clean + at, NTFS_LOG_SECTOR_BYTES))
                 return NTFS_RESIDENT_RECOVERY_NONE;
     }
-    if (!repair || !EmptyLogBody(source, work->scratch) || NTFSLogImageCheckWritableMount(image) != 1)
+    if (!repair || !CheckLogBody(source, NULL, 0) || NTFSLogImageCheckWritableMount(image) != 1)
         return NTFS_RESIDENT_RECOVERY_NONE;
     for (copy = 2; copy-- > 0;)
         if ((repair & (1u << copy)) && !NTFSLogImagePublishRestart(image, copy, work->clean))
@@ -892,7 +895,7 @@ static int PrepareStagedRestart(struct ResidentRecovery *work, const struct NTFS
     return 1;
 }
 
-enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
+enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io)
 {
     struct NTFSLogImage *image = NULL;
     const struct NTFSLogSource *source;
@@ -908,12 +911,12 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
     enum NTFSResidentRecovery result = NTFS_RESIDENT_RECOVERY_NONE;
     int staged;
 
-    if (!io->write || !io->flush || !(image = NTFSOpenLogImage(io)) ||
+    if (!io->image.write || !io->image.flush || !(image = NTFSOpenNativeLogImage(io)) ||
         !NTFSLogImageCanRecover(image) || !NTFSLogImageNativePlacement(image))
         goto done;
     source = NTFSLogImageSource(image);
     if (source->size < NTFS_WRITE_LOG_HOME + 2 * NTFS_WRITE_LOG_PAGE ||
-        source->size > NTFS_MOUNT_LOG_BYTES || source->size % NTFS_WRITE_LOG_PAGE)
+        source->size > NTFS_NATIVE_LOG_BYTES || source->size % NTFS_WRITE_LOG_PAGE)
         goto done;
     work = calloc(1, sizeof(*work));
     if (!work || !source->read(source->context, 0, work->restarts, sizeof(work->restarts)))
@@ -960,7 +963,7 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
         goto done;
     }
     other = authority ^ 1u;
-    if (!LogPagesAtOrBelow(source, &restart[authority], work->scratch, writer.clean_lsn) ||
+    if (!CheckLogBody(source, &restart[authority], writer.clean_lsn) ||
         NTFSLogImageCheckWritableMount(image) != 1)
         goto done;
 

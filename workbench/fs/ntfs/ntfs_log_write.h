@@ -7,6 +7,8 @@
 
 #include "ntfs_log_image.h"
 
+/* Native commit/repair validates log pages without building a replay overlay. */
+#define NTFS_NATIVE_LOG_BYTES (64u * 1024 * 1024)
 #define NTFS_WRITE_LOG_PAGE 4096u
 #define NTFS_WRITE_LOG_HOME (4u * NTFS_WRITE_LOG_PAGE)
 #define NTFS_STAGE_MAX_WRITES 256u
@@ -31,11 +33,17 @@ struct NTFSResidentResize {
     uint8_t after[NTFS_RESIZE_RECORDS][NTFS_NATIVE_FILE_BYTES];
 };
 
-int NTFSCommitResidentResize(const struct NTFSImageIO *, uint64_t, uint16_t,
+struct NTFSNativeIO {
+    struct NTFSImageIO image;
+    int (*read_log)(void *, uint64_t, void *, uint32_t);
+};
+
+struct NTFSLogImage *NTFSOpenNativeLogImage(const struct NTFSNativeIO *);
+int NTFSCommitResidentResize(const struct NTFSNativeIO *, uint64_t, uint16_t,
                               unsigned, unsigned, const uint8_t *, uint8_t *);
 int NTFSLogImageLoadResize(const struct NTFSLogImage *, struct NTFSResidentResize *, uint64_t);
 int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSResidentResize *, unsigned);
-int NTFSCommitResidentWrite(const struct NTFSImageIO *, uint64_t, uint16_t,
+int NTFSCommitResidentWrite(const struct NTFSNativeIO *, uint64_t, uint16_t,
                              unsigned, const uint8_t *, unsigned, uint8_t *);
 int NTFSStageResidentWrites(const struct NTFSImageIO *, const struct NTFSStagedWrite *, unsigned);
 enum NTFSResidentRecovery {
@@ -43,7 +51,7 @@ enum NTFSResidentRecovery {
     NTFS_RESIDENT_RECOVERY_COMPLETE,
     NTFS_RESIDENT_RECOVERY_IO_ERROR
 };
-enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *);
+enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *);
 int NTFSLogImageDescribeResident(const struct NTFSLogImage *, struct NTFSResidentWrite *,
                                  const uint8_t *, uint64_t);
 int NTFSLogImageResidentWrite(const struct NTFSLogImage *, struct NTFSResidentWrite *,

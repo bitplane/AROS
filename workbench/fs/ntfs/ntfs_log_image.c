@@ -51,16 +51,17 @@ struct DataStream {
 struct NTFSLogImage {
     struct NTFSLogSource source;
     struct NTFSImageIO io;
+    int (*read_log)(void *, uint64_t, void *, uint32_t);
     struct NTFSLogGeometry geometry;
     uint64_t mirror;
     struct DataStream mft;
     struct DataStream log;
 };
 
-static int ReadAt(const struct NTFSImageIO *io, uint64_t offset, void *out, uint32_t bytes)
+static int ReadAt(const struct NTFSLogSource *source, uint64_t offset, void *out, uint32_t bytes)
 {
-    return offset <= io->volume.size && bytes <= io->volume.size - offset &&
-        io->volume.read(io->volume.context, offset, out, bytes);
+    return offset <= source->size && bytes <= source->size - offset &&
+        source->read(source->context, offset, out, bytes);
 }
 
 static uint64_t RunInteger(const uint8_t *p, unsigned bytes)
@@ -168,11 +169,14 @@ static int FindData(uint8_t *record, const struct NTFSLogImage *image, struct Da
 static int ReadStream(const struct NTFSLogImage *image, const struct DataStream *stream,
                       uint64_t offset, void *buffer, uint32_t bytes)
 {
+    struct NTFSLogSource source = image->io.volume;
     uint8_t *out = buffer;
     unsigned i;
 
     if (offset > stream->size || bytes > stream->size - offset)
         return 0;
+    if (stream == &image->log && image->read_log)
+        source.read = image->read_log;
     for (i = 0; bytes && i < stream->count; ++i) {
         const struct DataRun *run = &stream->runs[i];
         uint64_t extent = run->clusters * image->geometry.cluster_bytes;
@@ -183,7 +187,7 @@ static int ReadStream(const struct NTFSLogImage *image, const struct DataStream 
             continue;
         }
         part = extent - offset < bytes ? extent - offset : bytes;
-        if (!ReadAt(&image->io, run->lcn * image->geometry.cluster_bytes + offset, out, part))
+        if (!ReadAt(&source, run->lcn * image->geometry.cluster_bytes + offset, out, part))
             return 0;
         out += part;
         bytes -= part;
@@ -206,7 +210,7 @@ struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *io)
     uint64_t sectors, mft;
     unsigned sectors_per_cluster;
 
-    if (!ReadAt(io, 0, boot, sizeof(boot)) || memcmp(boot + 3, "NTFS    ", 8) ||
+    if (!ReadAt(&io->volume, 0, boot, sizeof(boot)) || memcmp(boot + 3, "NTFS    ", 8) ||
         NTFSGet16(boot + 11) != BOOT_SECTOR_BYTES || NTFSGet16(boot + 510) != 0xaa55)
         return NULL;
     sectors = NTFSGet64(boot + 40);
@@ -221,6 +225,7 @@ struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *io)
     if (!image)
         return NULL;
     image->io = *io;
+    image->read_log = NULL;
     image->geometry.cluster_bytes = sectors_per_cluster * BOOT_SECTOR_BYTES;
     image->geometry.clusters = sectors / sectors_per_cluster;
     image->geometry.index_bytes = boot[68] <= 8 ? boot[68] * image->geometry.cluster_bytes :
@@ -228,7 +233,7 @@ struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *io)
     image->mirror = NTFSGet64(boot + 56);
 
     if (!mft || mft >= image->geometry.clusters ||
-        !ReadAt(io, mft * image->geometry.cluster_bytes, record, sizeof(record)) ||
+        !ReadAt(&io->volume, mft * image->geometry.cluster_bytes, record, sizeof(record)) ||
         !FindData(record, image, &image->mft) || image->mft.runs[0].lcn != mft ||
         !ReadStream(image, &image->mft, LOG_FILE_RECORD * FILE_RECORD_BYTES, record, sizeof(record)) ||
         !FindData(record, image, &image->log))
@@ -239,6 +244,15 @@ struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *io)
 fail:
     free(image);
     return NULL;
+}
+
+struct NTFSLogImage *NTFSOpenNativeLogImage(const struct NTFSNativeIO *io)
+{
+    struct NTFSLogImage *image = NTFSOpenLogImage(&io->image);
+
+    if (image)
+        image->read_log = io->read_log;
+    return image;
 }
 
 void NTFSCloseLogImage(struct NTFSLogImage *image)
@@ -266,7 +280,7 @@ static int ImageBounds(const struct NTFSLogImage *image, uint64_t at, uint32_t b
 
 int NTFSLogImageRead(const struct NTFSLogImage *image, uint64_t at, void *data, uint32_t bytes)
 {
-    return ImageBounds(image, at, bytes) && ReadAt(&image->io, at, data, bytes);
+    return ImageBounds(image, at, bytes) && ReadAt(&image->io.volume, at, data, bytes);
 }
 
 int NTFSLogImageWrite(const struct NTFSLogImage *image, uint64_t at, const void *data, uint32_t bytes)
@@ -783,13 +797,13 @@ int NTFSLogImageCanRecover(const struct NTFSLogImage *image)
     uint8_t boot[BOOT_SECTOR_BYTES], backup[BOOT_SECTOR_BYTES];
 
     if (!image->mirror || image->mirror >= image->geometry.clusters ||
-        image->geometry.index_bytes != 4096 || !ReadAt(&image->io, 0, boot, sizeof(boot)))
+        image->geometry.index_bytes != 4096 || !ReadAt(&image->io.volume, 0, boot, sizeof(boot)))
         return 0;
     sectors = NTFSGet64(boot + 40);
     /* A native volume image ends with its backup boot sector and has no
      * AROS journal tail. Recovery never clears the AROS journal. */
     return image->io.volume.size / BOOT_SECTOR_BYTES == sectors + 1 &&
-        !(image->io.volume.size % BOOT_SECTOR_BYTES) && ReadAt(&image->io, sectors * BOOT_SECTOR_BYTES, backup, sizeof(backup)) &&
+        !(image->io.volume.size % BOOT_SECTOR_BYTES) && ReadAt(&image->io.volume, sectors * BOOT_SECTOR_BYTES, backup, sizeof(backup)) &&
         !memcmp(boot, backup, sizeof(boot));
 }
 
@@ -980,7 +994,7 @@ int NTFSLogImageWriteLSN(const struct NTFSLogImage *image, uint64_t *floor)
         goto done;
     scan->newest = 0;
     if (CheckRecoveredRecords(image, buffer, scan) != 1 ||
-        !ReadAt(&image->io, mirror, buffer, 4 * FILE_RECORD_BYTES))
+        !ReadAt(&image->io.volume, mirror, buffer, 4 * FILE_RECORD_BYTES))
         goto done;
     for (i = 0; i < 4; ++i) {
         uint8_t *record = buffer + i * FILE_RECORD_BYTES;
