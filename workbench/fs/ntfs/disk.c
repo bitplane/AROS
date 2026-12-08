@@ -697,6 +697,88 @@ LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE 
     return NativeWriteError(&write);
 }
 
+struct NativeCreateLock {
+    struct FSData *volume;
+    struct ExtFileLock *lock;
+    const char *name;
+    UQUAD parent;
+    unsigned ordinal;
+    BOOL directory;
+    LONG error;
+};
+
+/* Reserve all DOS lock resources before the new name becomes durable. */
+static int ReserveNativeCreateLock(void *context, uint64_t id, unsigned ordinal, const uint8_t *record)
+{
+    struct NativeCreateLock *create = context;
+    struct DirEntry entry = { .data = create->volume, .cluster = create->parent * create->volume->mft_size,
+        .no = 0xfffffffeUL, .entrytype = create->directory ? ATTR_DIRECTORY : ATTR_ARCHIVE,
+        .entryname = (char *)create->name };
+    struct NTFSMFTEntry *mft;
+
+    create->ordinal = ordinal;
+    create->error = ERROR_NO_FREE_STORE;
+    mft = AllocMem(sizeof(*mft), MEMF_ANY | MEMF_CLEAR);
+    if (!mft)
+        return 0;
+    mft->data = create->volume;
+    mft->mftrec_no = id;
+    mft->indexed_sequence = NTFSGet16(record + 16);
+    mft->index_vcn = ~(UQUAD)0;
+    mft->buf = AllocMem(NTFS_NATIVE_FILE_BYTES, MEMF_ANY);
+    entry.entry = mft;
+    if (mft->buf) {
+        memcpy(mft->buf, record, NTFS_NATIVE_FILE_BYTES);
+        create->error = LockFile(&entry, create->directory ? SHARED_LOCK : EXCLUSIVE_LOCK, &create->lock);
+    }
+    if (entry.entry) {
+        if (entry.entry->buf)
+            FreeMem(entry.entry->buf, NTFS_NATIVE_FILE_BYTES);
+        FreeMem(entry.entry, sizeof(*entry.entry));
+    }
+    return create->error == 0;
+}
+
+LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *encoded, ULONG units,
+                            const char *name, BOOL directory, struct ExtFileLock **lock, unsigned *ordinal)
+{
+    struct NativeWrite write;
+    const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
+    struct NativeCreateLock create = { .volume = volume, .parent = parent & 0xffffffffffffULL,
+        .name = name, .directory = directory };
+    struct NTFSNativeNewFile file = { .name = { parent, encoded, units }, .directory = directory };
+    UBYTE committed[2 * NTFS_NATIVE_FILE_BYTES];
+    struct DateStamp date;
+    UQUAD now;
+    enum NTFSNativeCreate result;
+
+    if (volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
+        return ERROR_NOT_IMPLEMENTED;
+    if (!CheckWriteMedia(volume))
+        return ERROR_DEVICE_NOT_MOUNTED;
+    DateStamp(&date);
+    if (!DateStampToNTFS(&date, &now))
+        return ERROR_BAD_NUMBER;
+    file.time = AROS_LE2QUAD(now);
+    result = NTFSCommitCreate(&io, &file, ReserveNativeCreateLock, &create, committed);
+    if (result == NTFS_NATIVE_CREATE_COMPLETE && CheckWriteMedia(volume) &&
+        NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") == NTFS_RECORD_OK) {
+        memcpy(create.lock->entry->entry->buf, committed, NTFS_NATIVE_FILE_BYTES);
+        *lock = create.lock;
+        *ordinal = create.ordinal;
+        return 0;
+    }
+    if (create.lock)
+        FreeLock(create.lock);
+    if (result == NTFS_NATIVE_CREATE_EXISTS)
+        return ERROR_OBJECT_EXISTS;
+    if (result == NTFS_NATIVE_CREATE_NO_SPACE)
+        return ERROR_DISK_FULL;
+    if (result == NTFS_NATIVE_CREATE_CANCELLED)
+        return create.error;
+    return NativeWriteError(&write);
+}
+
 LONG DeleteNativeFileRecord(struct NTFSMFTEntry *mft)
 {
     struct FSData *volume = mft->data;

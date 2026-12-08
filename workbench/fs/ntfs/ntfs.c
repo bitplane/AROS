@@ -4925,6 +4925,48 @@ done:
     return err;
 }
 
+LONG CreateNativeEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
+                       BOOL is_directory, struct ExtFileLock **result)
+{
+    struct FSData *volume = glob->data;
+    struct ExtFileLock *created;
+    UBYTE filename[NTFS_MAX_UTF8_NAME + 1], encoded[2 * NTFS_MAX_NAME_UNITS];
+    UQUAD parent = MFT_REC_ROOT, reference;
+    unsigned ordinal, units;
+    LONG err;
+
+    if (relative) {
+        const struct NTFSMFTEntry *entry = relative->entry ? relative->entry->entry : NULL;
+
+        if (relative->data != volume)
+            return ERROR_DEVICE_NOT_MOUNTED;
+        if (!(relative->gl->attr & ATTR_DIRECTORY))
+            return ERROR_OBJECT_WRONG_TYPE;
+        parent = relative->gl->first_cluster / volume->mft_size;
+        if (parent != MFT_REC_ROOT && (!entry || entry->mftrec_no != parent || !entry->indexed_sequence))
+            return ERROR_DEVICE_NOT_MOUNTED;
+        reference = parent | (entry ? (UQUAD)entry->indexed_sequence << 48 : 0);
+    } else {
+        reference = parent;
+    }
+    if (length >= sizeof(filename))
+        return ERROR_INVALID_COMPONENT_NAME;
+    units = NTFSNameToDisk(volume, name, length, encoded, TRUE);
+    if (!units)
+        return ERROR_INVALID_COMPONENT_NAME;
+    memcpy(filename, name, length);
+    filename[length] = 0;
+    err = CreateNativeFileRecord(volume, reference, encoded, units, (const char *)filename,
+                                 is_directory, &created, &ordinal);
+    if (err)
+        return err;
+    PublishIndexEdit(volume, created->gl->dir_cluster, created->gl, ordinal, TRUE);
+    created->can_overwrite = !is_directory;
+    NotifyNameChanged(volume, created->entry->entry->mftrec_no, parent);
+    *result = created;
+    return 0;
+}
+
 LONG DeleteNativeEntry(struct ExtFileLock *lock)
 {
     struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;

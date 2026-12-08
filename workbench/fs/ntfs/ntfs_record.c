@@ -73,6 +73,15 @@ enum NTFSRecordResult NTFSEncodeRecord(void *record, void *disk_record, uint32_t
 }
 
 
+uint32_t NTFSSecurityHash(const uint8_t *sd, uint32_t size)
+{
+    uint32_t hash = 0, offset;
+
+    for (offset = 0; size - offset >= 4; offset += 4)
+        hash = ((hash << 3) | (hash >> 29)) + NTFSGet32(sd + offset);
+    return hash;
+}
+
 int NTFSCompareFileNameValues(const uint8_t *a, uint32_t a_bytes, const uint8_t *b, uint32_t b_bytes)
 {
     int order = memcmp(a, b, a_bytes < b_bytes ? a_bytes : b_bytes);

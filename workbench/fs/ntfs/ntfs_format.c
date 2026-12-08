@@ -326,13 +326,9 @@ static void MakeDescriptor(uint8_t *sd, int root)
 
 static void MakeSecurityEntry(uint8_t *entry, int root)
 {
-    uint32_t hash = 0, i;
-
     memset(entry, 0, SDS_ENTRY_BYTES);
     MakeDescriptor(entry + 20, root);
-    for (i = 20; i < SDS_ENTRY_BYTES; i += 4)
-        hash = ((hash << 3) | (hash >> 29)) + NTFSGet32(entry + i);
-    NTFSPut32(entry, hash);
+    NTFSPut32(entry, NTFSSecurityHash(entry + 20, SECURITY_BYTES));
     NTFSPut32(entry + 4, root ? ROOT_SECURITY_ID : DEFAULT_SECURITY_ID);
     NTFSPut64(entry + 8, root ? SDS_ENTRY_SPAN : 0);
     NTFSPut32(entry + 16, SDS_ENTRY_BYTES);

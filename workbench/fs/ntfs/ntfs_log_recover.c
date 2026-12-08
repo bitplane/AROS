@@ -134,8 +134,8 @@ static int OperationKind(unsigned op, const struct NTFSLogTarget *target, enum K
         *kind = INDEX_RECORD;
         return target->attribute == 0xa0;
     case NTFS_LOG_UPDATE_NONRESIDENT:
-        *kind = target->attribute == 0xa0 ? INDEX_RECORD : RAW;
-        return !mft;
+        *kind = mft ? FILE_RECORD : target->attribute == 0xa0 ? INDEX_RECORD : RAW;
+        return 1;
     case NTFS_LOG_SET_BITS:
     case NTFS_LOG_CLEAR_BITS:
         *kind = RAW;
@@ -204,6 +204,34 @@ static int PatchRaw(struct NTFSLogReplay *replay, const uint8_t *lcns, unsigned 
     return 1;
 }
 
+/* Native creation logs the protected bytes so a replayer can replace
+ * an inactive slot. Recognize this form for read-only replay as well. */
+static int DecodeRawFileCreate(const struct NTFSLogUpdate *update, uint64_t id, uint64_t lsn, uint8_t *record)
+{
+    static const uint8_t blank[RECOVERY_FILE_BYTES];
+    uint16_t previous = 0, sequence;
+
+    if (id < FIRST_USER_FILE_RECORD || id > UINT32_MAX || update->undo != NTFS_LOG_UPDATE_NONRESIDENT ||
+        update->redo_bytes != RECOVERY_FILE_BYTES || update->redo_present != RECOVERY_FILE_BYTES ||
+        update->undo_bytes != RECOVERY_FILE_BYTES)
+        return 0;
+    if (memcmp(update->undo_data, blank, sizeof(blank))) {
+        memcpy(record, update->undo_data, RECOVERY_FILE_BYTES);
+        if (NTFSDecodeRecord(record, RECOVERY_FILE_BYTES, "FILE") != NTFS_RECORD_OK ||
+            (NTFSGet16(record + 22) & ~2u) || NTFSGet16(record + 18) || NTFSGet64(record + 32) ||
+            NTFSGet64(record + 8) >= lsn ||
+            (NTFSGet16(record + 4) != 42 && NTFSGet32(record + 44) != id))
+            return 0;
+        previous = NTFSGet16(record + 16);
+    }
+    sequence = previous == UINT16_MAX ? 1 : previous + 1;
+    memcpy(record, update->redo_data, RECOVERY_FILE_BYTES);
+    return NTFSDecodeRecord(record, RECOVERY_FILE_BYTES, "FILE") == NTFS_RECORD_OK &&
+        (NTFSGet16(record + 22) & ~2u) == 1 && NTFSGet16(record + 18) == 1 &&
+        NTFSGet64(record + 8) == lsn && NTFSGet16(record + 16) == sequence &&
+        NTFSGet32(record + 44) == id && !NTFSGet64(record + 32);
+}
+
 static int Apply(void *context, const struct NTFSLogTarget *target,
                  const struct NTFSLogRecord *record, const struct NTFSLogUpdate *update, int undo)
 {
@@ -223,7 +251,7 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
     enum Kind kind;
     struct Block *block;
     uint8_t zeroed[4096];
-    int initialize;
+    int initialize, raw_file;
 
     /* NTFSVisitLogUpdates has checked the LCN array and both payload ranges. */
     if (vcn > UINT64_MAX / replay->geometry->cluster_bytes ||
@@ -249,8 +277,9 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
         return 1;
     }
     size = kind == FILE_RECORD ? RECOVERY_FILE_BYTES : replay->geometry->index_bytes;
-    if (NTFSGet16(body + 22) * 512u != size || at + size > (uint64_t)count * replay->geometry->cluster_bytes ||
-        at % size)
+    raw_file = kind == FILE_RECORD && patch.operation == NTFS_LOG_UPDATE_NONRESIDENT;
+    if (NTFSGet16(body + 22) * 512u != (raw_file ? 0 : size) ||
+        at + size > (uint64_t)count * replay->geometry->cluster_bytes || at % size)
         goto fail;
     first = at / replay->geometry->cluster_bytes;
     lcn = NTFSGet64(lcns + 8 * first);
@@ -261,6 +290,34 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
                       vcn * replay->geometry->cluster_bytes + at, size, kind, target);
     if (!block)
         goto fail;
+    if (raw_file) {
+        uint8_t *disk = zeroed + RECOVERY_FILE_BYTES;
+
+        if (undo || patch.record_offset || patch.attribute_offset ||
+            !DecodeRawFileCreate(update, block->vbo / size, record->lsn, zeroed))
+            goto fail;
+        if (block->valid && NTFSGet64(block->data + 8) > record->lsn) {
+            if (NTFSGet64(block->data + 8) > replay->newest ||
+                (NTFSGet16(block->data + 4) != 42 && NTFSGet32(block->data + 44) != block->vbo / size) ||
+                NTFSLogImageCheckMountRecord(block->data, block->vbo) <= 0)
+                goto fail;
+            return 1;
+        }
+        if (block->changed || !NTFSLogImageRead(replay->image, block->at, disk, size))
+            goto fail;
+        if (!memcmp(disk, update->redo_data, size))
+            return 1;
+        /* Every sector must be old or new, including a blank old slot. */
+        for (n = 0; n < size; n += NTFS_LOG_SECTOR_BYTES)
+            if (memcmp(disk + n, update->redo_data + n, NTFS_LOG_SECTOR_BYTES) &&
+                memcmp(disk + n, update->undo_data + n, NTFS_LOG_SECTOR_BYTES))
+                goto fail;
+        memcpy(block->data, zeroed, size);
+        block->valid = block->changed = 1;
+        block->fixed_replay = 0;
+        ++replay->applied[0];
+        return 1;
+    }
     if (block->valid) {
         uint64_t page_lsn = NTFSGet64(block->data + 8);
 

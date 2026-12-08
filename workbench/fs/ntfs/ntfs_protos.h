@@ -92,6 +92,9 @@ void ReadDOSMetadata(struct NTFSMFTEntry *, struct FileInfoBlock *);
 LONG SetJournalMetadata(struct ExtFileLock *, const UBYTE *, ULONG, ULONG);
 LONG DeleteJournalEntry(struct ExtFileLock *);
 LONG DeleteNativeEntry(struct ExtFileLock *);
+LONG CreateNativeEntry(struct ExtFileLock *, UBYTE *, ULONG, BOOL, struct ExtFileLock **);
+LONG CreateNativeFileRecord(struct FSData *, UQUAD, const UBYTE *, ULONG, const char *, BOOL,
+                            struct ExtFileLock **, unsigned *);
 LONG DeleteNativeFileRecord(struct NTFSMFTEntry *);
 LONG RenameNativeFileRecord(struct NTFSMFTEntry *, UQUAD, const UBYTE *, ULONG, unsigned *, BOOL *);
 LONG RenameNativeEntry(struct ExtFileLock *, struct ExtFileLock *, const UBYTE *, ULONG);

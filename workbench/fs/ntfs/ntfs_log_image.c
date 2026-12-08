@@ -1873,14 +1873,277 @@ static int RenameableRecord(const uint8_t *record, uint64_t id)
     return valid;
 }
 
-static int DescribeRecordBitmap(const struct NTFSLogImage *image, uint64_t id, struct NTFSNativeBitmap *bitmap)
+#define CREATE_SECURITY_BYTES 768u
+#define SECURITY_HEADER_BYTES 20u
+#define SDS_ENTRY_BYTES 20u
+#define SDS_COPY_BYTES (256u * 1024)
+
+static int ReadSecurityDescriptor(const struct NTFSLogImage *image, uint32_t id, uint8_t *descriptor,
+                                  unsigned *bytes)
+{
+    static const uint8_t sds[] = {'$', 0, 'S', 0, 'D', 0, 'S', 0};
+    uint8_t record[FILE_RECORD_BYTES], window[2 * BOOT_SECTOR_BYTES];
+    struct DataStream *stream;
+    const uint8_t *attr = NULL;
+    unsigned first, used, pos, size, attr_size = 0, valid = 0;
+    uint64_t at = 0, cached = UINT64_MAX, limit;
+    int ok = 0;
+
+    if (!id || !ReadSystemRecord(image, 9, record, &first, &used))
+        return 0;
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *a = record + pos;
+        unsigned name = NTFSGet16(a + 10);
+
+        if (NTFSGet32(a) == ATTRIBUTE_LIST)
+            return 0;
+        if (NTFSGet32(a) != ATTRIBUTE_DATA || a[9] != 4 || name > size || sizeof(sds) > size - name ||
+            memcmp(a + name, sds, sizeof(sds)))
+            continue;
+        if (attr || !a[8])
+            return 0;
+        attr = a;
+        attr_size = size;
+    }
+    if (!attr || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return 0;
+    stream = malloc(sizeof(*stream));
+    if (!stream || !DecodeStream(attr, attr_size, image, stream))
+        goto done;
+    limit = stream->size;
+    stream->size = (limit + BOOT_SECTOR_BYTES - 1) & ~(uint64_t)(BOOT_SECTOR_BYTES - 1);
+    while (at < limit && limit - at >= SDS_ENTRY_BYTES) {
+        const uint8_t *entry;
+        unsigned len;
+        uint64_t block_end = (at & ~(uint64_t)(SDS_COPY_BYTES - 1)) + SDS_COPY_BYTES;
+
+        if (block_end - at < SDS_ENTRY_BYTES) {
+            at = block_end + SDS_COPY_BYTES;
+            continue;
+        }
+        if (cached == UINT64_MAX || at - cached > valid - SDS_ENTRY_BYTES) {
+            cached = at & ~(uint64_t)(BOOT_SECTOR_BYTES - 1);
+            valid = stream->size - cached < sizeof(window) ? (unsigned)(stream->size - cached) : sizeof(window);
+            if (!ReadStream(image, stream, cached, window, valid))
+                goto done;
+        }
+        entry = window + (at - cached);
+        len = NTFSGet32(entry + 16);
+        if (!len && !NTFSGet64(entry) && !NTFSGet64(entry + 8)) {
+            at = block_end + SDS_COPY_BYTES;
+            continue;
+        }
+        if (len < SDS_ENTRY_BYTES + SECURITY_HEADER_BYTES || (len & 3) || len > block_end - at ||
+            len > limit - at || NTFSGet64(entry + 8) != at)
+            goto done;
+        if (NTFSGet32(entry + 4) == id) {
+            unsigned within = at % BOOT_SECTOR_BYTES;
+            unsigned read_bytes = (within + len + BOOT_SECTOR_BYTES - 1u) & ~(BOOT_SECTOR_BYTES - 1u);
+            uint8_t target[3 * BOOT_SECTOR_BYTES];
+
+            if (len - SDS_ENTRY_BYTES > CREATE_SECURITY_BYTES ||
+                !ReadStream(image, stream, at - within, target, read_bytes) ||
+                memcmp(entry, target + within, SDS_ENTRY_BYTES) ||
+                NTFSSecurityHash(target + within + SDS_ENTRY_BYTES, len - SDS_ENTRY_BYTES) != NTFSGet32(entry))
+                goto done;
+            *bytes = len - SDS_ENTRY_BYTES;
+            memcpy(descriptor, target + within + SDS_ENTRY_BYTES, *bytes);
+            ok = 1;
+            goto done;
+        }
+        at += (len + 15u) & ~15u;
+        if (at == block_end)
+            at += SDS_COPY_BYTES;
+    }
+done:
+    free(stream);
+    return ok;
+}
+
+static unsigned SecuritySIDBytes(const uint8_t *descriptor, unsigned bytes, unsigned offset)
+{
+    const uint8_t *sid;
+
+    if (offset > bytes || bytes - offset < 8)
+        return 0;
+    sid = descriptor + offset;
+    return sid[0] == 1 && sid[1] <= 15 && 8u + sid[1] * 4u <= bytes - offset ? 8u + sid[1] * 4u : 0;
+}
+
+static uint32_t FileAccessMask(uint32_t mask)
+{
+    uint32_t access = mask & 0x0fffffffU;
+
+    if (mask & 0x80000000U)
+        access |= 0x00120089U;
+    if (mask & 0x40000000U)
+        access |= 0x00120116U;
+    if (mask & 0x20000000U)
+        access |= 0x001200a0U;
+    if (mask & 0x10000000U)
+        access |= 0x001f01ffU;
+    return access;
+}
+
+static int AppendChildACE(uint8_t *out, unsigned *used, unsigned type, unsigned flags,
+                           uint32_t mask, const uint8_t *sid, unsigned sid_bytes)
+{
+    uint8_t *dest;
+
+    if (sid_bytes + 8 > CREATE_SECURITY_BYTES - *used)
+        return 0;
+    dest = out + *used;
+    dest[0] = type;
+    dest[1] = flags;
+    NTFSPut16(dest + 2, sid_bytes + 8);
+    NTFSPut32(dest + 4, mask);
+    memcpy(dest + 8, sid, sid_bytes);
+    *used += sid_bytes + 8;
+    return 1;
+}
+
+/* Without a Windows token, keep the parent's owner and group. */
+static unsigned BuildChildSecurity(uint8_t *out, const uint8_t *sd, unsigned bytes, int directory)
+{
+    unsigned owner, group, owner_bytes, group_bytes, acl, acl_end, count, at, used, out_acl, written = 0;
+    unsigned control;
+
+    if (bytes < SECURITY_HEADER_BYTES || sd[0] != 1)
+        return 0;
+    control = NTFSGet16(sd + 2);
+    if (!(control & 0x8000) || (control & 0x0010) || NTFSGet32(sd + 12))
+        return 0; /* Do not drop audit or mandatory policies. */
+    owner = NTFSGet32(sd + 4);
+    group = NTFSGet32(sd + 8);
+    owner_bytes = SecuritySIDBytes(sd, bytes, owner);
+    group_bytes = SecuritySIDBytes(sd, bytes, group);
+    if (owner < SECURITY_HEADER_BYTES || group < SECURITY_HEADER_BYTES || !owner_bytes || !group_bytes)
+        return 0;
+    memset(out, 0, CREATE_SECURITY_BYTES);
+    out[0] = 1;
+    NTFSPut16(out + 2, 0x8004);
+    NTFSPut32(out + 4, SECURITY_HEADER_BYTES);
+    memcpy(out + SECURITY_HEADER_BYTES, sd + owner, owner_bytes);
+    NTFSPut32(out + 8, SECURITY_HEADER_BYTES + owner_bytes);
+    memcpy(out + SECURITY_HEADER_BYTES + owner_bytes, sd + group, group_bytes);
+    out_acl = SECURITY_HEADER_BYTES + owner_bytes + group_bytes;
+    NTFSPut32(out + 16, out_acl);
+    out[out_acl] = 2;
+    used = out_acl + 8;
+    acl = (control & 4) ? NTFSGet32(sd + 16) : 0;
+    if (acl) {
+        if (acl < SECURITY_HEADER_BYTES || acl > bytes || bytes - acl < 8 || sd[acl] != 2 ||
+            NTFSGet16(sd + acl + 2) < 8 || NTFSGet16(sd + acl + 2) > bytes - acl)
+            return 0;
+        acl_end = acl + NTFSGet16(sd + acl + 2);
+        count = NTFSGet16(sd + acl + 4);
+        for (at = acl + 8; count; --count) {
+            const uint8_t *ace, *sid, *effective_sid;
+            unsigned len, flags, inheritance, sid_bytes, effective_bytes, effective;
+            uint32_t mask, actual;
+            int split;
+
+            if (acl_end - at < 4)
+                return 0;
+            ace = sd + at;
+            len = NTFSGet16(ace + 2);
+            if (len < 4 || len > acl_end - at || (len & 3))
+                return 0;
+            at += len;
+            flags = ace[1];
+            effective = flags & (directory ? 2 : 1);
+            inheritance = directory && !(flags & 4) ? flags & 3 : 0;
+            if (!effective && !inheritance)
+                continue;
+            if (ace[0] > 1 || (flags & ~31u))
+                return 0;
+            sid_bytes = SecuritySIDBytes(ace, len, 8);
+            if (!sid_bytes || len != sid_bytes + 8)
+                return 0;
+            sid = ace + 8;
+            effective_sid = sid;
+            effective_bytes = sid_bytes;
+            mask = NTFSGet32(ace + 4);
+            actual = FileAccessMask(mask);
+            if (sid_bytes == 12 && NTFSGet64(sid) == UINT64_C(0x0300000000000101)) {
+                uint32_t creator = NTFSGet32(sid + 8);
+
+                if (creator > 1)
+                    return 0;
+                effective_sid = sd + (creator ? group : owner);
+                effective_bytes = creator ? group_bytes : owner_bytes;
+            }
+            split = effective && inheritance && (effective_sid != sid || actual != mask);
+            if (effective) {
+                if (!AppendChildACE(out, &used, ace[0], 16u | (split ? 0 : inheritance),
+                                    actual, effective_sid, effective_bytes))
+                    return 0;
+                ++written;
+            }
+            if (inheritance && (!effective || split)) {
+                if (!AppendChildACE(out, &used, ace[0], 24u | inheritance, mask, sid, sid_bytes))
+                    return 0;
+                ++written;
+            }
+        }
+    }
+    if (!written) {
+        if (!AppendChildACE(out, &used, 0, 0, 0x001f01ffU, sd + owner, owner_bytes))
+            return 0;
+        written = 1;
+    } else {
+        NTFSPut16(out + 2, 0x8404); /* The DACL contains inherited ACEs. */
+    }
+    NTFSPut16(out + out_acl + 2, used - out_acl);
+    NTFSPut16(out + out_acl + 4, written);
+    return used;
+}
+
+static unsigned ReadChildSecurity(const struct NTFSLogImage *image, const uint8_t *parent,
+                                  const struct NTFSNativeNewFile *file, uint8_t *security)
+{
+    uint8_t storage[CREATE_SECURITY_BYTES];
+    unsigned first, used, pos, size, bytes = 0, info_bytes = 0;
+    const uint8_t *descriptor = NULL, *info = NULL;
+    unsigned unsupported = 0x7ce44u; /* System, reparse and storage-dependent flags. */
+
+    if (!FileBounds(parent, &first, &used))
+        return 0;
+    for (pos = first; (size = AttributeSize(parent + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = parent + pos;
+        uint32_t type = NTFSGet32(attr);
+
+        if (type == 0xc0) /* $REPARSE_POINT */
+            return 0;
+        if (type == 0x10) {
+            if (info || !(info = ResidentValue(attr, size, &info_bytes)))
+                return 0;
+        } else if (type == 0x50) {
+            if (descriptor || !(descriptor = ResidentValue(attr, size, &bytes)))
+                return 0;
+        }
+    }
+    /* Ordinary creation under the volume root is compatible with the
+     * root's system flag. Other system directories remain protected. */
+    if ((file->name.parent & NTFS_REFERENCE_RECORD) == ROOT_FILE_RECORD)
+        unsupported &= ~4u;
+    if (used - pos < 4 || NTFSGet32(parent + pos) != UINT32_MAX ||
+        !info || (info_bytes != 48 && info_bytes != 72) || (NTFSGet32(info + 32) & unsupported))
+        return 0;
+    if (info_bytes == 72 && NTFSGet32(info + 52)) {
+        if (!ReadSecurityDescriptor(image, NTFSGet32(info + 52), storage, &bytes))
+            return 0;
+        descriptor = storage;
+    }
+    return descriptor ? BuildChildSecurity(security, descriptor, bytes, file->directory) : 0;
+}
+
+
+static int LoadRecordBitmap(const struct NTFSLogImage *image, struct DataStream *stream, uint64_t *reference)
 {
     uint8_t record[FILE_RECORD_BYTES];
-    struct DataStream *stream;
     unsigned first, used, pos, size, attr_size = 0;
     const uint8_t *attr = NULL;
-    uint64_t cluster = image->geometry.cluster_bytes, vcn = id / (cluster * 8), offset = vcn;
-    int ok = 0;
 
     if (!ReadSystemRecord(image, 0, record, &first, &used))
         return 0;
@@ -1897,13 +2160,18 @@ static int DescribeRecordBitmap(const struct NTFSLogImage *image, uint64_t id, s
             attr_size = size;
         }
     }
-    if (!attr || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX ||
-        id / 8 >= NTFSGet64(attr + 48))
-        return 0;
-    stream = malloc(sizeof(*stream));
-    if (!stream)
-        return 0;
-    if (DecodeStream(attr, attr_size, image, stream)) {
+    *reference = (uint64_t)NTFSGet16(record + 16) << 48;
+    return attr && used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX &&
+        DecodeStream(attr, attr_size, image, stream);
+}
+
+static int DescribeRecordBitmap(const struct NTFSLogImage *image, uint64_t id, struct NTFSNativeBitmap *bitmap)
+{
+    struct DataStream *stream = malloc(sizeof(*stream));
+    uint64_t cluster = image->geometry.cluster_bytes, vcn = id / (cluster * 8), offset = vcn, reference;
+    int ok = 0;
+
+    if (stream && LoadRecordBitmap(image, stream, &reference) && id / 8 < stream->size) {
         unsigned i;
 
         for (i = 0; i < stream->count; ++i) {
@@ -1916,8 +2184,7 @@ static int DescribeRecordBitmap(const struct NTFSLogImage *image, uint64_t id, s
                 if (NTFSLogImageRange(image, physical, cluster) &&
                     !OverlapsStream(image, &image->mft, physical, cluster)) {
                     *bitmap = (struct NTFSNativeBitmap){
-                        .reference = (uint64_t)NTFSGet16(record + 16) << 48,
-                        .vcn = vcn, .lcn = lcn,
+                        .reference = reference, .vcn = vcn, .lcn = lcn,
                         .at = physical + ((bit / 8) & ~(BOOT_SECTOR_BYTES - 1u)),
                         .bit = bit, .sectors_per_cluster = cluster / BOOT_SECTOR_BYTES
                     };
@@ -2168,6 +2435,236 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     for (i = 0; i < *count; ++i)
         edit->changes[i].after_record = edit->after[i];
     result = NTFS_NATIVE_RENAME_COMPLETE;
+done:
+    free(scan);
+    return result;
+}
+
+static int FreeCreateRecord(const uint8_t *record, uint64_t number)
+{
+    static const uint8_t blank[FILE_RECORD_BYTES];
+    unsigned first, used;
+
+    return !memcmp(record, blank, sizeof(blank)) ||
+        (FileBounds(record, &first, &used) && FileRecordNumberMatches(record, number) &&
+         !(NTFSGet16(record + 22) & ~NTFS_RECORD_DIRECTORY) && !NTFSGet16(record + 18) && !NTFSGet64(record + 32));
+}
+
+enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *image,
+                                                 struct NTFSNativeFileEdit *edit, uint64_t *id)
+{
+    static const uint8_t blank[FILE_RECORD_BYTES];
+    const uint64_t records = image->mft.size / FILE_RECORD_BYTES;
+    struct DataStream *bitmap = malloc(sizeof(*bitmap));
+    uint8_t sector[BOOT_SECTOR_BYTES];
+    uint64_t at, reference, limit;
+    enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
+
+    if (!bitmap || !LoadRecordBitmap(image, bitmap, &reference) || (records + 7) / 8 > bitmap->size)
+        goto done;
+    limit = (records + 7) / 8;
+    bitmap->size = (bitmap->size + BOOT_SECTOR_BYTES - 1) & ~(uint64_t)(BOOT_SECTOR_BYTES - 1);
+    for (at = 0; at < limit; at += sizeof(sector)) {
+        uint64_t number, end = (at + sizeof(sector)) * 8;
+
+        if (!ReadStream(image, bitmap, at, sector, sizeof(sector)))
+            goto done;
+        if (end > records)
+            end = records;
+        for (number = at ? at * 8 : 24; number < end && number <= UINT32_MAX; ++number) {
+            uint8_t *record = edit->before[0];
+
+            if (sector[number / 8 - at] & (1u << (number & 7)))
+                continue;
+            if (!ReadStream(image, &image->mft, number * FILE_RECORD_BYTES, record, FILE_RECORD_BYTES))
+                goto done;
+            if ((memcmp(record, blank, sizeof(blank)) &&
+                 NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") != NTFS_RECORD_OK) ||
+                !FreeCreateRecord(record, number))
+                continue;
+            *id = number;
+            result = NTFS_NATIVE_CREATE_COMPLETE;
+            goto done;
+        }
+    }
+    result = NTFS_NATIVE_CREATE_NO_SPACE;
+done:
+    free(bitmap);
+    return result;
+}
+
+int NTFSLogImageLoadCreateParent(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit, uint64_t *parent)
+{
+    uint64_t number = *parent & NTFS_REFERENCE_RECORD;
+    unsigned first, used;
+    uint16_t expected = *parent >> 48, sequence;
+
+    if (!UserDirectoryNumber(number) || !ReadSystemRecord(image, number, edit->before[1], &first, &used))
+        return 0;
+    sequence = NTFSGet16(edit->before[1] + 16);
+    if (!sequence || (expected && sequence != expected))
+        return 0;
+    *parent = number | (uint64_t)sequence << 48;
+    return 1;
+}
+
+static uint8_t *AppendCreateAttribute(uint8_t **next, uint32_t type, unsigned instance, unsigned bytes,
+                                      int index)
+{
+    uint8_t *attr = *next;
+    unsigned offset = index ? 32 : 24, length = (offset + bytes + 7u) & ~7u;
+
+    NTFSPut32(attr, type);
+    NTFSPut32(attr + 4, length);
+    NTFSPut16(attr + 14, instance);
+    NTFSPut32(attr + 16, bytes);
+    NTFSPut16(attr + 20, offset);
+    if (type == ATTRIBUTE_NAME)
+        attr[22] = 1;
+    if (index) {
+        attr[9] = 4;
+        NTFSPut16(attr + 10, 24);
+        NTFSPut64(attr + 24, UINT64_C(0x0030003300490024));
+    }
+    *next += length;
+    return attr + offset;
+}
+
+static uint8_t *BuildCreatedRecord(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                   uint64_t id, const struct NTFSNativeNewFile *file, uint16_t sequence,
+                                   unsigned key_bytes)
+{
+    uint8_t security[CREATE_SECURITY_BYTES], *record = edit->after[0], *next = record + 56;
+    unsigned size = ReadChildSecurity(image, edit->before[1], file, security);
+    uint8_t *info, *key, *root;
+    unsigned i;
+
+    if (!size || 56u + 72u + ((24u + key_bytes + 7u) & ~7u) + ((24u + size + 7u) & ~7u) +
+                 (file->directory ? 80u : 24u) + 8u > FILE_RECORD_BYTES)
+        return NULL;
+    memset(record, 0, FILE_RECORD_BYTES);
+    memcpy(record, "FILE", 4);
+    NTFSPut16(record + 4, 48);
+    NTFSPut16(record + 6, 3);
+    NTFSPut16(record + 16, sequence);
+    NTFSPut16(record + 18, 1);
+    NTFSPut16(record + 20, 56);
+    NTFSPut16(record + 22, NTFS_RECORD_IN_USE | (file->directory ? NTFS_RECORD_DIRECTORY : 0));
+    NTFSPut32(record + 28, FILE_RECORD_BYTES);
+    NTFSPut16(record + 40, 4);
+    NTFSPut32(record + 44, id);
+    if (!memcmp(edit->before[0], "FILE", 4))
+        NTFSPut16(record + 48, NTFSGet16(edit->before[0] + NTFSGet16(edit->before[0] + 4)));
+    info = AppendCreateAttribute(&next, 0x10, 0, 48, 0);
+    key = AppendCreateAttribute(&next, ATTRIBUTE_NAME, 1, key_bytes, 0);
+    memcpy(AppendCreateAttribute(&next, 0x50, 2, size, 0), security, size);
+    NTFSPut64(key, file->name.parent);
+    for (i = 0; i < 4; ++i) {
+        NTFSPut64(info + i * 8, file->time);
+        NTFSPut64(key + 8 + i * 8, file->time);
+    }
+    NTFSPut32(info + 32, 0x20); /* Archive. */
+    NTFSPut32(key + 56, file->directory ? 0x10000020u : 0x20u);
+    key[64] = file->name.units;
+    key[65] = 1;
+    memcpy(key + FILE_NAME_BYTES, file->name.text, file->name.units * 2);
+    if (file->directory) {
+        root = AppendCreateAttribute(&next, ATTRIBUTE_INDEX_ROOT, 3, 48, 1);
+        NTFSPut32(root, ATTRIBUTE_NAME);
+        NTFSPut32(root + 4, 1);
+        NTFSPut32(root + 8, image->geometry.index_bytes);
+        root[12] = image->geometry.index_bytes / image->geometry.cluster_bytes;
+        NTFSPut32(root + 16, 16);
+        NTFSPut32(root + 20, 32);
+        NTFSPut32(root + 24, 32);
+        NTFSPut16(root + 40, 16);
+        NTFSPut16(root + 44, 2);
+    } else {
+        AppendCreateAttribute(&next, ATTRIBUTE_DATA, 3, 0, 0);
+    }
+    NTFSPut32(next, UINT32_MAX);
+    NTFSPut32(record + 24, next + 8 - record);
+    return key;
+}
+
+int NTFSLogImageCreateTarget(const uint8_t *record, struct NTFSNativeNewFile *file)
+{
+    unsigned bytes, flags = NTFSGet16(record + 22);
+    const uint8_t *name = SingleFileName(record, &bytes, NULL);
+
+    if (!name || name[65] != 1 || (flags & ~NTFS_RECORD_DIRECTORY) != NTFS_RECORD_IN_USE)
+        return 0;
+    file->name = (struct NTFSNativeName){ NTFSGet64(name), name + FILE_NAME_BYTES, name[64] };
+    file->time = NTFSGet64(name + 8);
+    file->directory = (flags & NTFS_RECORD_DIRECTORY) != 0;
+    return 1;
+}
+
+enum NTFSNativeCreate NTFSLogImagePlanCreate(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                             uint64_t id, const struct NTFSNativeNewFile *file,
+                                             struct NTFSNativeBitmap *bitmap, unsigned *ordinal)
+{
+    uint8_t *parent = edit->after[1], *index, *key;
+    uint8_t entry[16 + ((FILE_NAME_BYTES + 2 * 255 + 7) & ~7u)] = {0};
+    uint8_t upcase[FILE_RECORD_BYTES];
+    uint64_t parent_id = file->name.parent & NTFS_REFERENCE_RECORD;
+    uint16_t sequence = NTFSGet16(edit->before[0] + 16) + 1;
+    unsigned key_bytes;
+    struct RenameIndexScan *scan;
+    struct NTFSLogPatch patch;
+    enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
+
+    if (id < 24 || id > UINT32_MAX || id == parent_id || id >= image->mft.size / FILE_RECORD_BYTES ||
+        !UserDirectoryNumber(parent_id) || !ValidRenameName(file->name.text, file->name.units) ||
+        !FreeCreateRecord(edit->before[0], id))
+        return result;
+    if (!sequence)
+        sequence = 1;
+    memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
+    index = ResidentDirectoryIndex(parent, file->name.parent);
+    if (!index)
+        return result;
+    scan = calloc(1, sizeof(*scan));
+    if (!scan)
+        return result;
+    scan->image = image;
+    scan->name = &file->name;
+    scan->reference = id | (uint64_t)sequence << 48;
+    scan->offset = UINT32_MAX;
+    if (!ReadStream(image, &image->mft, UPCASE_FILE_RECORD * FILE_RECORD_BYTES, upcase, sizeof(upcase)) ||
+        !FindData(upcase, image, &scan->upcase) || scan->upcase.size != 2u * 65536 ||
+        !NTFSLogVisitIndexKeys(index + NTFSGet16(index + 20), NTFSGet32(index + 16), 1,
+                              FindRenamePosition, scan)) {
+        if (scan->conflict)
+            result = NTFS_NATIVE_CREATE_EXISTS;
+        goto done;
+    }
+    key_bytes = FILE_NAME_BYTES + 2u * file->name.units;
+    key = BuildCreatedRecord(image, edit, id, file, sequence, key_bytes);
+    if (!key)
+        goto done;
+    NTFSPut64(entry, scan->reference);
+    NTFSPut16(entry + 8, (16u + key_bytes + 7u) & ~7u);
+    NTFSPut16(entry + 10, key_bytes);
+    memcpy(entry + 16, key, key_bytes);
+    patch = (struct NTFSLogPatch){
+        .operation = NTFS_LOG_INSERT_ROOT_ENTRY, .record_offset = index - parent,
+        .attribute_offset = scan->insert - index, .data = entry, .bytes = NTFSGet16(entry + 8)
+    };
+    if (!NTFSLogPatchFile(parent, FILE_RECORD_BYTES, &patch)) {
+        result = NTFS_NATIVE_CREATE_NO_SPACE;
+        goto done;
+    }
+    if (!DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
+        !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], parent_id) ||
+        !DescribeRecordBitmap(image, id, bitmap))
+        goto done;
+    edit->changes[0].after_record = edit->after[0];
+    edit->changes[0].raw_file = 1;
+    edit->changes[1].after_record = edit->after[1];
+    bitmap->allocate = 1;
+    *ordinal = scan->ordinal;
+    result = NTFS_NATIVE_CREATE_COMPLETE;
 done:
     free(scan);
     return result;

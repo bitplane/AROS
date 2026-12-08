@@ -941,15 +941,6 @@ static int CheckDirectory(struct Image *image, uint32_t id)
     return ok;
 }
 
-static uint32_t SecurityHash(const uint8_t *sd, uint32_t size)
-{
-    uint32_t hash = 0, offset;
-
-    for (offset = 0; offset < size; offset += 4)
-        hash = ((hash << 3) | (hash >> 29)) + NTFSGet32(sd + offset);
-    return hash;
-}
-
 static const uint8_t *FindSecurity(const struct Image *image, uint32_t end, uint32_t id)
 {
     uint32_t offset;
@@ -1035,7 +1026,7 @@ static int CheckSecurity(const struct Image *image)
         if (size < 40 || (size & 3) || size > end - pos || mirror + pos + size > image->sds_size ||
             id < 256 || id <= last_id || NTFSGet64(entry + 8) != pos ||
             !CheckDescriptor(entry + 20, size - 20) ||
-            SecurityHash(entry + 20, size - 20) != NTFSGet32(entry) ||
+            NTFSSecurityHash(entry + 20, size - 20) != NTFSGet32(entry) ||
             memcmp(entry, entry + mirror, size))
             return 0;
         last_id = id;

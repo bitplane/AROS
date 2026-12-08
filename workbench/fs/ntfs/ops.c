@@ -123,14 +123,18 @@ static LONG CreateByPath(struct ExtFileLock *relative, UBYTE *path, ULONG length
 {
     struct ExtFileLock *parent;
     ULONG component;
+    BOOL journal = glob->data->timestamps && glob->data->journal_units == NTFS_JOURNAL_UNITS;
     LONG err;
 
-    if (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS)
+    if (!journal && (!glob->data->native_logging || !glob->data->overwrite))
         return ERROR_DISK_WRITE_PROTECTED;
     err = ResolveWriteParent(relative, path, length, &component, &parent);
     if (err)
         return err;
-    err = CreateJournalEntry(parent, path + component, length - component, is_directory, created);
+    if (journal)
+        err = CreateJournalEntry(parent, path + component, length - component, is_directory, created);
+    else
+        err = CreateNativeEntry(parent, path + component, length - component, is_directory, created);
     if (component)
         FreeLock(parent);
     return err;
@@ -154,7 +158,7 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
         return ERROR_REQUIRED_ARG_MISSING;
     }
 
-    if (action == ACTION_FINDOUTPUT && !journal)
+    if (action == ACTION_FINDOUTPUT && !journal && (!glob->data->native_logging || !glob->data->overwrite))
         return ERROR_DISK_WRITE_PROTECTED;
 
     if (!namelen) {
@@ -182,8 +186,19 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
         }
 
         if (action == ACTION_FINDOUTPUT) {
-            err = (lock->gl->protection & FIBF_DELETE) ?
-                ERROR_DELETE_PROTECTED : UpdateJournalFile(lock, NULL, 0, 0, TRUE);
+            if (lock->gl->protection & FIBF_DELETE)
+                err = ERROR_DELETE_PROTECTED;
+            else if (journal)
+                err = UpdateJournalFile(lock, NULL, 0, 0, TRUE);
+            else if (lock->gl->attr & ATTR_READ_ONLY)
+                err = ERROR_WRITE_PROTECTED;
+            else {
+                err = ResizeNativeResidentData(lock->entry->entry, 0);
+                if (!err) {
+                    lock->do_notify = lock->gl->size != 0;
+                    lock->gl->size = 0;
+                }
+            }
             if (err) {
                 FreeLock(lock);
                 return err;
@@ -204,7 +219,7 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
         return ERROR_OBJECT_NOT_FOUND;
     }
 
-    if (journal) {
+    if (journal || (glob->data->native_logging && glob->data->overwrite)) {
         err = CreateByPath(dirlock, name, namelen, FALSE, filelock);
         if (!err && !exclusive) {
             (*filelock)->fl_Access = SHARED_LOCK;

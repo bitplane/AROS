@@ -26,12 +26,14 @@ struct NTFSResidentWrite {
     uint64_t reference, vcn, lcn;
     uint16_t sector_in_cluster, sectors_per_cluster, value_offset, bytes;
     const uint8_t *before_record, *after, *after_record;
+    int raw_file;
 };
 
 struct NTFSNativeBitmap {
     uint64_t reference, vcn, lcn, at;
     uint32_t bit;
     uint16_t sectors_per_cluster;
+    int allocate;
 };
 
 struct NTFSNativeFileEdit {
@@ -67,6 +69,31 @@ struct NTFSNativeName {
     const uint8_t *text;
     unsigned units;
 };
+
+struct NTFSNativeNewFile {
+    struct NTFSNativeName name;
+    uint64_t time;
+    int directory;
+};
+
+enum NTFSNativeCreate {
+    NTFS_NATIVE_CREATE_UNSUPPORTED,
+    NTFS_NATIVE_CREATE_COMPLETE,
+    NTFS_NATIVE_CREATE_EXISTS,
+    NTFS_NATIVE_CREATE_NO_SPACE,
+    NTFS_NATIVE_CREATE_CANCELLED
+};
+
+typedef int (*NTFSReserveCreated)(void *, uint64_t, unsigned, const uint8_t *);
+
+enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *, const struct NTFSNativeNewFile *,
+                                       NTFSReserveCreated, void *, uint8_t *);
+enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t *);
+int NTFSLogImageLoadCreateParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t *);
+int NTFSLogImageCreateTarget(const uint8_t *, struct NTFSNativeNewFile *);
+enum NTFSNativeCreate NTFSLogImagePlanCreate(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                             uint64_t, const struct NTFSNativeNewFile *, struct NTFSNativeBitmap *,
+                                             unsigned *);
 
 struct NTFSLogImage *NTFSOpenNativeLogImage(const struct NTFSNativeIO *);
 int NTFSCommitResidentResize(const struct NTFSNativeIO *, uint64_t, uint16_t,
