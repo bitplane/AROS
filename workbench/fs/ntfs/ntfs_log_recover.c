@@ -269,9 +269,9 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
     }
     /* A skipped redo stays skipped because publication keeps the
      * original home LSN. Check every operation that can change it. */
-    if (block->fixed_replay && (!block->valid || update->redo != NTFS_LOG_UPDATE_RESIDENT ||
-        update->undo != NTFS_LOG_UPDATE_RESIDENT || update->redo_present != update->redo_bytes ||
-        !NTFSLogIsFixedDataPatch(block->data, size, &patch)))
+    if (block->fixed_replay && (!block->valid || update->redo != patch.operation ||
+        update->undo != patch.operation || update->redo_present != update->redo_bytes ||
+        !NTFSLogIsFixedFilePatch(block->data, size, &patch)))
         block->fixed_replay = 0;
     initialize = patch.bytes >= 4 &&
         (patch.operation == NTFS_LOG_INITIALIZE_FILE ||

@@ -11,12 +11,19 @@
 #define FILE_HEADER 48u
 #define INDEX_HEADER 24u
 #define ATTRIBUTE_END UINT32_MAX
+#define ATTRIBUTE_STANDARD_INFO 0x10u
+#define ATTRIBUTE_FILE_NAME 0x30u
 #define ATTRIBUTE_DATA 0x80u
 #define ATTRIBUTE_INDEX_ROOT 0x90u
 #define ATTRIBUTE_COMPRESSED 1u
 #define INDEX_ENTRY_HEADER 16u
 #define INDEX_ENTRY_CHILD 1u
 #define INDEX_ENTRY_END 2u
+#define FILE_NAME_DUPLICATE_OFFSET 8u
+#define FILE_NAME_DUPLICATE_BYTES 56u
+#define FILE_NAME_FLAGS_OFFSET 56u
+/* Read-only, hidden, system, archive, normal, temporary, not content indexed. */
+#define FILE_BASIC_FLAGS 0x21a7u
 
 static int Fits(unsigned at, unsigned bytes, unsigned end)
 {
@@ -43,24 +50,24 @@ static void Remove(uint8_t *block, unsigned used, unsigned at, unsigned bytes)
 }
 
 struct IndexEntries {
-    uint8_t *header;
+    unsigned header;
     unsigned first;
     unsigned end;
     unsigned limit;
 };
 
-static int GetIndexEntries(uint8_t *block, unsigned size, unsigned at, struct IndexEntries *index)
+static int GetIndexEntries(const uint8_t *block, unsigned size, unsigned at, struct IndexEntries *index)
 {
     unsigned first, end, limit;
 
     if (!Fits(at, 16, size))
         return 0;
-    index->header = block + at;
-    first = NTFSGet32(index->header);
-    end = NTFSGet32(index->header + 4);
-    limit = NTFSGet32(index->header + 8);
+    first = NTFSGet32(block + at);
+    end = NTFSGet32(block + at + 4);
+    limit = NTFSGet32(block + at + 8);
     if (first < 16 || (first & 7) || end < first || limit < end || limit > size - at)
         return 0;
+    index->header = at;
     index->first = at + first;
     index->end = at + end;
     index->limit = at + limit;
@@ -114,14 +121,15 @@ static int ChangeEntry(uint8_t *block, unsigned pos, unsigned length, const stru
     case NTFS_LOG_UPDATE_ROOT_NAME:
         /* Windows captures use the whole duplicated-information field.
          * The position of a short root update is unverified. */
-        if (patch->bytes != 56)
+        if (patch->bytes != FILE_NAME_DUPLICATE_BYTES)
             return 0;
         /* Fall through. */
     case NTFS_LOG_UPDATE_INDEX_NAME:
         bytes = NTFSGet16(block + pos + 10);
-        if (bytes < 8 || patch->bytes > bytes - 8)
+        if (bytes < FILE_NAME_DUPLICATE_OFFSET || patch->bytes > bytes - FILE_NAME_DUPLICATE_OFFSET)
             return 0;
-        return Store(block, pos + length, pos + 24, patch->data, patch->bytes);
+        return Store(block, pos + length, pos + INDEX_ENTRY_HEADER + FILE_NAME_DUPLICATE_OFFSET,
+                     patch->data, patch->bytes);
     case NTFS_LOG_UPDATE_ROOT_DATA:
     case NTFS_LOG_UPDATE_INDEX_DATA:
         at = NTFSGet16(block + pos);
@@ -165,9 +173,9 @@ int NTFSLogVisitIndexKeys(uint8_t *block, unsigned size, int resident,
     int children;
 
     if (!(resident ? GetIndexEntries(block, size, 16, &index) : IndexBlockEntries(block, size, &index)) ||
-        index.header[12] > 1)
+        block[index.header + 12] > 1)
         return 0;
-    children = index.header[12] != 0;
+    children = block[index.header + 12] != 0;
     for (pos = index.first; pos < index.end; pos += bytes) {
         const uint8_t *entry = block + pos;
         unsigned flags, key_bytes;
@@ -224,7 +232,7 @@ int NTFSLogPatchIndex(uint8_t *block, unsigned size, const struct NTFSLogPatch *
     default:
         return ChangeEntry(block, pos, length, patch);
     }
-    NTFSPut32(index.header + 4, index.end - INDEX_HEADER);
+    NTFSPut32(block + index.header + 4, index.end - INDEX_HEADER);
     return 1;
 }
 
@@ -257,16 +265,83 @@ static int FindAttribute(const uint8_t *file, unsigned first, unsigned used,
     return 0;
 }
 
-/* An in-place recovery may repeat after a cut. Accept only writes
- * of a fixed byte range inside an existing unnamed resident $DATA value. */
-int NTFSLogIsFixedDataPatch(const uint8_t *file, unsigned size, const struct NTFSLogPatch *patch)
+static int GetRootEntries(const uint8_t *file, unsigned at, unsigned length, struct IndexEntries *index)
+{
+    const uint8_t *attr = file + at;
+    unsigned offset = NTFSGet16(attr + 20), bytes = NTFSGet32(attr + 16);
+
+    return !attr[8] && NTFSGet32(attr) == ATTRIBUTE_INDEX_ROOT &&
+        offset >= 24 && bytes >= 32 && Fits(offset, bytes, length) &&
+        GetIndexEntries(file, at + offset + bytes, at + offset + 16, index);
+}
+
+/* Preserve flags that describe storage or require other attributes. */
+static int ChangesBasicFlags(const uint8_t *value, unsigned offset, const struct NTFSLogPatch *patch,
+                             unsigned at)
+{
+    unsigned i;
+
+    for (i = 0; i < 4; ++i)
+        if (at + i >= offset && at + i - offset < patch->bytes &&
+            ((value[at + i] ^ patch->data[at + i - offset]) & ~(FILE_BASIC_FLAGS >> (8 * i))))
+            return 0;
+    return 1;
+}
+
+static int FixedRootName(const uint8_t *file, unsigned at, unsigned length, const struct NTFSLogPatch *patch)
+{
+    static const uint8_t i30[] = { '$', 0, 'I', 0, '3', 0, '0', 0 };
+    const uint8_t *attr = file + at, *entry;
+    unsigned name = NTFSGet16(attr + 10), value = NTFSGet16(attr + 20);
+    unsigned pos = at + patch->attribute_offset, key;
+    struct IndexEntries index;
+
+    if (!GetRootEntries(file, at, length, &index) || attr[9] != 4 || name < 24 ||
+        !Fits(name, sizeof(i30), value) || memcmp(attr + name, i30, sizeof(i30)) ||
+        NTFSGet32(attr + value) != ATTRIBUTE_FILE_NAME || NTFSGet32(attr + value + 4) != 1 ||
+        !FindIndexEntry(file, &index, pos))
+        return 0;
+    entry = file + pos;
+    key = NTFSGet16(entry + 10);
+    /* ChangeEntry writes the duplicated information at key byte 8.
+     * Preserve storage flags and the last four bytes (EA or reparse data). */
+    return !(NTFSGet16(entry + 12) & INDEX_ENTRY_END) &&
+        key >= 66 && key == 66u + 2u * entry[INDEX_ENTRY_HEADER + 64] &&
+        ChangesBasicFlags(entry + INDEX_ENTRY_HEADER, FILE_NAME_DUPLICATE_OFFSET, patch, FILE_NAME_FLAGS_OFFSET) &&
+        !memcmp(entry + INDEX_ENTRY_HEADER + 60, patch->data + FILE_NAME_DUPLICATE_BYTES - 4, 4);
+}
+
+/* A log record can include more of the value than it changes. Compare
+ * any prefix or suffix outside the mutable field with the current copy. */
+static int ChangesOnly(const uint8_t *value, unsigned offset, const struct NTFSLogPatch *patch,
+                       unsigned first, unsigned end)
+{
+    unsigned limit = offset + patch->bytes;
+
+    if (offset < first && memcmp(value + offset, patch->data, (limit < first ? limit : first) - offset))
+        return 0;
+    if (limit > end) {
+        unsigned start = offset > end ? offset : end;
+
+        if (memcmp(value + start, patch->data + start - offset, limit - start))
+            return 0;
+    }
+    return 1;
+}
+
+/* Keep the record and index layout stable across a partially applied
+ * replay. These ranges preserve attribute boundaries, file references
+ * and the ordering of directory keys. */
+int NTFSLogIsFixedFilePatch(const uint8_t *file, unsigned size, const struct NTFSLogPatch *patch)
 {
     const uint8_t *attr;
-    unsigned first, used, length, value, bytes;
+    unsigned first, used, length, value, bytes, offset, flags;
 
-    if (size < FILE_HEADER || patch->operation != NTFS_LOG_UPDATE_RESIDENT ||
-        !patch->bytes || patch->bytes != patch->replaced ||
-        NTFSGet16(file + 22) != 1 || NTFSGet64(file + 32))
+    if (size < FILE_HEADER || !patch->bytes || patch->bytes != patch->replaced ||
+        NTFSGet64(file + 32))
+        return 0;
+    flags = NTFSGet16(file + 22);
+    if (flags != 1 && flags != 3)
         return 0;
     first = NTFSGet16(file + 20);
     used = NTFSGet32(file + 24);
@@ -274,13 +349,33 @@ int NTFSLogIsFixedDataPatch(const uint8_t *file, unsigned size, const struct NTF
         first > used || used > size ||
         !FindAttribute(file, first, used, patch->record_offset, &length) || !length)
         return 0;
+    if (patch->operation == NTFS_LOG_UPDATE_ROOT_NAME)
+        return flags == 3 && patch->bytes == FILE_NAME_DUPLICATE_BYTES && FixedRootName(file, patch->record_offset, length, patch);
+    if (patch->operation != NTFS_LOG_UPDATE_RESIDENT)
+        return 0;
     attr = file + patch->record_offset;
-    if (NTFSGet32(attr) != ATTRIBUTE_DATA || attr[8] || attr[9] || NTFSGet16(attr + 12))
+    if (attr[8] || attr[9] || NTFSGet16(attr + 12))
         return 0;
     value = NTFSGet16(attr + 20);
     bytes = NTFSGet32(attr + 16);
-    return value >= 24 && Fits(value, bytes, length) && patch->attribute_offset >= value &&
-        Fits(patch->attribute_offset, patch->bytes, value + bytes);
+    if (value < 24 || !Fits(value, bytes, length) || patch->attribute_offset < value)
+        return 0;
+    offset = patch->attribute_offset - value;
+    if (!Fits(offset, patch->bytes, bytes))
+        return 0;
+    switch (NTFSGet32(attr)) {
+    case ATTRIBUTE_DATA:
+        return flags == 1;
+    case ATTRIBUTE_STANDARD_INFO:
+        return (bytes == 48 || bytes == 72) && ChangesOnly(attr + value, offset, patch, 0, 36) &&
+            ChangesBasicFlags(attr + value, offset, patch, 32);
+    case ATTRIBUTE_FILE_NAME:
+        return bytes >= 66 && bytes == 66u + 2u * attr[value + 64] &&
+            ChangesOnly(attr + value, offset, patch, FILE_NAME_DUPLICATE_OFFSET, 60) &&
+            ChangesBasicFlags(attr + value, offset, patch, FILE_NAME_FLAGS_OFFSET);
+    default:
+        return 0;
+    }
 }
 
 /* Keep the bytes after the last attribute stable except for the bytes
@@ -400,22 +495,19 @@ static int UpdateSizes(uint8_t *attr, unsigned length, const struct NTFSLogPatch
 static int PatchIndexRoot(uint8_t *file, unsigned size, unsigned used, unsigned at, unsigned length,
                           const struct NTFSLogPatch *patch)
 {
-    uint8_t *attr = file + at;
-    unsigned value, value_bytes, pos = at + patch->attribute_offset, entry, capacity;
+    uint8_t *attr = file + at, *header;
+    unsigned value_bytes, pos = at + patch->attribute_offset, entry, capacity;
     struct IndexEntries index;
     int delta;
 
-    if (attr[8] || NTFSGet32(attr) != ATTRIBUTE_INDEX_ROOT)
+    if (!GetRootEntries(file, at, length, &index))
         return 0;
-    value = NTFSGet16(attr + 20);
     value_bytes = NTFSGet32(attr + 16);
-    if (value < 24 || value_bytes < 32 || !Fits(value, value_bytes, length) ||
-        !GetIndexEntries(file, at + value + value_bytes, at + value + 16, &index))
-        return 0;
     entry = FindIndexEntry(file, &index, pos);
     if (!entry)
         return 0;
-    capacity = NTFSGet32(index.header + 8);
+    header = file + index.header;
+    capacity = NTFSGet32(header + 8);
     if (patch->operation == NTFS_LOG_INSERT_ROOT_ENTRY) {
         if (!patch->bytes || IndexEntrySize(patch->data, patch->bytes) != patch->bytes ||
             (NTFSGet16(patch->data + 12) & INDEX_ENTRY_END) || !Fits(used, patch->bytes, size))
@@ -434,8 +526,8 @@ static int PatchIndexRoot(uint8_t *file, unsigned size, unsigned used, unsigned 
     }
     NTFSPut32(attr + 4, length + delta);
     NTFSPut32(attr + 16, value_bytes + delta);
-    NTFSPut32(index.header + 4, NTFSGet32(index.header + 4) + delta);
-    NTFSPut32(index.header + 8, capacity + delta);
+    NTFSPut32(header + 4, NTFSGet32(header + 4) + delta);
+    NTFSPut32(header + 8, capacity + delta);
     NTFSPut32(file + 24, used + delta);
     return 1;
 }
