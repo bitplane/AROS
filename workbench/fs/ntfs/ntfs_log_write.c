@@ -865,6 +865,33 @@ static enum NTFSResidentRecovery RepairEmptyRestarts(const struct NTFSLogImage *
     return NTFS_RESIDENT_RECOVERY_COMPLETE;
 }
 
+/* The staged log includes the full transaction and its closing checkpoint.
+ * Before the first restart made it to disk, both homes must still be old.
+ * Require the other copy to be the old restart or an exact sector mix of it
+ * and the first pending restart this writer would have published. */
+static int PrepareStagedRestart(struct ResidentRecovery *work, const struct NTFSLogRestart *prior,
+                               uint64_t size, uint64_t checkpoint)
+{
+    const uint8_t *base = work->restarts[0], *peer = work->restarts[1];
+    const uint64_t step = UINT64_C(1) << LogOffsetBits(size);
+    const uint64_t sequence = checkpoint & ~(step - 1);
+    unsigned at;
+
+    if (sequence < 2 * step || prior->lsn >= sequence - step)
+        return 0;
+    memcpy(work->scratch, work->pending, NTFS_WRITE_LOG_PAGE);
+    if (NTFSDecodeRecord(work->scratch, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK)
+        return 0;
+    NTFSPut16(work->scratch + NTFSGet16(work->scratch + 4), NTFSGet16(base + NTFSGet16(base + 4)));
+    if (NTFSEncodeRecord(work->scratch, work->pending, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK)
+        return 0;
+    for (at = 0; at < NTFS_WRITE_LOG_PAGE; at += NTFS_LOG_SECTOR_BYTES)
+        if (memcmp(peer + at, base + at, NTFS_LOG_SECTOR_BYTES) &&
+            memcmp(peer + at, work->pending + at, NTFS_LOG_SECTOR_BYTES))
+            return 0;
+    return 1;
+}
+
 enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
 {
     struct NTFSLogImage *image = NULL;
@@ -879,6 +906,7 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
     uint64_t checkpoint;
     unsigned copy, authority, other, at, i, count, changed = 0;
     enum NTFSResidentRecovery result = NTFS_RESIDENT_RECOVERY_NONE;
+    int staged;
 
     if (!io->write || !io->flush || !(image = NTFSOpenLogImage(io)) ||
         !NTFSLogImageCanRecover(image) || !NTFSLogImageNativePlacement(image))
@@ -890,12 +918,18 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
     work = calloc(1, sizeof(*work));
     if (!work || !source->read(source->context, 0, work->restarts, sizeof(work->restarts)))
         goto done;
-    /* The common case is an already closed pair. No replay or repair. */
     if (!memcmp(work->restarts[0], work->restarts[1], NTFS_WRITE_LOG_PAGE)) {
         memcpy(work->scratch, work->restarts[0], NTFS_WRITE_LOG_PAGE);
         if (NTFSDecodeLogRestart(work->scratch, NTFS_WRITE_LOG_PAGE, source->size, &restart[0]) == 1 &&
-            restart[0].clean)
-            goto done;
+            restart[0].clean) {
+            /* A closed pair only needs inspection if the writer's first
+             * record page is newer. Ordinary clean mounts stop here. */
+            if (restart[0].major != 1 || restart[0].system_page != NTFS_WRITE_LOG_PAGE ||
+                restart[0].record_page != NTFS_WRITE_LOG_PAGE ||
+                !source->read(source->context, NTFS_WRITE_LOG_HOME, work->scratch, NTFS_LOG_SECTOR_BYTES) ||
+                memcmp(work->scratch, "RCRD", 4) || NTFSGet64(work->scratch + 8) <= restart[0].lsn)
+                goto done;
+        }
         memset(restart, 0, sizeof(restart));
     } else {
         result = RepairEmptyRestarts(image, source, work);
@@ -914,17 +948,26 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
         goto done;
     for (copy = 0; copy < 2; ++copy)
         state[copy] = ClassifyResidentRestart(work, copy, source->size, checkpoint, writer.clean_lsn, &restart[copy]);
-    if (state[0] == RESIDENT_RESTART_OTHER || state[1] == RESIDENT_RESTART_OTHER)
-        goto done;
     authority = state[0] >= state[1] ? 0 : 1;
+    staged = state[authority] < RESIDENT_RESTART_PENDING;
+    if (staged) {
+        /* The writer always publishes its secondary copy first. */
+        authority = 0;
+        if (state[0] != RESIDENT_RESTART_OLD ||
+            !PrepareStagedRestart(work, &restart[0], source->size, checkpoint))
+            goto done;
+    } else if (state[0] == RESIDENT_RESTART_OTHER || state[1] == RESIDENT_RESTART_OTHER) {
+        goto done;
+    }
     other = authority ^ 1u;
-    if (state[authority] < RESIDENT_RESTART_PENDING ||
-        !LogPagesAtOrBelow(source, &restart[authority], work->scratch, writer.clean_lsn) ||
+    if (!LogPagesAtOrBelow(source, &restart[authority], work->scratch, writer.clean_lsn) ||
         NTFSLogImageCheckWritableMount(image) != 1)
         goto done;
 
     for (i = 0; i < count; ++i) {
         if (!NTFSLogImageRead(image, work->sectors[i], work->home[i], NTFS_NATIVE_FILE_BYTES))
+            goto done;
+        if (staged && memcmp(work->home[i], work->original[i], NTFS_NATIVE_FILE_BYTES))
             goto done;
         for (at = 0; at < NTFS_NATIVE_FILE_BYTES; at += NTFS_LOG_SECTOR_BYTES) {
             if (!memcmp(work->home[i] + at, work->committed + i * NTFS_NATIVE_FILE_BYTES + at, NTFS_LOG_SECTOR_BYTES))
@@ -938,23 +981,27 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSImageIO *io)
     if (state[authority] == RESIDENT_RESTART_CLOSED) {
         memcpy(work->clean, work->restarts[authority], NTFS_WRITE_LOG_PAGE);
     } else {
-        memcpy(work->scratch, work->restarts[authority], NTFS_WRITE_LOG_PAGE);
+        memcpy(work->scratch, staged ? work->pending : work->restarts[authority], NTFS_WRITE_LOG_PAGE);
         if (!NTFSCloseLogRestartPage(work->scratch, work->clean, NTFS_WRITE_LOG_PAGE, source->size,
                                      writer.clean_lsn, LOG_CHECKPOINT_BYTES))
             goto done;
     }
 
     result = NTFS_RESIDENT_RECOVERY_IO_ERROR;
+    /* PublishRestarts writes each copy verbatim and flushes it before
+     * returning. Homes change only after the staged log is durable. */
+    if (staged && (!NTFSLogImageFlush(image) || !NTFSLogImagePublishRestarts(image, work->pending)))
+        goto done;
     /* A remount after an I/O failure can still see a pending restart in
      * the device cache. Make its publication durable before changing home. */
-    if (changed && (!NTFSLogImageFlush(image) ||
+    if (changed && ((!staged && !NTFSLogImageFlush(image)) ||
         !WriteResidentHomes(image, work->sectors, work->committed, count, changed)))
         goto done;
     /* Keep the authoritative restart until its peer is durably closed.
      * A second interruption always leaves either replay or repair possible. */
     if (!NTFSLogImageFlush(image) || !NTFSLogImagePublishRestart(image, other, work->clean))
         goto done;
-    if (state[authority] == RESIDENT_RESTART_PENDING &&
+    if ((staged || state[authority] == RESIDENT_RESTART_PENDING) &&
         !NTFSLogImagePublishRestart(image, authority, work->clean))
         goto done;
     result = NTFS_RESIDENT_RECOVERY_COMPLETE;
