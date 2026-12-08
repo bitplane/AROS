@@ -1986,11 +1986,51 @@ static int FindRenamePosition(void *context, const uint8_t *key, unsigned bytes,
     return 1;
 }
 
-static int RenameableRecord(const uint8_t *record, uint64_t id)
+#define REPARSE_ATTRIBUTE 0xc0u
+#define FILE_ATTR_REPARSE_POINT 0x0400u
+#define FILE_NAME_FLAGS_OFFSET 56u
+#define FILE_NAME_REPARSE_OFFSET 60u
+
+static int RenameReparsePoint(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
+                              const uint8_t *name)
+{
+    const uint32_t tag = NTFSGet32(name + FILE_NAME_REPARSE_OFFSET);
+    uint8_t sector[BOOT_SECTOR_BYTES];
+    const uint8_t *data;
+    unsigned length;
+
+    if (!(NTFSGet32(name + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT) ||
+        (tag != NTFS_REPARSE_SYMLINK && tag != NTFS_REPARSE_MOUNT_POINT) ||
+        attr[9] || NTFSGet16(attr + 12))
+        return 0;
+
+    if (attr[8]) {
+        struct DataStream *stream = malloc(sizeof(*stream));
+
+        /* The device requires a sector-aligned read. A decoded stream
+         * has at least one allocated run and is fully initialized. */
+        int ok = stream && DecodeStream(attr, bytes, image, stream) && stream->size <= 16384 &&
+            NTFSLogImageRead(image, stream->runs[0].lcn * image->geometry.cluster_bytes, sector, sizeof(sector));
+
+        length = ok ? (unsigned)stream->size : 0;
+        free(stream);
+        if (!ok)
+            return 0;
+        data = sector;
+    } else {
+        data = ResidentValue(attr, bytes, &length);
+        if (!data)
+            return 0;
+    }
+    return length >= (tag == NTFS_REPARSE_SYMLINK ? 20u : 16u) && length <= 16384 &&
+        NTFSGet32(data) == tag && NTFSGet16(data + 4) == length - 8u;
+}
+
+static int NativeFileRecord(const struct NTFSLogImage *image, const uint8_t *record, uint64_t id,
+                             const uint8_t *rename_name)
 {
     unsigned first, used, pos, size;
-    int valid = 0;
-
+    int info_found = 0, reparse_found = 0, reparse_flag = 0;
     unsigned flags = NTFSGet16(record + 22);
 
     if (id < 16 || id > UINT32_MAX || !FileBounds(record, &first, &used) ||
@@ -2001,17 +2041,24 @@ static int RenameableRecord(const uint8_t *record, uint64_t id)
         const uint8_t *attr = record + pos;
         uint32_t type = NTFSGet32(attr), bytes;
 
-        if (type == 0xc0) /* $REPARSE_POINT */
-            return 0;
+        if (type == REPARSE_ATTRIBUTE) {
+            /* The reparse index uses the tag and file reference. A
+             * rename preserves both. Other edits still refuse reparse. */
+            if (!rename_name || reparse_found || !RenameReparsePoint(image, attr, size, rename_name))
+                return 0;
+            reparse_found = 1;
+        }
         if (type == 0x10) { /* $STANDARD_INFORMATION */
             const uint8_t *info = ResidentValue(attr, size, &bytes);
 
-            if (valid || !info || bytes < 36 || NTFSGet32(info + 32) & 0x7c044u)
+            if (info_found || !info || bytes < 36 || NTFSGet32(info + 32) & 0x7c044u)
                 return 0;
-            valid = 1;
+            reparse_flag = (NTFSGet32(info + 32) & FILE_ATTR_REPARSE_POINT) != 0;
+            info_found = 1;
         }
     }
-    return valid;
+    return info_found && (!rename_name || (reparse_found == reparse_flag &&
+        reparse_found == !!(NTFSGet32(rename_name + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT)));
 }
 
 #define CREATE_SECURITY_BYTES 768u
@@ -2747,7 +2794,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     struct NTFSNativeAllocation old = {0};
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
-    if (!RenameableRecord(edit->before[0], id) ||
+    if (!NativeFileRecord(image, edit->before[0], id, NULL) ||
         !(name = SingleFileName(edit->before[0], &name_bytes, &name_at)) || name[65] == 2 ||
         !DescribeAllocation(image, edit->before[0], &old, &attr_at, &attr_bytes))
         return result;
@@ -2875,7 +2922,7 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
     int allocated = 0;
     struct NTFSLogPatch patch;
 
-    if (!sequence || !RenameableRecord(edit->before[0], id) ||
+    if (!sequence || !NativeFileRecord(image, edit->before[0], id, NULL) ||
         !FileCanBeDeleted(edit->before[0], directory, &allocated) ||
         !(name = SingleFileName(edit->before[0], &bytes, NULL)) || name[65] == 2)
         return NTFS_NATIVE_DELETE_UNSUPPORTED;
@@ -2983,8 +3030,8 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     enum NTFSNativeRename result = NTFS_NATIVE_RENAME_UNSUPPORTED;
 
     if (!ValidRenameName(name->text, name->units) ||
-        !RenameableRecord(edit->before[0], id) ||
-        !(old = SingleFileName(edit->before[0], &bytes, &name_at)) || old[65] == 2)
+        !(old = SingleFileName(edit->before[0], &bytes, &name_at)) || old[65] == 2 ||
+        !NativeFileRecord(image, edit->before[0], id, old))
         return result;
     old_parent = NTFSGet64(old);
     to = old_parent == name->parent ? 1 : 2;
@@ -3010,6 +3057,10 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     source_index = ResidentDirectoryIndex(parent, old_parent);
     target_index = ResidentDirectoryIndex(destination, name->parent);
     if (!source_index || !target_index || !(old_key = FindDirectoryKey(source_index, old, bytes, reference)))
+        return result;
+    if ((NTFSGet32(old + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT) &&
+        (!(NTFSGet32(old_key + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT) ||
+         NTFSGet32(old_key + FILE_NAME_REPARSE_OFFSET) != NTFSGet32(old + FILE_NAME_REPARSE_OFFSET)))
         return result;
 
     patch = (struct NTFSLogPatch){
