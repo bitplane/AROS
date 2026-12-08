@@ -1991,7 +1991,7 @@ static int FindRenamePosition(void *context, const uint8_t *key, unsigned bytes,
 #define FILE_NAME_FLAGS_OFFSET 56u
 #define FILE_NAME_REPARSE_OFFSET 60u
 
-static int RenameReparsePoint(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
+static int NativeReparsePoint(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
                               const uint8_t *name)
 {
     const uint32_t tag = NTFSGet32(name + FILE_NAME_REPARSE_OFFSET);
@@ -2026,8 +2026,14 @@ static int RenameReparsePoint(const struct NTFSLogImage *image, const uint8_t *a
         NTFSGet32(data) == tag && NTFSGet16(data + 4) == length - 8u;
 }
 
+static int ReparseNameMatches(const uint8_t *name, const uint8_t *key)
+{
+    return (NTFSGet32(key + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT) &&
+        NTFSGet32(name + FILE_NAME_REPARSE_OFFSET) == NTFSGet32(key + FILE_NAME_REPARSE_OFFSET);
+}
+
 static int NativeFileRecord(const struct NTFSLogImage *image, const uint8_t *record, uint64_t id,
-                             const uint8_t *rename_name)
+                             const uint8_t *reparse_name)
 {
     unsigned first, used, pos, size;
     int info_found = 0, reparse_found = 0, reparse_flag = 0;
@@ -2042,9 +2048,8 @@ static int NativeFileRecord(const struct NTFSLogImage *image, const uint8_t *rec
         uint32_t type = NTFSGet32(attr), bytes;
 
         if (type == REPARSE_ATTRIBUTE) {
-            /* The reparse index uses the tag and file reference. A
-             * rename preserves both. Other edits still refuse reparse. */
-            if (!rename_name || reparse_found || !RenameReparsePoint(image, attr, size, rename_name))
+            /* Only namespace planners handle reparse points. */
+            if (!reparse_name || reparse_found || !NativeReparsePoint(image, attr, size, reparse_name))
                 return 0;
             reparse_found = 1;
         }
@@ -2057,8 +2062,8 @@ static int NativeFileRecord(const struct NTFSLogImage *image, const uint8_t *rec
             info_found = 1;
         }
     }
-    return info_found && (!rename_name || (reparse_found == reparse_flag &&
-        reparse_found == !!(NTFSGet32(rename_name + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT)));
+    return info_found && (!reparse_name || (reparse_found == reparse_flag &&
+        reparse_found == !!(NTFSGet32(reparse_name + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT)));
 }
 
 #define CREATE_SECURITY_BYTES 768u
@@ -2453,29 +2458,16 @@ static int AppendAllocationRun(struct NTFSNativeAllocation *plan, uint64_t lcn, 
     return 1;
 }
 
-static int DescribeAllocation(const struct NTFSLogImage *image, const uint8_t *record,
-                              struct NTFSNativeAllocation *plan, unsigned *attr_at, unsigned *attr_bytes)
+static int DescribeAllocatedStream(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
+                                   struct NTFSNativeAllocation *plan)
 {
-    const uint8_t *attr = AllocationData(record, attr_bytes), *value;
-    struct DataStream *runs;
-    unsigned bytes, i;
+    struct DataStream *runs = malloc(sizeof(*runs));
+    unsigned i;
     int ok;
 
-    if (!attr)
-        return 0;
-    *attr_at = attr - record;
-    if (!attr[8]) {
-        value = ResidentValue(attr, *attr_bytes, &bytes);
-        if (!value)
-            return 0;
-        plan->size = bytes;
-        plan->resident_offset = value - record;
-        return 1;
-    }
-    runs = malloc(sizeof(*runs));
     if (!runs)
         return 0;
-    ok = DecodeStream(attr, *attr_bytes, image, runs);
+    ok = DecodeStream(attr, bytes, image, runs);
     if (ok) {
         plan->size = runs->size;
         for (i = 0; i < runs->count && ok; ++i)
@@ -2484,6 +2476,25 @@ static int DescribeAllocation(const struct NTFSLogImage *image, const uint8_t *r
     }
     free(runs);
     return ok;
+}
+
+static int DescribeAllocation(const struct NTFSLogImage *image, const uint8_t *record,
+                              struct NTFSNativeAllocation *plan, unsigned *attr_at, unsigned *attr_bytes)
+{
+    const uint8_t *attr = AllocationData(record, attr_bytes), *value;
+    unsigned bytes;
+
+    if (!attr)
+        return 0;
+    *attr_at = attr - record;
+    if (attr[8])
+        return DescribeAllocatedStream(image, attr, *attr_bytes, plan);
+    value = ResidentValue(attr, *attr_bytes, &bytes);
+    if (!value)
+        return 0;
+    plan->size = bytes;
+    plan->resident_offset = value - record;
+    return 1;
 }
 
 static int AllocationRange(const struct NTFSLogImage *image, const struct DataStream *bitmap,
@@ -2865,9 +2876,16 @@ done:
     return result;
 }
 
-static int FileCanBeDeleted(const uint8_t *record, int directory, int *allocated)
+struct DeleteAttributes {
+    const uint8_t *allocated;
+    unsigned allocated_bytes;
+    int reparse;
+};
+
+static int FindDeleteAttributes(const uint8_t *record, struct DeleteAttributes *attrs)
 {
     unsigned first, used, pos, size;
+    const int directory = (NTFSGet16(record + 22) & NTFS_RECORD_DIRECTORY) != 0;
 
     if (!FileBounds(record, &first, &used))
         return 0;
@@ -2875,8 +2893,15 @@ static int FileCanBeDeleted(const uint8_t *record, int directory, int *allocated
         const uint8_t *attr = record + pos;
         uint32_t type = NTFSGet32(attr);
 
-        if (NTFSGet16(attr + 12) || (attr[8] && (directory || type != ATTRIBUTE_DATA || attr[9])))
+        if (NTFSGet16(attr + 12))
             return 0;
+        if (attr[8]) {
+            if (attr[9] || attrs->allocated ||
+                (type != REPARSE_ATTRIBUTE && (type != ATTRIBUTE_DATA || directory)))
+                return 0;
+            attrs->allocated = attr;
+            attrs->allocated_bytes = size;
+        }
         switch (type) {
         case 0x10: /* $STANDARD_INFORMATION */
         case ATTRIBUTE_NAME:
@@ -2887,17 +2912,159 @@ static int FileCanBeDeleted(const uint8_t *record, int directory, int *allocated
         case ATTRIBUTE_DATA:
             if (directory)
                 return 0;
-            *allocated |= attr[8];
             break;
         case ATTRIBUTE_INDEX_ROOT:
             if (!directory || !HasFilenameIndexName(attr, size))
                 return 0;
+            break;
+        case REPARSE_ATTRIBUTE:
+            if (attrs->reparse)
+                return 0;
+            attrs->reparse = 1;
             break;
         default:
             return 0;
         }
     }
     return used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX;
+}
+
+unsigned NTFSLogImageDeleteRecordCount(const uint8_t *record)
+{
+    struct DeleteAttributes attrs = {0};
+
+    return FindDeleteAttributes(record, &attrs) ? NTFS_RESIZE_RECORDS + attrs.reparse : 0;
+}
+
+struct ReparseFileLookup {
+    uint64_t parent, reference;
+};
+
+static int IsReparseFileName(const uint8_t *name, unsigned bytes)
+{
+    static const uint8_t reparse[] = { '$', 0, 'R', 0, 'e', 0, 'p', 0, 'a', 0, 'r', 0, 's', 0, 'e', 0 };
+
+    return bytes == FILE_NAME_BYTES + sizeof(reparse) && name[64] == sizeof(reparse) / 2 &&
+        !memcmp(name + FILE_NAME_BYTES, reparse, sizeof(reparse));
+}
+
+static int FindReparseFileKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    struct ReparseFileLookup *lookup = context;
+    uint64_t reference, id;
+
+    if (child || !IsReparseFileName(key, bytes))
+        return !child;
+    reference = NTFSGet64(key - 16);
+    id = reference & NTFS_REFERENCE_RECORD;
+    if (lookup->reference || NTFSGet64(key) != lookup->parent || !(reference >> 48) ||
+        id < 16 || id > UINT32_MAX)
+        return 0;
+    lookup->reference = reference;
+    return 1;
+}
+
+static int FindReparseFile(const struct NTFSLogImage *image, struct ReparseFileLookup *lookup)
+{
+    const unsigned extend = 11;
+    uint8_t record[FILE_RECORD_BYTES], *index;
+    unsigned first, used;
+
+    if (!ReadSystemRecord(image, extend, record, &first, &used) || !NTFSGet16(record + 16))
+        return 0;
+    *lookup = (struct ReparseFileLookup){ .parent = extend | (uint64_t)NTFSGet16(record + 16) << 48 };
+    index = ResidentDirectoryIndex(record, lookup->parent);
+    return index && NTFSLogVisitIndexKeys(index + NTFSGet16(index + 20), NTFSGet32(index + 16),
+                                         1, FindReparseFileKey, lookup) && lookup->reference;
+}
+
+static uint8_t *ResidentReparseIndex(uint8_t *record, const struct ReparseFileLookup *lookup)
+{
+    static const uint8_t index_name[] = { '$', 0, 'R', 0 };
+    const uint8_t *name;
+    unsigned first, used, pos, size, name_bytes;
+    uint8_t *index = NULL;
+
+    if (!FileBounds(record, &first, &used) ||
+        !FileRecordNumberMatches(record, lookup->reference & NTFS_REFERENCE_RECORD) ||
+        NTFSGet16(record + 16) != (lookup->reference >> 48) ||
+        (NTFSGet16(record + 22) & (NTFS_RECORD_IN_USE | NTFS_RECORD_DIRECTORY)) != NTFS_RECORD_IN_USE ||
+        NTFSGet64(record + 32) || !(name = SingleFileName(record, &name_bytes, NULL)) ||
+        !IsReparseFileName(name, name_bytes) || NTFSGet64(name) != lookup->parent)
+        return NULL;
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr), root_bytes;
+        unsigned at = NTFSGet16(attr + 10), value_at = NTFSGet16(attr + 20);
+        const uint8_t *root;
+
+        if (type == ATTRIBUTE_LIST || type == ATTRIBUTE_INDEX_ALLOCATION || type == ATTRIBUTE_BITMAP)
+            return NULL;
+        if (type != ATTRIBUTE_INDEX_ROOT)
+            continue;
+        if (index || attr[9] != 2 || at < 24 || value_at < at + sizeof(index_name) || value_at > size ||
+            memcmp(attr + at, index_name, sizeof(index_name)) || NTFSGet16(attr + 12) ||
+            !(root = ResidentValue(attr, size, &root_bytes)) || root_bytes < 32 ||
+            NTFSGet32(root) || NTFSGet32(root + 4) != 0x13 || root[28])
+            return NULL;
+        index = attr;
+    }
+    return used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX ? index : NULL;
+}
+
+struct ReparseDeleteKey {
+    uint64_t reference;
+    uint32_t tag;
+    const uint8_t *entry;
+};
+
+static int FindReparseDeleteKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    struct ReparseDeleteKey *match = context;
+    uint64_t reference;
+
+    if (child || (bytes && (bytes != 12 || NTFSGet16(key - 14))))
+        return 0;
+    if (!bytes)
+        return 1;
+    reference = NTFSGet64(key + 4);
+    if ((reference & NTFS_REFERENCE_RECORD) != (match->reference & NTFS_REFERENCE_RECORD))
+        return 1;
+    if (match->entry || reference != match->reference || NTFSGet32(key) != match->tag)
+        return 0;
+    match->entry = key - 16;
+    return 1;
+}
+
+static int PlanReparseDelete(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                             uint64_t reference, uint32_t tag, int replay)
+{
+    struct ReparseFileLookup lookup;
+    struct ReparseDeleteKey match = { .reference = reference, .tag = tag };
+    uint8_t *record = edit->after[2], *index;
+    struct NTFSLogPatch patch;
+    unsigned first, used;
+
+    if (!FindReparseFile(image, &lookup) ||
+        (lookup.reference & NTFS_REFERENCE_RECORD) == (reference & NTFS_REFERENCE_RECORD) ||
+        (!replay && !ReadFileRecord(image, lookup.reference, edit->before[2], &first, &used)))
+        return 0;
+    /* Replay checks the logged preimage, even if $Reparse was already
+     * updated before the interruption. $Extend itself is unchanged. */
+    memcpy(record, edit->before[2], FILE_RECORD_BYTES);
+    index = ResidentReparseIndex(record, &lookup);
+    if (!index || !NTFSLogVisitIndexKeys(index + NTFSGet16(index + 20), NTFSGet32(index + 16), 1,
+                                       FindReparseDeleteKey, &match) || !match.entry)
+        return 0;
+    patch = (struct NTFSLogPatch){
+        .operation = NTFS_LOG_DELETE_ROOT_ENTRY, .record_offset = index - record,
+        .attribute_offset = match.entry - index
+    };
+    if (!NTFSLogPatchFile(record, FILE_RECORD_BYTES, &patch) ||
+        !DescribeLogFileRecord(image, &edit->changes[2], edit->before[2], lookup.reference & NTFS_REFERENCE_RECORD))
+        return 0;
+    edit->changes[2].after_record = record;
+    return 1;
 }
 
 static int CheckDeleteDirectoryKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
@@ -2911,7 +3078,7 @@ static int CheckDeleteDirectoryKey(void *context, const uint8_t *key, unsigned b
 }
 
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
-                                             uint64_t id, struct NTFSNativeBitmaps *bitmaps)
+                                             uint64_t id, struct NTFSNativeBitmaps *bitmaps, int replay)
 {
     uint8_t *file = edit->after[0], *parent = edit->after[1], *key, *index;
     const uint8_t *name;
@@ -2919,12 +3086,12 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
     unsigned bytes;
     uint16_t sequence = NTFSGet16(edit->before[0] + 16);
     int directory = (NTFSGet16(edit->before[0] + 22) & NTFS_RECORD_DIRECTORY) != 0;
-    int allocated = 0;
+    struct DeleteAttributes attrs = {0};
     struct NTFSLogPatch patch;
 
-    if (!sequence || !NativeFileRecord(image, edit->before[0], id, NULL) ||
-        !FileCanBeDeleted(edit->before[0], directory, &allocated) ||
-        !(name = SingleFileName(edit->before[0], &bytes, NULL)) || name[65] == 2)
+    if (!sequence || !FindDeleteAttributes(edit->before[0], &attrs) ||
+        !(name = SingleFileName(edit->before[0], &bytes, NULL)) || name[65] == 2 ||
+        !NativeFileRecord(image, edit->before[0], id, attrs.reparse ? name : NULL))
         return NTFS_NATIVE_DELETE_UNSUPPORTED;
     parent_ref = NTFSGet64(name);
     parent_id = parent_ref & NTFS_REFERENCE_RECORD;
@@ -2945,7 +3112,9 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
             return NTFS_NATIVE_DELETE_NOT_EMPTY;
     }
     index = ResidentDirectoryIndex(parent, parent_ref);
-    if (!index || !(key = FindDirectoryKey(index, name, bytes, reference)))
+    if (!index || !(key = FindDirectoryKey(index, name, bytes, reference)) ||
+        (attrs.reparse && (!ReparseNameMatches(name, key) ||
+                           !PlanReparseDelete(image, edit, reference, NTFSGet32(name + FILE_NAME_REPARSE_OFFSET), replay))))
         return NTFS_NATIVE_DELETE_UNSUPPORTED;
     patch = (struct NTFSLogPatch){
         .operation = NTFS_LOG_DELETE_ROOT_ENTRY, .record_offset = index - parent,
@@ -2957,12 +3126,14 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
         !DescribeRecordBitmap(image, id, &bitmaps->maps[0]))
         return NTFS_NATIVE_DELETE_UNSUPPORTED;
     bitmaps->count = 1;
-    if (allocated) {
+    if (attrs.allocated) {
         struct NTFSNativeAllocation plan = {0};
         struct DataStream *bitmap = malloc(sizeof(*bitmap));
         uint64_t bitmap_ref;
         unsigned at;
-        int ok = bitmap && DescribeAllocation(image, edit->before[0], &plan, &at, &bytes) &&
+        int ok = bitmap &&
+            (attrs.reparse ? DescribeAllocatedStream(image, attrs.allocated, attrs.allocated_bytes, &plan) :
+                DescribeAllocation(image, edit->before[0], &plan, &at, &bytes)) &&
             LoadVolumeBitmap(image, bitmap, &bitmap_ref) && CheckAllocationRuns(image, bitmap, &plan) &&
             ChangeAllocationTail(image, bitmap, bitmap_ref, &plan, 0, 0, bitmaps);
 
@@ -3058,9 +3229,7 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     target_index = ResidentDirectoryIndex(destination, name->parent);
     if (!source_index || !target_index || !(old_key = FindDirectoryKey(source_index, old, bytes, reference)))
         return result;
-    if ((NTFSGet32(old + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT) &&
-        (!(NTFSGet32(old_key + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT) ||
-         NTFSGet32(old_key + FILE_NAME_REPARSE_OFFSET) != NTFSGet32(old + FILE_NAME_REPARSE_OFFSET)))
+    if ((NTFSGet32(old + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT) && !ReparseNameMatches(old, old_key))
         return result;
 
     patch = (struct NTFSLogPatch){

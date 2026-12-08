@@ -1194,21 +1194,27 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
     struct NTFSNativeFileEdit *edit = NULL;
     uint8_t *home = NULL;
     struct NTFSNativeBitmaps bitmaps = { .count = 1 };
+    unsigned count;
     enum NTFSNativeDelete result = NTFS_NATIVE_DELETE_UNSUPPORTED;
 
     if (!image || !io->image.write || !io->image.flush || !NTFSLogImageCanRecover(image))
         goto done;
     edit = malloc(sizeof(*edit));
-    home = malloc(2 * NTFS_NATIVE_FILE_BYTES);
-    if (!edit || !home || !NTFSLogImageLoadFileAndParent(image, edit, id))
+    if (!edit || !NTFSLogImageLoadFileAndParent(image, edit, id))
         goto done;
     if (NTFSGet16(edit->before[0] + 16) != sequence) {
         result = NTFS_NATIVE_DELETE_STALE;
         goto done;
     }
-    result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps);
+    count = NTFSLogImageDeleteRecordCount(edit->before[0]);
+    if (!count)
+        goto done;
+    home = malloc(count * NTFS_NATIVE_FILE_BYTES);
+    if (!home)
+        goto done;
+    result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0);
     if (result == NTFS_NATIVE_DELETE_COMPLETE) {
-        if (!CommitResidentRecords(image, edit->changes, 2, home, &bitmaps, NULL))
+        if (!CommitResidentRecords(image, edit->changes, count, home, &bitmaps, NULL))
             result = NTFS_NATIVE_DELETE_UNSUPPORTED;
         else if (released) {
             unsigned i;
@@ -1617,6 +1623,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
              !NTFSLogImageCreateTarget(work->scratch, &created)))
             goto done;
         deleting = !creating && !(NTFSGet16(work->scratch + 22) & LOG_FILE_IN_USE);
+        if (deleting && !(expected = NTFSLogImageDeleteRecordCount(edit->before[0])))
+            goto done;
         rename = !creating && !deleting && NTFSLogImageRenameTarget(edit->before[0], work->scratch, &target, &expected);
         if (source->size < NTFS_WRITE_LOG_HOME + (expected + 1) * NTFS_WRITE_LOG_PAGE)
             goto done;
@@ -1632,7 +1640,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             if (NTFSLogImagePlanCreate(image, edit, id, &created, &work->bitmaps.maps[0], &ordinal) != NTFS_NATIVE_CREATE_COMPLETE)
                 goto done;
         } else if (deleting) {
-            if (NTFSLogImagePlanDelete(image, edit, id, &work->bitmaps) != NTFS_NATIVE_DELETE_COMPLETE)
+            if (NTFSLogImagePlanDelete(image, edit, id, &work->bitmaps, 1) != NTFS_NATIVE_DELETE_COMPLETE)
                 goto done;
         } else if (rename) {
             if (NTFSLogImagePlanRename(image, edit, id, &target, &planned, &ordinal) != NTFS_NATIVE_RENAME_COMPLETE ||
