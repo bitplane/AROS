@@ -63,7 +63,8 @@ LONG GetDirEntry(struct DirHandle *, ULONG, struct DirEntry *);
 LONG GetNextDirEntry(struct DirHandle *, struct DirEntry *, BOOL);
 LONG GetDirEntryByCluster(struct DirHandle *, UQUAD, struct DirEntry *);
 
-LONG GetDirEntryByPath(struct DirHandle *, STRPTR, ULONG, struct DirEntry *);
+LONG GetDirEntryByPath(struct DirHandle *, STRPTR, ULONG, struct DirEntry *, BOOL);
+LONG ReadDirEntryLink(struct DirHandle *, CONST_STRPTR, ULONG, STRPTR, ULONG, LONG *);
 
 LONG GetDirectoryEntry(struct FSData *, UQUAD, struct DirEntry *);
 
@@ -132,7 +133,8 @@ LONG OpRemoveNotify(struct NotifyRequest *);
 
 /* lock.c */
 LONG TestLock(struct ExtFileLock *);
-LONG LockFileByName(struct ExtFileLock *, UBYTE *, LONG, LONG, struct ExtFileLock **);
+LONG LockFileByName(struct ExtFileLock *, UBYTE *, LONG, LONG, BOOL, struct ExtFileLock **);
+LONG ReadLinkByName(struct ExtFileLock *, CONST_STRPTR, STRPTR, ULONG, LONG *);
 LONG LockFile(struct DirEntry *, LONG, struct ExtFileLock **) ;
 LONG LockRoot(LONG, struct ExtFileLock **);
 LONG ChangeLockMode(struct ExtFileLock *, LONG);

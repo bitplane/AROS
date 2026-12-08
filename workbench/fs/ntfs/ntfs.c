@@ -6492,6 +6492,8 @@ ProcessFSEntry(struct NTFSMFTEntry *diro, struct DirEntry *de, ULONG **countptr,
                     NTFSGet64(de->key->indx + 16);
                 de->entry->indexed_sequence = reference >> 48;
                 de->entrytype = NTFSGet32(de->key->pos + 0x48);
+                de->reparse_tag = de->entrytype & ATTR_REPARSE ?
+                    NTFSGet32(de->key->pos + 16 + FILENAME_REPARSE_VALUE) : 0;
                 de->key->name = np;
                 de->key->name_length = ns_len;
                 FreeVec(de->entryname);
