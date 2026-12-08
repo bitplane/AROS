@@ -147,6 +147,7 @@ static int PatchRaw(struct NTFSLogReplay *replay, const uint8_t *lcns, unsigned 
     uint64_t start = at, end;
     uint64_t first = 0, bits_end = 0;
     int bitmap = patch->operation != NTFS_LOG_UPDATE_NONRESIDENT;
+    int repeatable = bitmap && !patch->record_offset && !patch->attribute_offset;
 
     if (bitmap) {
         if (patch->bytes != 8)
@@ -173,6 +174,7 @@ static int PatchRaw(struct NTFSLogReplay *replay, const uint8_t *lcns, unsigned 
                           replay->geometry->cluster_bytes, RAW, target);
         if (!block)
             return 0;
+        block->fixed_replay = repeatable && (block->changed ? block->fixed_replay : replay->try_in_place);
         if (bitmap) {
             uint64_t over = (start + part - at) * 8;
 
@@ -409,14 +411,25 @@ static void SetHomeProtection(uint8_t *data, unsigned bytes, unsigned tag, uint1
         NTFSPut16(data + end - 2, sequence);
 }
 
+static int BitmapChangesFit(const struct NTFSLogImage *image, const struct Block *block, const uint8_t *disk)
+{
+    unsigned bits = NTFSLogImageBitmapBits(image, block->target.file, block->target.attribute,
+                                          block->vbo, block->at, block->bytes);
+    unsigned end = (bits + 7) / 8;
+
+    if (!bits || ((bits & 7) && ((disk[end - 1] ^ block->data[end - 1]) & (0xffu << (bits & 7)))))
+        return 0;
+    return !memcmp(disk + end, block->data + end, block->bytes - end);
+}
+
 static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct NTFSLogReplay *replay,
                                  struct NTFSLogHomeSector **homes, unsigned *count)
 {
-    uint8_t disk[4096], replacement[RECOVERY_FILE_BYTES];
+    uint8_t disk[4096];
     unsigned i;
 
     for (i = 0; i < replay->blocks_count; ++i) {
-        const struct Block *block = replay->blocks[i];
+        struct Block *block = replay->blocks[i];
         uint64_t original_lsn = 0;
         uint16_t original_tag = 0;
         unsigned tag = 0, at;
@@ -437,30 +450,32 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
         }
         if (!memcmp(disk, block->data, block->bytes))
             continue;
-        if (!block->fixed_replay || block->bytes != sizeof(replacement))
+        if (!block->fixed_replay || block->bytes % NTFS_LOG_SECTOR_BYTES)
             return 0;
-
-        /* Keep the original LSN and fixup tag. An interrupted write
-         * can then leave a mix of old and new data bytes, even if the
-         * first sector carries saved trailer words from the update. The
-         * same fixed writes can replay against either version. */
-        SetHomeProtection(disk, block->bytes, tag, original_tag, original_lsn);
-        memcpy(replacement, block->data, sizeof(replacement));
-        SetHomeProtection(replacement, sizeof(replacement), tag, original_tag, original_lsn);
+        if (block->kind == RAW) {
+            if (!BitmapChangesFit(image, block, disk))
+                return 0;
+        } else {
+            /* Keeping the original LSN preserves the redo decisions.
+             * Keeping the fixup tag lets either sector be read after a
+             * cut. The overlay still has the same logical contents. */
+            SetHomeProtection(disk, block->bytes, tag, original_tag, original_lsn);
+            SetHomeProtection(block->data, block->bytes, tag, original_tag, original_lsn);
+        }
         if (!*homes) {
-            unsigned candidates = 0, n;
+            unsigned sectors = 0, n;
 
             for (n = i; n < replay->blocks_count; ++n)
-                candidates += replay->blocks[n]->fixed_replay && replay->blocks[n]->changed;
-            *homes = malloc(candidates * (RECOVERY_FILE_BYTES / NTFS_LOG_SECTOR_BYTES) * sizeof(**homes));
+                if (replay->blocks[n]->fixed_replay && replay->blocks[n]->changed)
+                    sectors += replay->blocks[n]->bytes / NTFS_LOG_SECTOR_BYTES;
+            *homes = malloc(sectors * sizeof(**homes));
             if (!*homes)
                 return 0;
         }
-        for (at = 0; at < sizeof(replacement); at += NTFS_LOG_SECTOR_BYTES) {
-            if (!memcmp(disk + at, replacement + at, NTFS_LOG_SECTOR_BYTES))
+        for (at = 0; at < block->bytes; at += NTFS_LOG_SECTOR_BYTES) {
+            if (!memcmp(disk + at, block->data + at, NTFS_LOG_SECTOR_BYTES))
                 continue;
-            (*homes)[*count].at = block->at + at;
-            memcpy((*homes)[*count].data, replacement + at, NTFS_LOG_SECTOR_BYTES);
+            (*homes)[*count] = (struct NTFSLogHomeSector){ block->at + at, block->data + at };
             ++*count;
         }
     }

@@ -891,6 +891,72 @@ static int HasFilenameIndexName(const uint8_t *attr, unsigned bytes)
         sizeof(name) <= bytes - at && !memcmp(attr + at, name, sizeof(name));
 }
 
+/* Resolve the original allocation bitmap independently of the verified
+ * post-replay mapping. Report how many real bits lie in this block,
+ * excluding the padding in the final byte or cluster. */
+unsigned NTFSLogImageBitmapBits(const struct NTFSLogImage *image, uint64_t reference, uint32_t type,
+                                 uint64_t at, uint64_t physical, unsigned bytes)
+{
+    uint64_t id = reference & NTFS_REFERENCE_RECORD, limit, bitmap_bytes;
+    uint8_t record[FILE_RECORD_BYTES];
+    unsigned first, used, pos, size, bitmap_size = 0, index_size = 0;
+    const uint8_t *bitmap = NULL, *index = NULL;
+    int directory = id != 0 && id != BITMAP_FILE_RECORD;
+    struct DataStream *stream;
+    unsigned bits = 0;
+
+    if (bytes != image->geometry.cluster_bytes || at % bytes ||
+        type != (id == BITMAP_FILE_RECORD ? ATTRIBUTE_DATA : ATTRIBUTE_BITMAP) ||
+        OverlapsStream(image, &image->mft, physical, bytes) ||
+        !ReadFileRecord(image, reference, record, &first, &used) || NTFSGet64(record + 32) ||
+        (directory && !(NTFSGet16(record + 22) & NTFS_RECORD_DIRECTORY)))
+        return 0;
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos;
+        uint32_t attr_type = NTFSGet32(attr);
+
+        if (directory ? !HasFilenameIndexName(attr, size) : attr[9] != 0)
+            continue;
+        if (attr_type == type) {
+            if (bitmap || !attr[8] || NTFSGet16(attr + 12) || NTFSGet64(attr + 16))
+                return 0;
+            bitmap = attr;
+            bitmap_size = size;
+        } else if (directory && attr_type == ATTRIBUTE_INDEX_ALLOCATION) {
+            if (index || !attr[8] || NTFSGet16(attr + 12) || NTFSGet64(attr + 16))
+                return 0;
+            index = attr;
+            index_size = size;
+        }
+    }
+    if (!bitmap || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return 0;
+    if (directory) {
+        if (!index || !image->geometry.index_bytes ||
+            NTFSGet64(index + 48) != NTFSGet64(index + 56) ||
+            NTFSGet64(index + 48) % image->geometry.index_bytes)
+            return 0;
+        limit = NTFSGet64(index + 48) / image->geometry.index_bytes;
+    } else {
+        limit = id == BITMAP_FILE_RECORD ? image->geometry.clusters : image->mft.size / FILE_RECORD_BYTES;
+    }
+    if (at >= (limit + 7) / 8)
+        return 0;
+    bitmap_bytes = NTFSGet64(bitmap + 48);
+    if (bitmap_bytes < (limit + 7) / 8)
+        return 0;
+    stream = malloc(sizeof(*stream));
+    if (stream && (!directory || (DecodeStream(index, index_size, image, stream) &&
+        !OverlapsStream(image, stream, physical, bytes))) &&
+        DecodeStream(bitmap, bitmap_size, image, stream) && StreamPlacement(image, stream, at, physical, bytes)) {
+        uint64_t remaining = limit - at * 8;
+
+        bits = remaining < 8u * bytes ? (unsigned)remaining : 8u * bytes;
+    }
+    free(stream);
+    return bits;
+}
+
 static int CheckMountRoot(const struct NTFSLogImage *image, const uint8_t *saved)
 {
     uint8_t record[FILE_RECORD_BYTES], *value = NULL, *allocation = NULL;
@@ -1080,7 +1146,7 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
         !NTFSBuildLogCloseSectors(&image->source, newest, newest_bytes, sectors, &peer))
         return 0;
     for (i = 0; i < count; ++i)
-        if (homes[i].at % NTFS_LOG_SECTOR_BYTES || !NTFSLogImageRange(image, homes[i].at, sizeof(homes[i].data)))
+        if (homes[i].at % NTFS_LOG_SECTOR_BYTES || !NTFSLogImageRange(image, homes[i].at, NTFS_LOG_SECTOR_BYTES))
             return 0;
 
     /* Leave the Windows journal pending through all home writes. Each
@@ -1088,7 +1154,7 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
     if (!NTFSLogImageFlush(image))
         return -1;
     for (i = 0; i < count; ++i)
-        if (!NTFSLogImageWrite(image, homes[i].at, homes[i].data, sizeof(homes[i].data)))
+        if (!NTFSLogImageWrite(image, homes[i].at, homes[i].data, NTFS_LOG_SECTOR_BYTES))
             return -1;
     if (count && !NTFSLogImageFlush(image))
         return -1;
