@@ -134,7 +134,36 @@ static int DecodeRuns(const uint8_t *attribute, uint32_t bytes, const struct NTF
     return DecodeRunsWithFlags(attribute, bytes, image, stream, 0);
 }
 
-/* System streams and the attribute list itself need a complete run list. */
+struct StreamExtentLayout {
+    uint64_t bytes, clusters, next_vcn;
+};
+
+static int DecodeStreamExtent(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
+                             struct DataStream *runs, struct StreamExtentLayout *layout)
+{
+    uint32_t cluster = image->geometry.cluster_bytes;
+    uint64_t vcn = NTFSGet64(attr + 16), end;
+
+    if (vcn != layout->next_vcn || !DecodeRuns(attr, bytes, image, runs))
+        return 0;
+    if (!vcn) {
+        uint64_t allocated = NTFSGet64(attr + 40);
+
+        layout->bytes = NTFSGet64(attr + 48);
+        if (allocated % cluster || layout->bytes > allocated || layout->bytes != NTFSGet64(attr + 56))
+            return 0;
+        layout->clusters = allocated / cluster;
+        if (layout->clusters > image->geometry.clusters)
+            return 0;
+    }
+    end = NTFSGet64(attr + 24) + 1;
+    if (end > layout->clusters)
+        return 0;
+    layout->next_vcn = end;
+    return 1;
+}
+
+/* Decode a stream whose entire run list is in one attribute. */
 static int DecodeStream(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
                         struct DataStream *stream)
 {
@@ -218,6 +247,9 @@ static int ReadLog(void *context, uint64_t offset, void *out, uint32_t bytes)
     return ReadStream(image, &image->log, offset, out, bytes);
 }
 
+static int LoadSystemData(const struct NTFSLogImage *image, uint8_t *record, unsigned id,
+                          uint64_t boot_mft, struct DataStream *stream);
+
 struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *io)
 {
     uint8_t boot[BOOT_SECTOR_BYTES], record[FILE_RECORD_BYTES];
@@ -249,9 +281,9 @@ struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *io)
 
     if (!mft || mft >= image->geometry.clusters ||
         !ReadAt(&io->volume, mft * image->geometry.cluster_bytes, record, sizeof(record)) ||
-        !FindData(record, image, &image->mft) || image->mft.runs[0].lcn != mft ||
+        !LoadSystemData(image, record, 0, mft, &image->mft) ||
         !ReadStream(image, &image->mft, LOG_FILE_RECORD * FILE_RECORD_BYTES, record, sizeof(record)) ||
-        !FindData(record, image, &image->log))
+        !LoadSystemData(image, record, LOG_FILE_RECORD, 0, &image->log))
         goto fail;
     image->source = (struct NTFSLogSource){ image, image->log.size, ReadLog };
     return image;
@@ -464,6 +496,127 @@ static const uint8_t *FindListExtent(const uint8_t *record, unsigned first, unsi
         return attr;
     }
     return NULL;
+}
+
+static int AppendSystemRuns(const struct NTFSLogImage *image, struct DataStream *stream,
+                             const struct DataStream *extent)
+{
+    uint32_t cluster = image->geometry.cluster_bytes;
+    unsigned i;
+
+    for (i = 0; i < extent->count; ++i) {
+        const struct DataRun *run = &extent->runs[i];
+        struct DataRun *previous = stream->count ? &stream->runs[stream->count - 1] : NULL;
+
+        if (OverlapsStream(image, stream, run->lcn * cluster, run->clusters * cluster))
+            return 0;
+        if (previous && previous->lcn + previous->clusters == run->lcn) {
+            previous->clusters += run->clusters;
+        } else {
+            if (stream->count == MAX_RUNS)
+                return 0;
+            stream->runs[stream->count++] = *run;
+        }
+    }
+    return 1;
+}
+
+struct SystemDataList {
+    const uint8_t *base, *attr;
+    uint64_t reference, boot_mft;
+    unsigned first, used, attr_bytes, base_extents;
+};
+
+static int LoadListedSystemData(const struct NTFSLogImage *image, const struct SystemDataList *source,
+                               struct DataStream *stream)
+{
+    uint8_t record[FILE_RECORD_BYTES], *storage = NULL;
+    struct DataStream *extent;
+    struct StreamExtentLayout layout = {0};
+    uint32_t cluster = image->geometry.cluster_bytes;
+    const uint8_t *list;
+    unsigned pos, size, list_bytes, base_extents = 0;
+    int ok = 0;
+
+    if (!(source->reference >> 48) || !(extent = malloc(sizeof(*extent))))
+        return 0;
+    list = ReadAttributeList(image, source->attr, source->attr_bytes, extent, &storage, &list_bytes);
+    if (!list)
+        goto done;
+    stream->count = 0;
+    stream->size = 0;
+    for (pos = 0; pos < list_bytes; pos += size) {
+        const uint8_t *entry = list + pos, *attr;
+        uint64_t owner, prefix;
+        unsigned first, used, attr_bytes;
+
+        size = AttributeListEntrySize(entry, list_bytes - pos);
+        if (!size)
+            goto done;
+        if (NTFSGet32(entry) != ATTRIBUTE_DATA || entry[6])
+            continue;
+        owner = NTFSGet64(entry + 16);
+        if (owner == source->reference) {
+            attr = FindListExtent(source->base, source->first, source->used, entry, &attr_bytes);
+            ++base_extents;
+        } else {
+            /* On bootstrap, ReadFileRecord can use only the MFT
+             * prefix established by the previous list entries. */
+            if (!ReadFileRecord(image, owner, record, &first, &used) ||
+                NTFSGet64(record + 32) != source->reference)
+                goto done;
+            attr = FindListExtent(record, first, used, entry, &attr_bytes);
+        }
+        if (!attr || !attr[8] || !DecodeStreamExtent(image, attr, attr_bytes, extent, &layout) ||
+            !AppendSystemRuns(image, stream, extent))
+            goto done;
+        prefix = layout.next_vcn * cluster;
+        stream->size = prefix < layout.bytes ? prefix : layout.bytes;
+        if (source->boot_mft && (stream->size < FILE_RECORD_BYTES ||
+            !StreamPlacement(image, stream, 0, source->boot_mft * cluster, FILE_RECORD_BYTES)))
+            goto done;
+    }
+    ok = stream->size && base_extents == source->base_extents && layout.next_vcn == layout.clusters;
+done:
+    free(storage);
+    free(extent);
+    return ok;
+}
+
+static int LoadSystemData(const struct NTFSLogImage *image, uint8_t *record, unsigned id,
+                          uint64_t boot_mft, struct DataStream *stream)
+{
+    struct SystemDataList source = { .base = record, .boot_mft = boot_mft };
+    const uint8_t *data = NULL;
+    unsigned pos, size, data_bytes = 0;
+
+    if (NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") != NTFS_RECORD_OK ||
+        !FileBounds(record, &source.first, &source.used) ||
+        !(NTFSGet16(record + 22) & NTFS_RECORD_IN_USE) || NTFSGet64(record + 32))
+        return 0;
+    source.reference = id | (uint64_t)NTFSGet16(record + 16) << 48;
+    for (pos = source.first; (size = AttributeSize(record + pos, source.used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr);
+
+        if (type == ATTRIBUTE_LIST) {
+            if (source.attr || attr[9])
+                return 0;
+            source.attr = attr;
+            source.attr_bytes = size;
+        } else if (type == ATTRIBUTE_DATA && !attr[9]) {
+            data = attr;
+            data_bytes = size;
+            ++source.base_extents;
+        }
+    }
+    if (source.used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return 0;
+    if (source.attr)
+        return LoadListedSystemData(image, &source, stream);
+    return source.base_extents == 1 && data[8] && DecodeStream(data, data_bytes, image, stream) &&
+        (!boot_mft || (stream->size >= FILE_RECORD_BYTES &&
+         StreamPlacement(image, stream, 0, boot_mft * image->geometry.cluster_bytes, FILE_RECORD_BYTES)));
 }
 
 #ifdef NTFS_EFS_TOOL
@@ -1272,35 +1425,6 @@ static int HasFilenameIndexName(const uint8_t *attr, unsigned bytes)
         IsFilenameIndexName(attr + at, attr[9]);
 }
 
-struct IndexExtentLayout {
-    uint64_t bytes, clusters, next_vcn;
-};
-
-static int DecodeIndexExtent(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
-                             struct DataStream *runs, struct IndexExtentLayout *layout)
-{
-    uint32_t cluster = image->geometry.cluster_bytes;
-    uint64_t vcn = NTFSGet64(attr + 16), end;
-
-    if (vcn != layout->next_vcn || !DecodeRuns(attr, bytes, image, runs))
-        return 0;
-    if (!vcn) {
-        uint64_t allocated = NTFSGet64(attr + 40);
-
-        layout->bytes = NTFSGet64(attr + 48);
-        if (allocated % cluster || layout->bytes > allocated || layout->bytes != NTFSGet64(attr + 56))
-            return 0;
-        layout->clusters = allocated / cluster;
-        if (layout->clusters > image->geometry.clusters)
-            return 0;
-    }
-    end = NTFSGet64(attr + 24) + 1;
-    if (end > layout->clusters)
-        return 0;
-    layout->next_vcn = end;
-    return 1;
-}
-
 static const uint8_t *ResidentIndexBitmap(const uint8_t *attr, unsigned attr_bytes, unsigned *value_bytes)
 {
     unsigned name = NTFSGet16(attr + 10), start = NTFSGet16(attr + 20);
@@ -1311,7 +1435,7 @@ static const uint8_t *ResidentIndexBitmap(const uint8_t *attr, unsigned attr_byt
 }
 
 struct IndexExtentProof {
-    struct IndexExtentLayout layout;
+    struct StreamExtentLayout layout;
     unsigned covered;
     int found, resident;
 };
@@ -1343,7 +1467,7 @@ static int CheckIndexExtent(const struct NTFSLogImage *image, const struct Targe
         return 1;
     }
     vcn = NTFSGet64(attr + 16);
-    if (!DecodeIndexExtent(image, attr, bytes, runs, &p->layout) ||
+    if (!DecodeStreamExtent(image, attr, bytes, runs, &p->layout) ||
         offset > p->layout.bytes || needed > p->layout.bytes - offset ||
         (bitmap && OverlapsStream(image, runs, block->physical, block->bytes)))
         return 0;
@@ -1442,7 +1566,7 @@ done:
 struct SplitIndexLSNs {
     const struct NTFSLogImage *image;
     struct LogLSNScan *scan;
-    struct IndexExtentLayout layout;
+    struct StreamExtentLayout layout;
     uint64_t reference;
     unsigned offset, filled;
 };
@@ -1456,7 +1580,7 @@ static int ScanListedIndexExtent(void *context, const uint8_t *attr, unsigned by
     uint64_t start = split->layout.next_vcn * cluster, end, at;
 
     if (!attr[8] || (!start && (owner != split->reference || offset != split->offset)) ||
-        !DecodeIndexExtent(split->image, attr, bytes, extent, &split->layout) ||
+        !DecodeStreamExtent(split->image, attr, bytes, extent, &split->layout) ||
         (!start && split->layout.bytes % sizeof(scan->page)))
         return 0;
     if (start)
@@ -1747,7 +1871,7 @@ static int WalkIndexTree(const struct NTFSLogImage *image, uint8_t *root, unsign
 struct ListedDirectoryIndex {
     const struct NTFSLogImage *image;
     struct DataStream *allocation;
-    struct IndexExtentLayout layout[2];
+    struct StreamExtentLayout layout[2];
     struct DirectoryIndexBitmap bitmap;
     unsigned root_bytes;
     uint8_t root[FILE_RECORD_BYTES];
@@ -1761,7 +1885,7 @@ static int AppendListedIndexExtent(void *context, const uint8_t *attr, unsigned 
     uint32_t type = NTFSGet32(attr);
     int bitmap = type == ATTRIBUTE_BITMAP;
     struct DataStream *stream = index->allocation;
-    struct IndexExtentLayout *layout = &index->layout[bitmap];
+    struct StreamExtentLayout *layout = &index->layout[bitmap];
 
     (void)owner;
     (void)offset;
@@ -1792,7 +1916,7 @@ static int AppendListedIndexExtent(void *context, const uint8_t *attr, unsigned 
         }
         stream = index->bitmap.stream;
     }
-    if (!attr[8] || !DecodeIndexExtent(index->image, attr, bytes, extent, layout) ||
+    if (!attr[8] || !DecodeStreamExtent(index->image, attr, bytes, extent, layout) ||
         extent->count > MAX_RUNS - stream->count)
         return 0;
     memcpy(stream->runs + stream->count, extent->runs, extent->count * sizeof(*extent->runs));
