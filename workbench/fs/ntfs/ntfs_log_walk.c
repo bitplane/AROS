@@ -215,7 +215,9 @@ struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *source, const st
         if (inspect_torn_tail && r->size <= UINT32_MAX)
             walk->page_lsns = calloc(r->size / r->record_page, sizeof(*walk->page_lsns));
     }
-    if (!IndexPages(walk) || walk->restart.checkpoint > walk->newest ||
+    /* An older complete prefix cannot stand in for a record already
+     * published by the restart if neither its home nor its tail survived. */
+    if (!IndexPages(walk) || walk->restart.checkpoint > walk->newest || walk->restart.lsn > walk->newest ||
         (!inspect_torn_tail && (walk->torn_last > walk->newest || walk->torn_end > walk->newest)))
         goto fail;
     if (walk->restart.replay_floor &&
