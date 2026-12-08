@@ -46,7 +46,7 @@ int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *, uint64_t, uint64_t, 
 unsigned NTFSLogImageBitmapBits(const struct NTFSLogImage *, uint64_t, uint32_t, uint64_t, uint64_t, unsigned);
 int NTFSLogImageRecordBitmapClear(const struct NTFSLogImage *, uint64_t, uint64_t);
 unsigned NTFSLogResidentDirectoryIndexOffset(uint8_t *, uint64_t);
-/* 1 absent, 0 present, -1 for a stale reference or unsupported directory. */
+/* 1 absent, 0 present, -1 for a stale reference or an unverified index. */
 int NTFSLogImageDirectoryOmitsRecord(const struct NTFSLogImage *, uint64_t, uint64_t);
 int NTFSLogImageRetiredIndex(const struct NTFSLogImage *, const struct NTFSLogImage *,
                             uint64_t, uint64_t, uint64_t, unsigned);

@@ -23,7 +23,7 @@
 #define BITMAP_FILE_RECORD 6u
 #define UPCASE_FILE_RECORD 10u
 #define FILE_NAME_BYTES 66u
-#define MOUNT_ROOT_INDEX_PAGES 512u
+#define MOUNT_INDEX_PAGES 512u
 #define LOG_INDEX_BYTES 4096u
 #define ATTRIBUTE_LIST 0x20u
 #define ATTRIBUTE_NAME 0x30u
@@ -1186,38 +1186,49 @@ int NTFSLogImageCheckMountRecord(const uint8_t *record, uint64_t at)
     return CheckMountRecord(record, at, NTFS_FLAG_ALLOWED);
 }
 
-struct MountRootIndex {
+struct DirectoryIndexWalk {
     struct DataStream allocation;
     uint8_t page[LOG_INDEX_BYTES];
-    uint64_t children[MOUNT_ROOT_INDEX_PAGES];
+    uint64_t children[MOUNT_INDEX_PAGES];
     unsigned count;
-    int hibernated;
+    NTFSVisitIndexKey visit;
+    void *context;
 };
 
-static int VisitRootKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+static int QueueIndexChild(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
 {
-    struct MountRootIndex *index = context;
+    struct DirectoryIndexWalk *walk = context;
     uint64_t vcn;
     unsigned i;
 
-    if (bytes) {
-        if (bytes < 66 || bytes < 66u + 2u * key[64] ||
-            (NTFSGet64(key) & NTFS_REFERENCE_RECORD) != ROOT_FILE_RECORD)
-            return 0;
-        if (HibernationFile(key, bytes)) {
-            index->hibernated = 1;
-            return 0;
-        }
-    }
+    if (!walk->visit(walk->context, key, bytes, child))
+        return 0;
     if (!child)
         return 1;
-    if (index->count == MOUNT_ROOT_INDEX_PAGES)
+    if (walk->count == MOUNT_INDEX_PAGES)
         return 0;
     vcn = NTFSGet64(child);
-    for (i = 0; i < index->count; ++i)
-        if (index->children[i] == vcn)
+    for (i = 0; i < walk->count; ++i)
+        if (walk->children[i] == vcn)
             return 0;
-    index->children[index->count++] = vcn;
+    walk->children[walk->count++] = vcn;
+    return 1;
+}
+
+static int VisitRootKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    int *hibernated = context;
+
+    (void)child;
+    if (!bytes)
+        return 1;
+    if (bytes < FILE_NAME_BYTES || bytes < FILE_NAME_BYTES + 2u * key[64] ||
+        (NTFSGet64(key) & NTFS_REFERENCE_RECORD) != ROOT_FILE_RECORD)
+        return 0;
+    if (HibernationFile(key, bytes)) {
+        *hibernated = 1;
+        return 0;
+    }
     return 1;
 }
 
@@ -1451,12 +1462,138 @@ unsigned NTFSLogImageBitmapBits(const struct NTFSLogImage *image, uint64_t refer
     return bits;
 }
 
+struct DirectoryIndexBitmap {
+    const uint8_t *resident;
+    struct DataStream *stream;
+    unsigned resident_bytes;
+    uint64_t cached_at;
+    uint8_t sector[BOOT_SECTOR_BYTES];
+};
+
+static int IndexSlotAllocated(const struct NTFSLogImage *image, struct DirectoryIndexBitmap *bitmap, uint64_t slot)
+{
+    uint64_t at = slot / 8;
+    uint8_t value;
+
+    if (bitmap->stream) {
+        uint64_t sector = at & ~(uint64_t)(BOOT_SECTOR_BYTES - 1);
+        uint64_t size = bitmap->stream->size;
+
+        if (at >= size)
+            return 0;
+        if (sector != bitmap->cached_at) {
+            int read;
+
+            /* Device reads are sector-aligned, including the sector
+             * containing the last initialized bitmap byte. */
+            bitmap->stream->size = sector + sizeof(bitmap->sector);
+            read = ReadStream(image, bitmap->stream, sector, bitmap->sector, sizeof(bitmap->sector));
+            bitmap->stream->size = size;
+            if (!read)
+                return 0;
+            bitmap->cached_at = sector;
+        }
+        value = bitmap->sector[at % BOOT_SECTOR_BYTES];
+    } else {
+        if (at >= bitmap->resident_bytes)
+            return 0;
+        value = bitmap->resident[at];
+    }
+    return (value & (1u << (slot % 8))) != 0;
+}
+
+/* Root and rollback checks both walk from the resident index root.
+ * Rollback also verifies each child's bit in the recovered $I30 bitmap. */
+static int WalkDirectoryIndex(const struct NTFSLogImage *image, uint8_t *record, unsigned first,
+                              unsigned used, NTFSVisitIndexKey visit, void *context, int check_bitmap)
+{
+    uint8_t *root = NULL;
+    const uint8_t *allocation = NULL, *bitmap = NULL;
+    unsigned pos, size, root_bytes = 0, allocation_bytes = 0, bitmap_bytes = 0, i;
+    struct DirectoryIndexWalk *walk = NULL;
+    struct DirectoryIndexBitmap slots = { .cached_at = UINT64_MAX };
+    int ok = 0;
+
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr);
+
+        if (type == ATTRIBUTE_LIST)
+            return 0;
+        if (!HasFilenameIndexName(attr, size))
+            continue;
+        if (type == ATTRIBUTE_INDEX_ROOT) {
+            if (root)
+                return 0;
+            root = (uint8_t *)ResidentValue(attr, size, &root_bytes);
+            if (!root || root_bytes < 32 || NTFSGet32(root) != ATTRIBUTE_NAME ||
+                NTFSGet32(root + 4) != 1 || NTFSGet32(root + 8) != LOG_INDEX_BYTES)
+                return 0;
+        } else if (type == ATTRIBUTE_INDEX_ALLOCATION) {
+            if (allocation || !attr[8])
+                return 0;
+            allocation = attr;
+            allocation_bytes = size;
+        } else if (type == ATTRIBUTE_BITMAP && check_bitmap) {
+            if (bitmap || NTFSGet16(attr + 12))
+                return 0;
+            bitmap = attr;
+            bitmap_bytes = size;
+        }
+    }
+    if (!root || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return 0;
+    if (!root[28])
+        return NTFSLogVisitIndexKeys(root, root_bytes, 1, visit, context);
+    if (!allocation || (check_bitmap && !bitmap))
+        return 0;
+
+    walk = malloc(sizeof(*walk));
+    if (!walk)
+        return 0;
+    walk->count = 0;
+    walk->context = context;
+    walk->visit = visit;
+    if (!NTFSLogVisitIndexKeys(root, root_bytes, 1, QueueIndexChild, walk) ||
+        !DecodeStream(allocation, allocation_bytes, image, &walk->allocation))
+        goto done;
+    if (bitmap) {
+        if (bitmap[8]) {
+            slots.stream = malloc(sizeof(*slots.stream));
+            if (!slots.stream || !DecodeStream(bitmap, bitmap_bytes, image, slots.stream))
+                goto done;
+        } else {
+            slots.resident = ResidentValue(bitmap, bitmap_bytes, &slots.resident_bytes);
+            if (!slots.resident)
+                goto done;
+        }
+    }
+    for (i = 0; i < walk->count; ++i) {
+        uint64_t vcn = walk->children[i], at;
+
+        if (vcn >= image->geometry.clusters)
+            goto done;
+        at = vcn * image->geometry.cluster_bytes;
+        if (at % LOG_INDEX_BYTES ||
+            (check_bitmap && !IndexSlotAllocated(image, &slots, at / LOG_INDEX_BYTES)) ||
+            !ReadStream(image, &walk->allocation, at, walk->page, sizeof(walk->page)) ||
+            NTFSDecodeRecord(walk->page, sizeof(walk->page), "INDX") != NTFS_RECORD_OK ||
+            NTFSGet64(walk->page + 16) != vcn ||
+            !NTFSLogVisitIndexKeys(walk->page, sizeof(walk->page), 0, QueueIndexChild, walk))
+            goto done;
+    }
+    ok = 1;
+done:
+    free(slots.stream);
+    free(walk);
+    return ok;
+}
+
 static int CheckMountRoot(const struct NTFSLogImage *image, const uint8_t *saved)
 {
-    uint8_t record[FILE_RECORD_BYTES], *value = NULL, *allocation = NULL;
-    unsigned first, used, pos, size, bytes = 0, allocation_bytes = 0, i;
-    struct MountRootIndex *index;
-    int ok = 0;
+    uint8_t record[FILE_RECORD_BYTES];
+    unsigned first, used;
+    int hibernated = 0, ok;
 
     if (saved) {
         memcpy(record, saved, sizeof(record));
@@ -1467,56 +1604,8 @@ static int CheckMountRoot(const struct NTFSLogImage *image, const uint8_t *saved
     } else if (!ReadSystemRecord(image, ROOT_FILE_RECORD, record, &first, &used)) {
         return 0;
     }
-    index = malloc(sizeof(*index));
-    if (!index)
-        return 0;
-    index->count = 0;
-    index->hibernated = 0;
-    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
-        uint8_t *attr = record + pos;
-        uint32_t type = NTFSGet32(attr);
-
-        if (type == ATTRIBUTE_LIST)
-            goto done;
-        if (!HasFilenameIndexName(attr, size))
-            continue;
-        if (type == ATTRIBUTE_INDEX_ROOT) {
-            if (value)
-                goto done;
-            value = (uint8_t *)ResidentValue(attr, size, &bytes);
-            if (!value || bytes < 32 || NTFSGet32(value) != ATTRIBUTE_NAME ||
-                NTFSGet32(value + 4) != 1 || NTFSGet32(value + 8) != LOG_INDEX_BYTES)
-                goto done;
-        } else if (type == ATTRIBUTE_INDEX_ALLOCATION) {
-            if (allocation || !attr[8])
-                goto done;
-            allocation = attr;
-            allocation_bytes = size;
-        }
-    }
-    if (!value || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX ||
-        !NTFSLogVisitIndexKeys(value, bytes, 1, VisitRootKey, index) ||
-        (index->count && (!allocation || !DecodeStream(allocation, allocation_bytes, image, &index->allocation))))
-        goto done;
-    for (i = 0; i < index->count; ++i) {
-        uint64_t vcn = index->children[i], at;
-
-        if (vcn >= image->geometry.clusters)
-            goto done;
-        at = vcn * image->geometry.cluster_bytes;
-        if (at % LOG_INDEX_BYTES ||
-            !ReadStream(image, &index->allocation, at, index->page, sizeof(index->page)) ||
-            NTFSDecodeRecord(index->page, sizeof(index->page), "INDX") != NTFS_RECORD_OK ||
-            NTFSGet64(index->page + 16) != vcn ||
-            !NTFSLogVisitIndexKeys(index->page, sizeof(index->page), 0, VisitRootKey, index))
-            goto done;
-    }
-    ok = 1;
-done:
-    if (index->hibernated)
-        ok = -1;
-    free(index);
-    return ok;
+    ok = WalkDirectoryIndex(image, record, first, used, VisitRootKey, &hibernated, 0);
+    return hibernated ? -1 : ok;
 }
 
 static int CheckMountVolume(const struct NTFSLogImage *image, unsigned allowed_flags, const uint8_t *saved_root)
@@ -2071,7 +2160,7 @@ unsigned NTFSLogResidentDirectoryIndexOffset(uint8_t *record, uint64_t reference
 }
 
 struct DirectoryRecordSearch {
-    uint64_t reference;
+    uint64_t reference, parent;
     int found, stale;
 };
 
@@ -2079,7 +2168,9 @@ static int FindDirectoryRecord(void *context, const uint8_t *key, unsigned bytes
 {
     struct DirectoryRecordSearch *search = context;
 
-    if (child || (bytes && (bytes < FILE_NAME_BYTES || bytes != FILE_NAME_BYTES + 2u * key[64])))
+    (void)child;
+    if (bytes && (bytes < FILE_NAME_BYTES || bytes != FILE_NAME_BYTES + 2u * key[64] ||
+                  key[65] > 3 || NTFSGet64(key) != search->parent))
         return 0;
     if (bytes) {
         uint64_t reference = NTFSGet64(key - 16);
@@ -2094,14 +2185,13 @@ static int FindDirectoryRecord(void *context, const uint8_t *key, unsigned bytes
 
 int NTFSLogImageDirectoryOmitsRecord(const struct NTFSLogImage *image, uint64_t parent, uint64_t reference)
 {
-    struct DirectoryRecordSearch search = { .reference = reference };
-    uint8_t record[FILE_RECORD_BYTES], *index;
+    struct DirectoryRecordSearch search = { .reference = reference, .parent = parent };
+    uint8_t record[FILE_RECORD_BYTES];
     unsigned first, used;
 
     if (!ReadFileRecord(image, parent, record, &first, &used) ||
-        !(index = ResidentDirectoryIndex(record, parent)) ||
-        !NTFSLogVisitIndexKeys(index + NTFSGet16(index + 20), NTFSGet32(index + 16),
-                               1, FindDirectoryRecord, &search))
+        !DirectoryRecordMatches(record, parent, &first, &used) ||
+        !WalkDirectoryIndex(image, record, first, used, FindDirectoryRecord, &search, 1))
         return -1;
     if (search.found)
         return 0;
