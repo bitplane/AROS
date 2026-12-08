@@ -786,32 +786,12 @@ static BOOL NativeLogIsClean(struct FSData *volume)
     struct JournalRun data;
     struct NativeLogStream stream = { .volume = volume };
     struct NTFSLogSource source = { .context = &stream, .read = ReadNativeLog };
-    UBYTE header[NTFS_LOG_SECTOR_BYTES];
-    ULONG bytes;
-    void *scratch;
-    BOOL clean;
 
     if (!JournalRecordRun(volume, FILE_LOGFILE, AT_DATA, "", &data))
-        return FALSE;
+        return CheckNativeLogClean(volume, NULL);
     stream.sector = data.sector;
     source.size = data.size;
-    if (source.size < sizeof(header) || !ReadNativeLog(&stream, 0, header, sizeof(header)))
-        return FALSE;
-    bytes = NTFSLogScratchBytes(header);
-    if (!bytes)
-        return FALSE;
-    scratch = AllocVec(bytes, MEMF_ANY);
-    if (!scratch)
-        return FALSE;
-    if (source.size > NTFS_MOUNT_LOG_BYTES && !memcmp(header, "RSTR", 4)) {
-        struct NTFSLogRestart restart;
-
-        clean = NTFSSelectLogRestart(&source, header, scratch, bytes, &restart) == 1 && restart.clean;
-    } else {
-        clean = NTFSInspectLog(&source, header, scratch, bytes) == NTFS_LOG_CLEAN;
-    }
-    FreeVec(scratch);
-    return clean;
+    return CheckNativeLogClean(volume, &source);
 }
 
 static UWORD FoldASCII(UWORD ch)

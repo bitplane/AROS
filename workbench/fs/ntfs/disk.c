@@ -613,6 +613,45 @@ static struct NTFSNativeIO NativeWriteIO(struct FSData *volume, struct NativeWri
     };
 }
 
+BOOL CheckNativeLogClean(struct FSData *volume, const struct NTFSLogSource *source)
+{
+    struct NativeWrite write;
+    struct NTFSLogImage *image = NULL;
+    UBYTE header[NTFS_LOG_SECTOR_BYTES];
+    ULONG bytes;
+    void *scratch;
+    BOOL clean = FALSE;
+
+    if (!source) {
+        /* A log can have several attributes but still occupy one
+         * physical run, which the native writer can update. */
+        if (!volume->native_logging || volume->native_replay)
+            return FALSE;
+        const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
+
+        image = NTFSOpenNativeLogImage(&io);
+        if (!image || !NTFSLogImageNativePlacement(image))
+            goto done;
+        source = NTFSLogImageSource(image);
+    }
+    if (source->size < sizeof(header) || !source->read(source->context, 0, header, sizeof(header)))
+        goto done;
+    bytes = NTFSLogScratchBytes(header);
+    if (!bytes || !(scratch = AllocVec(bytes, MEMF_ANY)))
+        goto done;
+    if (source->size > NTFS_MOUNT_LOG_BYTES && !memcmp(header, "RSTR", 4)) {
+        struct NTFSLogRestart restart;
+
+        clean = NTFSSelectLogRestart(source, header, scratch, bytes, &restart) == 1 && restart.clean;
+    } else {
+        clean = NTFSInspectLog(source, header, scratch, bytes) == NTFS_LOG_CLEAN;
+    }
+    FreeVec(scratch);
+done:
+    NTFSCloseLogImage(image);
+    return clean;
+}
+
 static LONG NativeWriteError(const struct NativeWrite *write)
 {
     struct FSData *volume = write->volume;

@@ -43,6 +43,8 @@ void UpdateDisk(void);
 void Probe_64bit_support(void);
 BOOL NTFSReadChangeNumber(ULONG *);
 LONG MountNativeLogRecovery(struct FSData *, UQUAD partition_sectors, ULONG initial_change);
+struct NTFSLogSource;
+BOOL CheckNativeLogClean(struct FSData *, const struct NTFSLogSource *);
 ULONG AccessDisk(struct FSData *, BOOL, UQUAD, ULONG, UBYTE *);
 
 /* info.c */
