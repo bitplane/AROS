@@ -613,6 +613,46 @@ static struct NTFSNativeIO NativeWriteIO(struct FSData *volume, struct NativeWri
     };
 }
 
+struct NativeOverwrite {
+    struct FSData *volume;
+    UBYTE *data;
+    ULONG *written;
+    LONG error;
+};
+
+static int WriteNativeOverwrite(void *context, uint64_t at, uint32_t bytes)
+{
+    struct NativeOverwrite *overwrite = context;
+
+    overwrite->error = Cache_Overwrite(overwrite->volume->cache, at >> SECTORSIZE_SHIFT,
+        at & ((1u << SECTORSIZE_SHIFT) - 1), overwrite->data, bytes, overwrite->written);
+    if (overwrite->error)
+        return 0;
+    overwrite->data += bytes;
+    return 1;
+}
+
+LONG OverwriteNativeExtents(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *data, ULONG bytes, ULONG *written)
+{
+    struct FSData *volume = mft->data;
+    struct NativeWrite read;
+    const struct NTFSNativeIO io = NativeWriteIO(volume, &read);
+    struct NativeOverwrite overwrite = { volume, data, written, 0 };
+    UQUAD reference = (UQUAD)mft->indexed_sequence << 48 | mft->mftrec_no;
+    struct NTFSLogImage *image;
+    int ok;
+
+    if (!CheckWriteMedia(volume))
+        return ERROR_DEVICE_NOT_MOUNTED;
+    image = NTFSOpenNativeLogImage(&io);
+    ok = image && NTFSLogImageOverwriteRanges(image, reference, mft->size, pos, bytes,
+                                              WriteNativeOverwrite, &overwrite);
+    NTFSCloseLogImage(image);
+    if (ok || overwrite.error)
+        return overwrite.error;
+    return CheckWriteMedia(volume) ? ERROR_NOT_IMPLEMENTED : ERROR_DEVICE_NOT_MOUNTED;
+}
+
 BOOL CheckNativeLogClean(struct FSData *volume, const struct NTFSLogSource *source)
 {
     struct NativeWrite write;

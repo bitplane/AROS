@@ -311,9 +311,11 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
         ULONG type = AROS_LE2LONG(entry->type);
         if (type == 0xffffffffUL)
             break;
-        if (!NTFSAttributeFits(&at, entry) ||
-            type == AT_ATTRIBUTE_LIST || type == AT_REPARSE_POINT)
+        if (!NTFSAttributeFits(&at, entry) || type == AT_REPARSE_POINT)
             return ERROR_NOT_IMPLEMENTED;
+        if (type == AT_ATTRIBUTE_LIST)
+            return volume->native_logging ? OverwriteNativeExtents(mft, pos, src, bytes, written) :
+                ERROR_NOT_IMPLEMENTED;
         if (type == AT_STANDARD_INFORMATION) {
             if (entry->residentflag != ATTR_RESIDENT_FORM ||
                 AROS_LE2LONG(entry->data.resident.value_length) < STDINFO_FILE_ATTRIBUTES + sizeof(ULONG))

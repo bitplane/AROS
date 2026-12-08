@@ -25,6 +25,7 @@
 #define FILE_NAME_BYTES 66u
 #define MOUNT_INDEX_PAGES 512u
 #define LOG_INDEX_BYTES 4096u
+#define ATTRIBUTE_STANDARD_INFO 0x10u
 #define ATTRIBUTE_LIST 0x20u
 #define ATTRIBUTE_NAME 0x30u
 #define ATTRIBUTE_VOLUME_INFO 0x70u
@@ -32,6 +33,8 @@
 #define ATTRIBUTE_INDEX_ROOT 0x90u
 #define ATTRIBUTE_INDEX_ALLOCATION 0xa0u
 #define ATTRIBUTE_BITMAP 0xb0u
+#define ATTRIBUTE_REPARSE_POINT 0xc0u
+#define FILE_ATTRIBUTES_SPECIAL 0x5e55u /* read-only, system, directory, device and special streams */
 #define NTFS_REFERENCE_RECORD 0xffffffffffffULL
 #define NTFS_RECORD_IN_USE 0x01u
 #define NTFS_RECORD_DIRECTORY 0x02u
@@ -498,7 +501,7 @@ static const uint8_t *FindListExtent(const uint8_t *record, unsigned first, unsi
     return NULL;
 }
 
-static int AppendSystemRuns(const struct NTFSLogImage *image, struct DataStream *stream,
+static int AppendDataRuns(const struct NTFSLogImage *image, struct DataStream *stream,
                              const struct DataStream *extent)
 {
     uint32_t cluster = image->geometry.cluster_bytes;
@@ -521,13 +524,14 @@ static int AppendSystemRuns(const struct NTFSLogImage *image, struct DataStream 
     return 1;
 }
 
-struct SystemDataList {
+struct DataList {
     const uint8_t *base, *attr;
     uint64_t reference, boot_mft;
     unsigned first, used, attr_bytes, base_extents;
+    int ordinary_file;
 };
 
-static int LoadListedSystemData(const struct NTFSLogImage *image, const struct SystemDataList *source,
+static int LoadListedData(const struct NTFSLogImage *image, const struct DataList *source,
                                struct DataStream *stream)
 {
     uint8_t record[FILE_RECORD_BYTES], *storage = NULL;
@@ -551,7 +555,7 @@ static int LoadListedSystemData(const struct NTFSLogImage *image, const struct S
         unsigned first, used, attr_bytes;
 
         size = AttributeListEntrySize(entry, list_bytes - pos);
-        if (!size)
+        if (!size || (source->ordinary_file && NTFSGet32(entry) == ATTRIBUTE_REPARSE_POINT))
             goto done;
         if (NTFSGet32(entry) != ATTRIBUTE_DATA || entry[6])
             continue;
@@ -568,7 +572,7 @@ static int LoadListedSystemData(const struct NTFSLogImage *image, const struct S
             attr = FindListExtent(record, first, used, entry, &attr_bytes);
         }
         if (!attr || !attr[8] || !DecodeStreamExtent(image, attr, attr_bytes, extent, &layout) ||
-            !AppendSystemRuns(image, stream, extent))
+            !AppendDataRuns(image, stream, extent))
             goto done;
         prefix = layout.next_vcn * cluster;
         stream->size = prefix < layout.bytes ? prefix : layout.bytes;
@@ -586,7 +590,7 @@ done:
 static int LoadSystemData(const struct NTFSLogImage *image, uint8_t *record, unsigned id,
                           uint64_t boot_mft, struct DataStream *stream)
 {
-    struct SystemDataList source = { .base = record, .boot_mft = boot_mft };
+    struct DataList source = { .base = record, .boot_mft = boot_mft };
     const uint8_t *data = NULL;
     unsigned pos, size, data_bytes = 0;
 
@@ -613,7 +617,7 @@ static int LoadSystemData(const struct NTFSLogImage *image, uint8_t *record, uns
     if (source.used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
         return 0;
     if (source.attr)
-        return LoadListedSystemData(image, &source, stream);
+        return LoadListedData(image, &source, stream);
     return source.base_extents == 1 && data[8] && DecodeStream(data, data_bytes, image, stream) &&
         (!boot_mft || (stream->size >= FILE_RECORD_BYTES &&
          StreamPlacement(image, stream, 0, boot_mft * image->geometry.cluster_bytes, FILE_RECORD_BYTES)));
@@ -624,7 +628,6 @@ static int LoadSystemData(const struct NTFSLogImage *image, uint8_t *record, uns
 #define EFS_ENCRYPTED_DATA 0x4000u
 #define EFS_METADATA_LIMIT (256u * 1024u)
 #define EFS_SECTOR_BYTES 512u
-#define ATTRIBUTE_REPARSE_POINT 0xc0u
 
 enum EFSKind { EFS_DATA, EFS_METADATA, EFS_OTHER };
 static const uint8_t efs_name[] = { '$', 0, 'E', 0, 'F', 0, 'S', 0 };
@@ -3550,6 +3553,115 @@ static int AllocationBits(const struct NTFSLogImage *image, const struct DataStr
         if (!!(page[i / 8] & (1u << (i % 8))) != allocated)
             return 0;
     return 1;
+}
+
+static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t reference, struct DataStream *stream)
+{
+    uint8_t record[FILE_RECORD_BYTES];
+    struct DataList source = { .base = record, .reference = reference, .ordinary_file = 1 };
+    uint64_t id = reference & NTFS_REFERENCE_RECORD;
+    unsigned pos, size;
+    int have_info = 0;
+
+    if (id < 16 || !(reference >> 48) ||
+        !ReadFileRecord(image, reference, record, &source.first, &source.used) ||
+        !FileRecordNumberMatches(record, id) || NTFSGet16(record + 18) != 1 ||
+        NTFSGet16(record + 22) != NTFS_RECORD_IN_USE || NTFSGet64(record + 32))
+        return 0;
+
+    for (pos = source.first; (size = AttributeSize(record + pos, source.used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr);
+
+        if (type == ATTRIBUTE_REPARSE_POINT)
+            return 0;
+        if (type == ATTRIBUTE_STANDARD_INFO) {
+            unsigned bytes;
+            const uint8_t *value = ResidentValue(attr, size, &bytes);
+
+            if (have_info || !value || bytes < 36 || NTFSGet32(value + 32) & FILE_ATTRIBUTES_SPECIAL)
+                return 0;
+            have_info = 1;
+        } else if (type == ATTRIBUTE_LIST) {
+            if (source.attr || attr[9])
+                return 0;
+            source.attr = attr;
+            source.attr_bytes = size;
+        } else if (type == ATTRIBUTE_DATA && !attr[9]) {
+            ++source.base_extents;
+        }
+    }
+    return have_info && source.attr && source.used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX &&
+        LoadListedData(image, &source, stream);
+}
+
+static int ValidateOverwriteRange(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                                  uint64_t at, uint32_t bytes)
+{
+    const uint64_t cluster = image->geometry.cluster_bytes;
+    uint64_t lcn = at / cluster, end = (at + bytes + cluster - 1) / cluster;
+
+    while (lcn < end) {
+        uint64_t count = cluster * 8 - lcn % (cluster * 8);
+
+        if (count > end - lcn)
+            count = end - lcn;
+        if (!AllocationRange(image, bitmap, lcn, count) || AllocationBits(image, bitmap, lcn, count, 1) != 1)
+            return 0;
+        lcn += count;
+    }
+    return 1;
+}
+
+int NTFSLogImageOverwriteRanges(const struct NTFSLogImage *image, uint64_t reference, uint64_t size,
+                               uint64_t offset, uint32_t bytes, int (*write)(void *, uint64_t, uint32_t),
+                               void *context)
+{
+    struct OverwriteRange {
+        uint64_t at;
+        uint32_t bytes;
+    };
+    struct DataStream *stream = malloc(sizeof(*stream)), *bitmap = malloc(sizeof(*bitmap));
+    struct OverwriteRange *ranges = NULL;
+    const uint32_t cluster = image->geometry.cluster_bytes;
+    uint64_t bitmap_ref;
+    unsigned i, count = 0;
+    int ok = 0;
+
+    if (!stream || !bitmap || !LoadOverwriteData(image, reference, stream) || size != stream->size ||
+        offset > size || bytes > size - offset || !LoadVolumeBitmap(image, bitmap, &bitmap_ref))
+        goto done;
+    ranges = malloc(stream->count * sizeof(*ranges));
+    if (!ranges)
+        goto done;
+    /* Resolve and verify every destination before changing any file data. */
+    for (i = 0; i < stream->count && bytes; ++i) {
+        uint64_t run_bytes = stream->runs[i].clusters * cluster, at;
+        uint32_t part;
+
+        if (offset >= run_bytes) {
+            offset -= run_bytes;
+            continue;
+        }
+        at = stream->runs[i].lcn * cluster + offset;
+        part = bytes < run_bytes - offset ? bytes : (uint32_t)(run_bytes - offset);
+        if (!ValidateOverwriteRange(image, bitmap, at, part))
+            goto done;
+        ranges[count++] = (struct OverwriteRange){ at, part };
+        offset = 0;
+        bytes -= part;
+    }
+    if (bytes)
+        goto done;
+    for (i = 0; i < count; ++i)
+        if (!write(context, ranges[i].at, ranges[i].bytes))
+            goto done;
+    ok = 1;
+done:
+    free(ranges);
+    free(bitmap);
+    free(stream);
+    return ok;
 }
 
 static int ChooseAllocation(const struct NTFSLogImage *image, const struct DataStream *bitmap,

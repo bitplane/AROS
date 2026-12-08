@@ -51,6 +51,8 @@ unsigned NTFSLogResidentDirectoryIndexOffset(uint8_t *, uint64_t);
 int NTFSLogImageDirectoryOmitsRecord(const struct NTFSLogImage *, uint64_t, uint64_t);
 int NTFSLogImageRetiredIndex(const struct NTFSLogImage *, const struct NTFSLogImage *,
                             uint64_t, uint64_t, uint64_t, unsigned);
+int NTFSLogImageOverwriteRanges(const struct NTFSLogImage *, uint64_t reference, uint64_t size,
+                               uint64_t offset, uint32_t bytes, int (*write)(void *, uint64_t, uint32_t), void *);
 int NTFSLogImageRange(const struct NTFSLogImage *, uint64_t, unsigned);
 int NTFSLogImageSameStream(const struct NTFSLogImage *, const struct NTFSLogImage *);
 int NTFSLogImageCanRecover(const struct NTFSLogImage *);
