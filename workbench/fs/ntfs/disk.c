@@ -623,8 +623,7 @@ BOOL CheckNativeLogClean(struct FSData *volume, const struct NTFSLogSource *sour
     BOOL clean = FALSE;
 
     if (!source) {
-        /* A log can have several attributes but still occupy one
-         * physical run, which the native writer can update. */
+        /* Use the writer's mapping for logs outside a single base run. */
         if (!volume->native_logging || volume->native_replay)
             return FALSE;
         const struct NTFSNativeIO io = NativeWriteIO(volume, &write);

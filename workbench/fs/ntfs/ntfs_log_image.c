@@ -2288,9 +2288,9 @@ static int WriteRecoveryLog(void *context, uint64_t at, const uint8_t *data, uns
     return WriteStream(image, &image->log, at, data, bytes);
 }
 
-/* A private copy may use multiple $LogFile runs. Validate placement
- * before writing through the mapping, including aliases within it. */
-static int RecoveryLogPlacement(const struct NTFSLogImage *image)
+/* Check all physical log runs before writes, including aliases
+ * within the log and overlaps with the MFT or its mirror. */
+int NTFSLogImageNativePlacement(const struct NTFSLogImage *image)
 {
     const uint64_t cluster = image->geometry.cluster_bytes;
     uint64_t mirror = image->mirror * cluster;
@@ -2315,17 +2315,16 @@ static int RecoveryLogPlacement(const struct NTFSLogImage *image)
     return 1;
 }
 
-/* The caller owns a private copy, so a fragmented log is acceptable
- * once its runs have been checked for overlap. */
+/* The caller must discard its private copy if any tail write fails. */
 int NTFSLogImageApplyTailRepair(const struct NTFSLogImage *image, const struct NTFSLogTailRepair *repair)
 {
-    return RecoveryLogPlacement(image) && PublishLogTailRepair(image, repair);
+    return NTFSLogImageNativePlacement(image) && PublishLogTailRepair(image, repair);
 }
 
 /* The caller must discard its private copy if any tail write fails. */
 int NTFSLogImageDiscardTail(struct NTFSLogImage *image, struct NTFSLogWalk *walk)
 {
-    return RecoveryLogPlacement(image) && NTFSDiscardUnpublishedLogTail(walk, WriteRecoveryLog, image);
+    return NTFSLogImageNativePlacement(image) && NTFSDiscardUnpublishedLogTail(walk, WriteRecoveryLog, image);
 }
 
 /* The caller must discard its private copy if any write fails. */
@@ -2349,7 +2348,7 @@ int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image, uint64_t newest
         !ReadStream(image, &image->mft, FILE_RECORD_BYTES, buffer, FILE_RECORD_BYTES) ||
         !FindData(buffer, image, mirror_stream) ||
         !StreamPlacement(image, mirror_stream, 0, mirror, 4 * FILE_RECORD_BYTES) ||
-        !RecoveryLogPlacement(image))
+        !NTFSLogImageNativePlacement(image))
         goto done;
 
     if (!ReadStream(image, &image->mft, 0, buffer, 4 * FILE_RECORD_BYTES) ||
@@ -2446,7 +2445,7 @@ int NTFSLogImageDescribeResident(const struct NTFSLogImage *image, struct NTFSRe
     const uint8_t *resident = NULL, *list = NULL;
     int have_info = 0;
 
-    if (image->log.count != 1 || id < 16 || id > UINT32_MAX)
+    if (id < 16 || id > UINT32_MAX)
         return 0;
     if (!FileBounds(record, &first, &used) || NTFSGet16(record + 22) != NTFS_RECORD_IN_USE ||
         NTFSGet16(record + 18) != 1 || NTFSGet32(record + 44) != id || NTFSGet64(record + 32))
@@ -4559,25 +4558,9 @@ int NTFSLogImagePublishRestarts(const struct NTFSLogImage *image, const uint8_t 
         NTFSLogImagePublishRestart(image, 0, restart);
 }
 
-static int LogPlacementDisjoint(const struct NTFSLogImage *image)
-{
-    uint64_t cluster_bytes = image->geometry.cluster_bytes;
-
-    return image->log.count == 1 &&
-        !OverlapsStream(image, &image->mft, image->log.runs[0].lcn * cluster_bytes, image->log.size) &&
-        !OverlapsStream(image, &image->log, image->mirror * cluster_bytes, 4 * FILE_RECORD_BYTES);
-}
-
-int NTFSLogImageNativePlacement(const struct NTFSLogImage *image)
-{
-    return LogPlacementDisjoint(image) && !OverlapsStream(image, &image->mft,
-        image->mirror * image->geometry.cluster_bytes, 4 * FILE_RECORD_BYTES);
-}
-
 int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restart, uint8_t *pages,
                          unsigned count, const uint8_t *previous, unsigned preceding, int reuse)
 {
-    uint64_t start = image->log.runs[0].lcn * image->geometry.cluster_bytes;
     uint32_t bytes = count * NTFS_WRITE_LOG_PAGE;
     unsigned major = NTFSGet16(restart + 28);
     uint64_t home = NTFSNativeLogHome(major), end = home + bytes;
@@ -4587,10 +4570,10 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
 
     if ((major != 1 && major != 2) || !count || count > NTFS_STAGE_MAX_WRITES + 1 ||
         !preceding || preceding > NTFS_NATIVE_RECORDS || image->log.size < end + preceding * NTFS_WRITE_LOG_PAGE ||
-        !(image->io.flush ? NTFSLogImageNativePlacement(image) : LogPlacementDisjoint(image)) ||
+        !NTFSLogImageNativePlacement(image) ||
         (reuse && (!ClearLogRange(image, end, image->log.size - NTFS_WRITE_LOG_PAGE) ||
                    (major == 2 && !ClearLogRange(image, 2 * NTFS_WRITE_LOG_PAGE, home)))) ||
-        !NTFSLogImageWrite(image, start + image->log.size - preceding * NTFS_WRITE_LOG_PAGE,
+        !WriteStream(image, &image->log, image->log.size - preceding * NTFS_WRITE_LOG_PAGE,
                            previous, preceding * NTFS_WRITE_LOG_PAGE))
         return 0;
 
@@ -4600,13 +4583,13 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
     lsn = NTFSGet64(page + 8);
     if (major == 1)
         NTFSPut64(page + 8, end - NTFS_WRITE_LOG_PAGE);
-    tails_written = NTFSLogImageWrite(image, start + NTFSNativeLogTail(major, 0), page, NTFS_WRITE_LOG_PAGE) &&
-        NTFSLogImageWrite(image, start + NTFSNativeLogTail(major, 1), page, NTFS_WRITE_LOG_PAGE);
+    tails_written = WriteStream(image, &image->log, NTFSNativeLogTail(major, 0), page, NTFS_WRITE_LOG_PAGE) &&
+        WriteStream(image, &image->log, NTFSNativeLogTail(major, 1), page, NTFS_WRITE_LOG_PAGE);
     NTFSPut64(page + 8, lsn);
-    if (!tails_written || !NTFSLogImageWrite(image, start + home, pages, bytes))
+    if (!tails_written || !WriteStream(image, &image->log, home, pages, bytes))
         return 0;
     if (image->io.flush)
         return NTFSLogImageFlush(image) && NTFSLogImagePublishRestarts(image, restart);
-    return NTFSLogImageWrite(image, start, restart, NTFS_WRITE_LOG_PAGE) &&
-        NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE);
+    return WriteStream(image, &image->log, 0, restart, NTFS_WRITE_LOG_PAGE) &&
+        WriteStream(image, &image->log, NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE);
 }
