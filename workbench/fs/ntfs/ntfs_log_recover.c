@@ -722,7 +722,7 @@ static int EncodeUpdates(const struct NTFSLogReplay *replay, int mount)
                 if (!collation)
                     collation = NTFSLogImageOpenCollation(replay->image);
                 if (!collation || !NTFSLogIndexNamesInOrder(block->data, block->bytes, offset, root,
-                                                            NTFSLogCompareIndexNames, collation))
+                                                            NTFSLogCompareIndexKeys, collation))
                     goto done;
             }
         }
@@ -856,7 +856,8 @@ static int BitmapChangesFit(const struct NTFSLogImage *image, const struct Block
 /* Only durable publication needs ownership in both views. Perform
  * these optional reads after the ordinary overlay has been verified. */
 static int CheckIndexHome(const struct NTFSLogImage *image, const struct Block *block,
-                          const struct NTFSImageIO *overlay, struct NTFSLogImage **updated)
+                          const struct NTFSImageIO *overlay, struct NTFSLogImage **updated,
+                          struct NTFSLogNameCollation **routed_names)
 {
     /* Whole-image planning has already checked the live $I30 slot. */
     if (block->replay_shape != NTFS_LOG_PATCH_INDEX_IMAGE &&
@@ -864,9 +865,18 @@ static int CheckIndexHome(const struct NTFSLogImage *image, const struct Block *
         return 0;
     if (!*updated)
         *updated = NTFSOpenLogImage(overlay);
-    return *updated && (block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE && block->reparse_index_image ?
-        NTFSLogImageOwnsReparseIndexBlock(*updated, block->target.file, block->vbo, block->at, block->bytes) :
-        NTFSLogImageOwnsIndexBlock(*updated, block->target.file, block->vbo, block->at, block->bytes));
+    if (!*updated)
+        return 0;
+    if (block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE && block->reparse_index_image)
+        return NTFSLogImageOwnsReparseIndexBlock(*updated, block->target.file, block->vbo, block->at, block->bytes);
+    if (!NTFSLogImageOwnsIndexBlock(*updated, block->target.file, block->vbo, block->at, block->bytes))
+        return 0;
+    if (block->replay_shape != NTFS_LOG_PATCH_INDEX_IMAGE && block->replay_shape != NTFS_LOG_PATCH_STRUCTURE)
+        return 1;
+    if (!*routed_names)
+        *routed_names = NTFSLogImageOpenCollation(*updated);
+    return *routed_names &&
+        NTFSLogImageCheckDirectoryLeaf(*routed_names, block->target.file, block->data, block->bytes);
 }
 
 static int BitmapRangeLogged(const void *context, uint64_t physical, unsigned bit, unsigned count)
@@ -927,13 +937,13 @@ static int IndexEditOrder(const struct Block *block, const uint8_t *disk,
 
     memcpy(after, block->data, block->bytes);
     return NTFSDecodeRecord(after, block->bytes, BlockMagic(block->kind)) == NTFS_RECORD_OK &&
-        NTFSLogIndexNamesInOrder(disk, block->bytes, at, root, NTFSLogCompareIndexNames, collation) &&
-        NTFSLogIndexNamesInOrder(after, block->bytes, at, root, NTFSLogCompareIndexNames, collation);
+        NTFSLogIndexNamesInOrder(disk, block->bytes, at, root, NTFSLogCompareIndexKeys, collation) &&
+        NTFSLogIndexNamesInOrder(after, block->bytes, at, root, NTFSLogCompareIndexKeys, collation);
 }
 
 static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct NTFSLogReplay *replay,
                                  const struct NTFSImageIO *overlay, struct NTFSLogImage **updated,
-                                 struct NTFSLogNameCollation **collation,
+                                 struct NTFSLogNameCollation **collation, struct NTFSLogNameCollation **routed_names,
                                  struct NTFSLogHomeSector **homes, unsigned *count)
 {
     uint8_t disk[4096];
@@ -949,11 +959,13 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
         int structural = block->replay_shape == NTFS_LOG_PATCH_STRUCTURE;
         int index_image = block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE;
         int file_image = block->replay_shape == NTFS_LOG_PATCH_FILE_IMAGE;
+        int leaf_edit = (index_image && !block->reparse_index_image) || (structural && block->kind == INDEX_RECORD);
 
         if (!block->changed)
             continue;
         if (block->bytes > sizeof(disk) ||
-            !NTFSLogImageRead(image, block->at, disk, block->bytes))
+            !NTFSLogImageRead(image, block->at, disk, block->bytes) ||
+            (leaf_edit && !CheckIndexHome(image, block, overlay, updated, routed_names)))
             return 0;
         if (file_image || block->restored_create) {
             if (!memcmp(disk, block->data, block->bytes))
@@ -998,7 +1010,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
         if (!memcmp(disk, block->data, block->bytes))
             continue;
         if (!block->replay_shape || block->bytes % NTFS_LOG_SECTOR_BYTES ||
-            (block->kind == INDEX_RECORD && !CheckIndexHome(image, block, overlay, updated)))
+            (block->kind == INDEX_RECORD && !leaf_edit && !CheckIndexHome(image, block, overlay, updated, routed_names)))
             return 0;
         if (block->kind == RAW) {
             if (!BitmapChangesFit(image, block, disk))
@@ -1226,11 +1238,11 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
         const struct NTFSImageIO overlay = { .volume = { &view, bounded.volume.size, ReadOverlay } };
         struct NTFSLogImage *image = NTFSOpenLogImage(&bounded), *updated = NULL;
         struct NTFSLogHomeSector *homes = NULL;
-        struct NTFSLogNameCollation *collation = NULL;
+        struct NTFSLogNameCollation *collation = NULL, *routed_names = NULL;
         unsigned count = 0;
         int closed = 0;
 
-        if (image && PrepareRecoveryHomes(image, replay, &overlay, &updated, &collation, &homes, &count)) {
+        if (image && PrepareRecoveryHomes(image, replay, &overlay, &updated, &collation, &routed_names, &homes, &count)) {
             const struct NTFSLogAppend *append = replay->append;
 
             if (append) {
@@ -1246,6 +1258,7 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
         }
         free(homes);
         free(collation);
+        free(routed_names);
         NTFSCloseLogImage(updated);
         NTFSCloseLogImage(image);
         if (closed > 0) {

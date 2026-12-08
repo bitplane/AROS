@@ -43,6 +43,7 @@ int NTFSLogImageRead(const struct NTFSLogImage *, uint64_t, void *, uint32_t);
 int NTFSLogImageWrite(const struct NTFSLogImage *, uint64_t, const void *, uint32_t);
 int NTFSLogImageTarget(const struct NTFSLogImage *, uint64_t, uint32_t, uint64_t, uint64_t, unsigned);
 int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *, uint64_t, uint64_t, uint64_t, unsigned);
+int NTFSLogImageCheckDirectoryLeaf(struct NTFSLogNameCollation *, uint64_t, const uint8_t *, unsigned);
 int NTFSLogImageOwnsReparseIndexBlock(const struct NTFSLogImage *, uint64_t, uint64_t, uint64_t, unsigned);
 unsigned NTFSLogImageBitmapBits(const struct NTFSLogImage *, uint64_t, uint32_t, uint64_t, uint64_t, unsigned);
 int NTFSLogImageRecordBitmapClear(const struct NTFSLogImage *, uint64_t, uint64_t);
@@ -89,6 +90,7 @@ int NTFSLogImageCheckMount(const struct NTFSLogImage *);
 int NTFSLogImageCheckWritableMount(const struct NTFSLogImage *, const uint8_t *);
 int NTFSLogImageCheckMountRecord(const uint8_t *, uint64_t);
 struct NTFSLogNameCollation *NTFSLogImageOpenCollation(const struct NTFSLogImage *);
+int NTFSLogCompareIndexKeys(void *, const uint8_t *, unsigned, const uint8_t *, unsigned, int *);
 int NTFSLogCompareIndexNames(void *, const uint8_t *, unsigned, const uint8_t *, unsigned, int *);
 typedef int (*NTFSLogBitmapProof)(const void *, uint64_t, unsigned, unsigned);
 int NTFSLogImageCheckAllocationReplay(const struct NTFSLogImage *, uint64_t, const uint8_t *,

@@ -25,6 +25,7 @@
 #define FILE_NAME_BYTES 66u
 #define MOUNT_INDEX_PAGES 512u
 #define LOG_INDEX_BYTES 4096u
+#define INDEX_NODE_FLAGS 36u
 #define ATTRIBUTE_STANDARD_INFO 0x10u
 #define ATTRIBUTE_LIST 0x20u
 #define ATTRIBUTE_NAME 0x30u
@@ -1367,6 +1368,12 @@ int NTFSLogImageCheckMountRecord(const uint8_t *record, uint64_t at)
     return CheckMountRecord(record, at, NTFS_FLAG_ALLOWED);
 }
 
+struct DirectoryLeaf {
+    struct NTFSLogNameCollation *collation;
+    const uint8_t *first, *last;
+    uint64_t reference, vcn;
+};
+
 struct DirectoryIndexWalk {
     struct DataStream allocation;
     uint8_t page[LOG_INDEX_BYTES];
@@ -1382,7 +1389,7 @@ static int QueueIndexChild(void *context, const uint8_t *key, unsigned bytes, co
     uint64_t vcn;
     unsigned i;
 
-    if (!walk->visit(walk->context, key, bytes, child))
+    if (walk->visit && !walk->visit(walk->context, key, bytes, child))
         return 0;
     if (!child)
         return 1;
@@ -1894,36 +1901,124 @@ static uint8_t *DirectoryRootValue(const uint8_t *attr, unsigned bytes, unsigned
         NTFSGet32(root + 4) == 1 && NTFSGet32(root + 8) == LOG_INDEX_BYTES ? root : NULL;
 }
 
+struct DirectoryLeafRoute {
+    const struct DirectoryLeaf *leaf;
+    const uint8_t *previous;
+    uint64_t child;
+    int selected;
+};
+
+static int ValidDirectoryKey(const struct DirectoryLeaf *leaf, const uint8_t *key, unsigned bytes)
+{
+    return bytes >= FILE_NAME_BYTES && key[64] && bytes == FILE_NAME_BYTES + 2u * key[64] &&
+        key[65] <= 3 && NTFSGet64(key) == leaf->reference;
+}
+
+static int CompareDirectoryKeys(const struct DirectoryLeaf *leaf, const uint8_t *a, const uint8_t *b, int *order)
+{
+    return NTFSLogCompareIndexKeys(leaf->collation, a + FILE_NAME_BYTES, a[64], b + FILE_NAME_BYTES, b[64], order);
+}
+
+static int RouteDirectoryLeaf(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    struct DirectoryLeafRoute *route = context;
+    const struct DirectoryLeaf *leaf = route->leaf;
+    int order;
+
+    if (!child)
+        return 0;
+    if (bytes) {
+        if (!ValidDirectoryKey(leaf, key, bytes) ||
+            (route->previous && (!CompareDirectoryKeys(leaf, route->previous, key, &order) || order >= 0)))
+            return 0;
+        route->previous = key;
+        if (route->selected)
+            return 1;
+        if (!CompareDirectoryKeys(leaf, leaf->first, key, &order) || !order)
+            return 0;
+        if (order > 0)
+            return 1;
+        if (!CompareDirectoryKeys(leaf, leaf->last, key, &order) || order >= 0)
+            return 0;
+    }
+    if (!route->selected) {
+        route->child = NTFSGet64(child);
+        route->selected = 1;
+    }
+    return 1;
+}
+
+static int ReadDirectoryIndexNode(const struct NTFSLogImage *image, struct DirectoryIndexWalk *walk,
+                                  struct DirectoryIndexBitmap *bitmap, uint64_t vcn)
+{
+    uint64_t at;
+
+    if (vcn >= image->geometry.clusters)
+        return 0;
+    at = vcn * image->geometry.cluster_bytes;
+    return !(at % LOG_INDEX_BYTES) &&
+        (!bitmap || IndexSlotAllocated(image, bitmap, at / LOG_INDEX_BYTES)) &&
+        ReadStream(image, &walk->allocation, at, walk->page, sizeof(walk->page)) &&
+        NTFSDecodeRecord(walk->page, sizeof(walk->page), "INDX") == NTFS_RECORD_OK &&
+        NTFSGet64(walk->page + 16) == vcn;
+}
+
+/* A nonempty leaf's lowest and highest names must follow the same
+ * branch at every separator. Empty leaves have no names to route. */
+static int RouteIndexTree(const struct NTFSLogImage *image, uint8_t *root, unsigned root_bytes,
+                          struct DirectoryIndexWalk *walk, struct DirectoryIndexBitmap *bitmap,
+                          const struct DirectoryLeaf *leaf)
+{
+    struct DirectoryLeafRoute route = { .leaf = leaf };
+    unsigned i, depth = 0;
+
+    if (!NTFSLogVisitIndexKeys(root, root_bytes, 1, RouteDirectoryLeaf, &route))
+        return 0;
+    while (route.selected && depth < MOUNT_INDEX_PAGES) {
+        uint64_t child = route.child;
+
+        for (i = 0; i < depth; ++i)
+            if (walk->children[i] == child)
+                return 0;
+        walk->children[depth++] = child;
+        if (!ReadDirectoryIndexNode(image, walk, bitmap, child))
+            return 0;
+        if (child == leaf->vcn)
+            return !walk->page[INDEX_NODE_FLAGS];
+        route = (struct DirectoryLeafRoute){ .leaf = leaf };
+        if (!NTFSLogVisitIndexKeys(walk->page, sizeof(walk->page), 0, RouteDirectoryLeaf, &route))
+            return 0;
+    }
+    return 0;
+}
+
 static int WalkIndexTree(const struct NTFSLogImage *image, uint8_t *root, unsigned root_bytes,
                          struct DirectoryIndexWalk *walk, struct DirectoryIndexBitmap *bitmap,
-                         NTFSVisitIndexKey visit, void *context)
+                         NTFSVisitIndexKey visit, void *context, const struct DirectoryLeaf *leaf)
 {
     unsigned i;
 
     if (!root[28])
-        return NTFSLogVisitIndexKeys(root, root_bytes, 1, visit, context);
+        return !leaf && NTFSLogVisitIndexKeys(root, root_bytes, 1, visit, context);
     if (!walk || !walk->allocation.count || (bitmap && !bitmap->resident && !bitmap->stream))
         return 0;
+    if (leaf && leaf->first)
+        return RouteIndexTree(image, root, root_bytes, walk, bitmap, leaf);
     walk->count = 0;
     walk->context = context;
     walk->visit = visit;
     if (!NTFSLogVisitIndexKeys(root, root_bytes, 1, QueueIndexChild, walk))
         return 0;
     for (i = 0; i < walk->count; ++i) {
-        uint64_t vcn = walk->children[i], at;
+        uint64_t vcn = walk->children[i];
 
-        if (vcn >= image->geometry.clusters)
-            return 0;
-        at = vcn * image->geometry.cluster_bytes;
-        if (at % LOG_INDEX_BYTES ||
-            (bitmap && !IndexSlotAllocated(image, bitmap, at / LOG_INDEX_BYTES)) ||
-            !ReadStream(image, &walk->allocation, at, walk->page, sizeof(walk->page)) ||
-            NTFSDecodeRecord(walk->page, sizeof(walk->page), "INDX") != NTFS_RECORD_OK ||
-            NTFSGet64(walk->page + 16) != vcn ||
+        if (!ReadDirectoryIndexNode(image, walk, bitmap, vcn) ||
             !NTFSLogVisitIndexKeys(walk->page, sizeof(walk->page), 0, QueueIndexChild, walk))
             return 0;
+        if (leaf && vcn == leaf->vcn)
+            return !walk->page[INDEX_NODE_FLAGS];
     }
-    return 1;
+    return !leaf;
 }
 
 struct ListedDirectoryIndex {
@@ -1983,7 +2078,7 @@ static int AppendListedIndexExtent(void *context, const uint8_t *attr, unsigned 
 }
 
 static int WalkListedDirectoryIndex(const struct NTFSLogImage *image, const struct IndexListSource *source,
-                                    NTFSVisitIndexKey visit, void *context, int check_bitmap)
+                                    NTFSVisitIndexKey visit, void *context, int check_bitmap, const struct DirectoryLeaf *leaf)
 {
     struct DirectoryIndexWalk *walk = calloc(1, sizeof(*walk));
     struct ListedDirectoryIndex *index = calloc(1, sizeof(*index));
@@ -2001,7 +2096,7 @@ static int WalkListedDirectoryIndex(const struct NTFSLogImage *image, const stru
             if (index->bitmap.stream)
                 index->bitmap.stream->size = index->layout[1].bytes;
             ok = WalkIndexTree(image, index->root, index->root_bytes, walk,
-                               check_bitmap ? &index->bitmap : NULL, visit, context);
+                               check_bitmap ? &index->bitmap : NULL, visit, context, leaf);
         }
     }
     if (index)
@@ -2016,7 +2111,7 @@ static int WalkListedDirectoryIndex(const struct NTFSLogImage *image, const stru
  * Rollback also verifies each child's bit in the recovered $I30 bitmap. */
 static int WalkDirectoryIndex(const struct NTFSLogImage *image, uint64_t reference,
                               uint8_t *record, unsigned first, unsigned used,
-                              NTFSVisitIndexKey visit, void *context, int check_bitmap)
+                              NTFSVisitIndexKey visit, void *context, int check_bitmap, const struct DirectoryLeaf *leaf)
 {
     uint8_t *root = NULL;
     const uint8_t *allocation = NULL, *bitmap = NULL, *list = NULL;
@@ -2060,12 +2155,12 @@ static int WalkDirectoryIndex(const struct NTFSLogImage *image, uint64_t referen
             .first = first, .used = used, .list_bytes = list_bytes, .name_units = sizeof(FilenameIndexName) / 2
         };
 
-        return WalkListedDirectoryIndex(image, &source, visit, context, check_bitmap);
+        return WalkListedDirectoryIndex(image, &source, visit, context, check_bitmap, leaf);
     }
     if (!root)
         return 0;
     if (!root[28])
-        return WalkIndexTree(image, root, root_bytes, NULL, NULL, visit, context);
+        return WalkIndexTree(image, root, root_bytes, NULL, NULL, visit, context, leaf);
     if (!allocation || (check_bitmap && !bitmap))
         return 0;
 
@@ -2085,7 +2180,7 @@ static int WalkDirectoryIndex(const struct NTFSLogImage *image, uint64_t referen
                 goto done;
         }
     }
-    ok = WalkIndexTree(image, root, root_bytes, walk, check_bitmap ? &slots : NULL, visit, context);
+    ok = WalkIndexTree(image, root, root_bytes, walk, check_bitmap ? &slots : NULL, visit, context, leaf);
 done:
     free(slots.stream);
     free(walk);
@@ -2112,7 +2207,7 @@ static int CheckMountRoot(const struct NTFSLogImage *image, const uint8_t *saved
             return 0;
         reference = ROOT_FILE_RECORD | (uint64_t)NTFSGet16(record + 16) << 48;
     }
-    ok = WalkDirectoryIndex(image, reference, record, first, used, VisitRootKey, &hibernated, 0);
+    ok = WalkDirectoryIndex(image, reference, record, first, used, VisitRootKey, &hibernated, 0, NULL);
     return hibernated ? -1 : ok;
 }
 
@@ -2698,7 +2793,7 @@ int NTFSLogImageDirectoryOmitsRecord(const struct NTFSLogImage *image, uint64_t 
 
     if (!ReadFileRecord(image, parent, record, &first, &used) ||
         !DirectoryRecordMatches(record, parent, &first, &used) ||
-        !WalkDirectoryIndex(image, parent, record, first, used, FindDirectoryRecord, &search, 1))
+        !WalkDirectoryIndex(image, parent, record, first, used, FindDirectoryRecord, &search, 1, NULL))
         return -1;
     if (search.found)
         return 0;
@@ -2919,6 +3014,59 @@ int NTFSLogCompareIndexNames(void *context, const uint8_t *a, unsigned left,
         }
     }
     return 1;
+}
+
+int NTFSLogCompareIndexKeys(void *context, const uint8_t *a, unsigned left,
+                             const uint8_t *b, unsigned right, int *order)
+{
+    unsigned i;
+
+    if (!NTFSLogCompareIndexNames(context, a, left, b, right, order))
+        return 0;
+    /* Case-sensitive names can share their folded spelling. Break
+     * those ties by the original UTF-16 units for on-disk key order. */
+    for (i = 0; !*order && i < left; ++i)
+        *order = (int)NTFSGet16(a + 2 * i) - NTFSGet16(b + 2 * i);
+    return 1;
+}
+
+static int LeafNameRange(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    struct DirectoryLeaf *leaf = context;
+    int order;
+
+    if (child)
+        return 0;
+    if (!bytes)
+        return 1;
+    if (!ValidDirectoryKey(leaf, key, bytes) ||
+        (leaf->last && (!CompareDirectoryKeys(leaf, leaf->last, key, &order) || order >= 0)))
+        return 0;
+    if (!leaf->first)
+        leaf->first = key;
+    leaf->last = key;
+    return 1;
+}
+
+/* Use the final view, since the same transaction can change a parent
+ * separator. The caller has already proved the leaf's physical mapping. */
+int NTFSLogImageCheckDirectoryLeaf(struct NTFSLogNameCollation *collation, uint64_t reference,
+                                   const uint8_t *leaf_page, unsigned bytes)
+{
+    const struct NTFSLogImage *image = collation->image;
+    uint8_t record[FILE_RECORD_BYTES], page[LOG_INDEX_BYTES];
+    struct DirectoryLeaf leaf = { .collation = collation, .reference = reference };
+    unsigned first, used;
+
+    if (bytes != sizeof(page) || !ReadFileRecord(image, reference, record, &first, &used) ||
+        !DirectoryRecordMatches(record, reference, &first, &used))
+        return 0;
+    memcpy(page, leaf_page, sizeof(page));
+    if (NTFSDecodeRecord(page, sizeof(page), "INDX") != NTFS_RECORD_OK || page[INDEX_NODE_FLAGS])
+        return 0;
+    leaf.vcn = NTFSGet64(page + 16);
+    return NTFSLogVisitIndexKeys(page, sizeof(page), 0, LeafNameRange, &leaf) &&
+        WalkDirectoryIndex(image, reference, record, first, used, NULL, NULL, 1, &leaf);
 }
 
 static int FindRenamePosition(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
