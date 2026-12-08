@@ -18,6 +18,15 @@
 
 enum Kind { RAW, FILE_RECORD, INDEX_RECORD };
 
+struct StructuralEdits {
+    uint64_t prior_redo;
+    uint32_t tx;
+    unsigned count, capacity, undone;
+    unsigned index_offset;
+    int file_name;
+    uint64_t lsns[];
+};
+
 struct Block {
     uint64_t at;
     uint64_t vbo;
@@ -31,9 +40,7 @@ struct Block {
     unsigned moving_attribute_offset;
     uint64_t first_patch_lsn;
     uint64_t observed_lsn;
-    uint64_t index_prior;
-    unsigned index_attribute_offset;
-    int index_undone;
+    struct StructuralEdits *structure;
     uint8_t *bitmap_logged;
     uint8_t data[];
 };
@@ -43,6 +50,7 @@ struct NTFSLogReplay {
     unsigned blocks_count;
     unsigned blocks_capacity;
     unsigned blocks_limit;
+    unsigned structural_count, structural_limit;
     int try_in_place;
     const struct NTFSLogGeometry *geometry;
     const struct NTFSLogImage *image;
@@ -299,33 +307,74 @@ static void CheckRepeatablePatch(struct Block *block, const struct NTFSLogRecord
     block->replay_shape = shape;
 }
 
-static int PlanIndexEdit(struct Block *block, const struct NTFSLogRecord *record,
-                         const struct NTFSLogUpdate *update, const struct NTFSLogPatch *patch,
-                         int undo, int skipped)
+static int PairedEdit(const struct NTFSLogUpdate *update, unsigned insert, unsigned remove)
 {
+    return (update->redo == insert && update->undo == remove) ||
+        (update->redo == remove && update->undo == insert);
+}
+
+static int AddStructuralRedo(struct NTFSLogReplay *replay, struct Block *block,
+                             const struct NTFSLogRecord *record, unsigned at, int file_name)
+{
+    struct StructuralEdits *edits = block->structure;
+    int first = !edits;
+
+    if (replay->structural_count == replay->structural_limit)
+        return 0;
+    if (!edits || edits->count == edits->capacity) {
+        unsigned capacity = edits ? edits->capacity * 2 : 2;
+
+        edits = realloc(edits, sizeof(*edits) + capacity * sizeof(*edits->lsns));
+        if (!edits)
+            return 0;
+        if (first)
+            *edits = (struct StructuralEdits){ .prior_redo = record->prior_redo, .tx = record->transaction,
+                .index_offset = at, .file_name = file_name };
+        block->structure = edits;
+        edits->capacity = capacity;
+    }
+    edits->lsns[edits->count++] = record->lsn;
+    ++replay->structural_count;
+    return 1;
+}
+
+static int PlanStructuralEdit(struct NTFSLogReplay *replay, struct Block *block,
+                               const struct NTFSLogRecord *record, const struct NTFSLogUpdate *update,
+                               const struct NTFSLogPatch *patch, int undo, int skipped)
+{
+    const struct StructuralEdits *edits = block->structure;
+    const uint8_t *inverse = undo ? update->redo_data : update->undo_data;
     uint64_t id = block->vbo / RECOVERY_FILE_BYTES, owner = block->target.file;
     unsigned insert = block->kind == FILE_RECORD ? NTFS_LOG_INSERT_ROOT_ENTRY : NTFS_LOG_INSERT_INDEX_ENTRY;
     unsigned remove = block->kind == FILE_RECORD ? NTFS_LOG_DELETE_ROOT_ENTRY : NTFS_LOG_DELETE_INDEX_ENTRY;
+    int file_name = block->kind == FILE_RECORD && id >= FIRST_USER_FILE_RECORD &&
+        PairedEdit(update, NTFS_LOG_CREATE_ATTRIBUTE, NTFS_LOG_DELETE_ATTRIBUTE);
 
-    /* Permit the system root record for this edit alone. Ordinary
-     * repeatable FILE patches still require a user record. */
-    if (!block->valid || block->observed_lsn != record->lsn ||
-        (undo && block->replay_shape != NTFS_LOG_PATCH_INDEX_EDIT) ||
-        (!undo && !block->replay_shape && (block->kind != FILE_RECORD || id != ROOT_DIRECTORY_RECORD)) ||
-        !((update->redo == insert && update->undo == remove) || (update->redo == remove && update->undo == insert)) ||
-        update->redo_present != update->redo_bytes)
+    if (!block->valid || update->redo_present != update->redo_bytes ||
+        (!file_name && !PairedEdit(update, insert, remove)))
+        return 0;
+
+    if (edits) {
+        if (block->replay_shape != NTFS_LOG_PATCH_STRUCTURE || edits->tx != record->transaction ||
+            (!undo && edits->undone) || edits->file_name != file_name ||
+            (!file_name && block->kind == FILE_RECORD && edits->index_offset != patch->record_offset))
+            return 0;
+    } else if (undo || block->observed_lsn != record->lsn ||
+               (!block->replay_shape && (block->kind != FILE_RECORD || id != ROOT_DIRECTORY_RECORD))) {
+        return 0;
+    }
+    if (undo && (edits->undone == edits->count || edits->lsns[edits->count - edits->undone - 1] != record->lsn))
         return 0;
     if (block->kind == FILE_RECORD)
         owner = id | (uint64_t)NTFSGet16(block->data + 16) << 48;
-    if (!NTFSLogMatchesIndexEdit(block->data, block->bytes, patch,
-                                 undo ? update->redo_data : update->undo_data, owner, skipped))
+    if (file_name ? !NTFSLogMatchesFileNameEdit(block->data, block->bytes, patch, inverse, skipped) :
+        !NTFSLogMatchesIndexEdit(block->data, block->bytes, patch, inverse, owner, skipped))
         return 0;
-    block->replay_shape = NTFS_LOG_PATCH_INDEX_EDIT;
-    block->index_attribute_offset = patch->record_offset;
     if (undo)
-        block->index_undone = 1;
-    else
-        block->index_prior = record->prior_redo;
+        ++block->structure->undone;
+    else if (!AddStructuralRedo(replay, block, record, patch->record_offset, file_name))
+        return 0;
+    block->replay_shape = NTFS_LOG_PATCH_STRUCTURE;
     return 1;
 }
 
@@ -389,13 +438,11 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
         goto fail;
     if (!block->observed_lsn)
         block->observed_lsn = record->lsn;
-    else if (block->observed_lsn != record->lsn) {
-        block->observed_lsn = UINT64_MAX;
-        if (block->replay_shape == NTFS_LOG_PATCH_INDEX_EDIT)
-            block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
-    }
     if (raw_file) {
         uint8_t *disk = zeroed + RECOVERY_FILE_BYTES;
+
+        if (block->replay_shape == NTFS_LOG_PATCH_STRUCTURE)
+            block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
 
         if (undo || patch.record_offset || patch.attribute_offset ||
             !DecodeRawFileCreate(update, block->vbo / size, record->lsn, zeroed))
@@ -431,8 +478,8 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
             goto fail;
         skipped = !undo && page_lsn >= record->lsn;
     }
-    if (!replay->try_in_place || !PlanIndexEdit(block, record, update, &patch, undo, skipped)) {
-        if (block->replay_shape == NTFS_LOG_PATCH_INDEX_EDIT)
+    if (!replay->try_in_place || !PlanStructuralEdit(replay, block, record, update, &patch, undo, skipped)) {
+        if (block->replay_shape == NTFS_LOG_PATCH_STRUCTURE)
             block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
         /* Repeatable edits keep the original LSN. Only applied patches
          * use offsets, and they stamp the same LSN on retry. */
@@ -563,6 +610,7 @@ void NTFSFreeLogRecovery(struct NTFSLogReplay *replay)
         return;
     for (i = 0; i < replay->blocks_count; ++i) {
         free(replay->blocks[i]->bitmap_logged);
+        free(replay->blocks[i]->structure);
         free(replay->blocks[i]);
     }
     free(replay->blocks);
@@ -632,19 +680,31 @@ static int CheckAllocationHome(const struct NTFSLogReplay *replay, const struct 
     return *updated && NTFSLogImageCheckAllocationReplay(*updated, block->vbo, disk, BitmapRangeLogged, replay);
 }
 
-/* An isolated structural redo publishes its LSN with the edit. Undo
- * restores the old contents and rewinds the LSN so retry can redo the
- * original change before undoing it again. Both fit in one sector. */
-static int IndexEditHomeLSN(const struct Block *block, uint64_t original, uint64_t *lsn)
+/* Each page publishes either its last redo or its restored contents
+ * with an LSN before the entire group. The latter makes recovery redo
+ * every operation on that page before undoing it again. */
+static int StructuralHomeLSN(const struct StructuralEdits *edits, uint64_t original, uint64_t *lsn)
 {
-    if (original > block->observed_lsn)
+    unsigned i;
+
+    /* Partial rollback still has a read-only replay view. There is no
+     * single LSN that can publish it alongside the other home writes. */
+    if (edits->undone && edits->undone != edits->count)
         return 0;
-    if (!block->index_undone)
-        *lsn = block->observed_lsn;
-    else if (original == block->observed_lsn) {
-        if (!block->index_prior || block->index_prior >= block->observed_lsn)
+    if (original >= edits->lsns[0]) {
+        for (i = 0; i < edits->count && edits->lsns[i] != original; ++i)
+            ;
+        if (i == edits->count)
             return 0;
-        *lsn = block->index_prior;
+    }
+    if (!edits->undone)
+        *lsn = edits->lsns[edits->count - 1];
+    else if (original >= edits->lsns[0]) {
+        /* No record in the verified redo walk lies between this LSN
+         * and the first edit on the page. */
+        if (!edits->prior_redo || edits->prior_redo >= edits->lsns[0])
+            return 0;
+        *lsn = edits->prior_redo;
     }
     return 1;
 }
@@ -654,7 +714,7 @@ static int IndexEditOrder(const struct Block *block, const uint8_t *disk,
 {
     uint8_t after[4096];
     int root = block->kind == FILE_RECORD;
-    unsigned at = block->index_attribute_offset;
+    unsigned at = block->structure->index_offset;
 
     /* EncodeUpdates prepared the after-image for disk publication. */
     memcpy(after, block->data, block->bytes);
@@ -678,7 +738,8 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
         unsigned tag = 0, at;
         int allocation = block->replay_shape == NTFS_LOG_PATCH_ALLOCATION ||
             block->replay_shape == NTFS_LOG_PATCH_MOVING_ALLOCATION;
-        int index_edit = block->replay_shape == NTFS_LOG_PATCH_INDEX_EDIT;
+        int structural = block->replay_shape == NTFS_LOG_PATCH_STRUCTURE;
+        uint64_t home_lsn;
 
         if (!block->changed)
             continue;
@@ -692,16 +753,20 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
                 return 0;
             if (allocation && !CheckAllocationHome(replay, block, disk, overlay, updated))
                 return 0;
-            if (index_edit) {
-                if (!*collation)
-                    *collation = NTFSLogImageOpenCollation(image);
-                if (!*collation || !IndexEditOrder(block, disk, *collation))
+            original_lsn = home_lsn = NTFSGet64(disk + 8);
+            if (structural) {
+                const struct StructuralEdits *edits = block->structure;
+
+                if (!StructuralHomeLSN(edits, original_lsn, &home_lsn))
                     return 0;
-            }
-            original_lsn = NTFSGet64(disk + 8);
-            if (index_edit && block->index_undone && original_lsn < block->observed_lsn) {
-                /* The verified page was already in its pre-redo state. */
-                continue;
+                if (!edits->file_name) {
+                    if (!*collation)
+                        *collation = NTFSLogImageOpenCollation(image);
+                    if (!*collation || !IndexEditOrder(block, disk, *collation))
+                        return 0;
+                }
+                if (edits->undone && original_lsn < edits->lsns[0])
+                    continue; /* The home is already the preimage. */
             }
             original_tag = NTFSGet16(disk + tag);
             SetHomeProtection(disk, block->bytes, tag, NTFSGet16(block->data + tag), NTFSGet64(block->data + 8));
@@ -718,13 +783,9 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
             /* Keeping the original LSN preserves the redo decisions.
              * Keeping the fixup tag lets either sector be read after a
              * cut. The overlay still has the same logical contents. */
-            uint64_t home_lsn = original_lsn;
-
-            if (index_edit && !IndexEditHomeLSN(block, original_lsn, &home_lsn))
-                return 0;
             SetHomeProtection(disk, block->bytes, tag, original_tag, original_lsn);
             SetHomeProtection(block->data, block->bytes, tag, original_tag, home_lsn);
-            if ((block->replay_shape == NTFS_LOG_PATCH_RESIDENT_TAIL || allocation || index_edit) &&
+            if ((block->replay_shape == NTFS_LOG_PATCH_RESIDENT_TAIL || allocation || structural) &&
                 memcmp(disk + NTFS_LOG_SECTOR_BYTES, block->data + NTFS_LOG_SECTOR_BYTES,
                        block->bytes - NTFS_LOG_SECTOR_BYTES))
                 return 0;
@@ -807,6 +868,7 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     replay->geometry = NTFSLogImageGeometry(image);
     replay->blocks_limit = block_limit;
     replay->try_in_place = limits && io->write && io->flush;
+    replay->structural_limit = limits ? limits->undo_records : 0;
     walk = NTFSOpenLogWalk(source, limits, repair_tail || limits != NULL);
     if (!walk)
         goto done;
@@ -957,6 +1019,8 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
 
             free(block->bitmap_logged);
             block->bitmap_logged = NULL;
+            free(block->structure);
+            block->structure = NULL;
             if (block->changed)
                 replay->blocks[kept++] = block;
             else

@@ -22,12 +22,13 @@ enum NTFSLogPatchShape {
     NTFS_LOG_PATCH_RESIDENT_TAIL,
     NTFS_LOG_PATCH_ALLOCATION,
     NTFS_LOG_PATCH_MOVING_ALLOCATION,
-    NTFS_LOG_PATCH_INDEX_EDIT
+    NTFS_LOG_PATCH_STRUCTURE
 };
 
 enum NTFSLogPatchShape NTFSLogFilePatchShape(const uint8_t *, unsigned, const struct NTFSLogPatch *, const uint8_t *);
 typedef int (*NTFSLogIndexNameOrder)(void *, const uint8_t *, unsigned, const uint8_t *, unsigned, int *);
 int NTFSLogMatchesIndexEdit(const uint8_t *, unsigned, const struct NTFSLogPatch *, const uint8_t *, uint64_t, int);
+int NTFSLogMatchesFileNameEdit(const uint8_t *, unsigned, const struct NTFSLogPatch *, const uint8_t *, int);
 int NTFSLogIndexNamesInOrder(const uint8_t *, unsigned, unsigned, int, NTFSLogIndexNameOrder, void *);
 int NTFSLogIsFixedIndexPatch(const uint8_t *, unsigned, const struct NTFSLogPatch *, uint64_t);
 int NTFSLogPatchFile(uint8_t *, unsigned, const struct NTFSLogPatch *);

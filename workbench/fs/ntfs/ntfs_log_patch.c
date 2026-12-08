@@ -11,6 +11,7 @@
 #define FILE_HEADER 48u
 #define INDEX_HEADER 24u
 #define ATTRIBUTE_END UINT32_MAX
+#define ATTRIBUTE_LIST 0x20u
 #define ATTRIBUTE_STANDARD_INFO 0x10u
 #define ATTRIBUTE_FILE_NAME 0x30u
 #define ATTRIBUTE_DATA 0x80u
@@ -354,15 +355,16 @@ static int FilenameLeaf(const uint8_t *block, unsigned size, int root, unsigned 
         FilenameRootEntries(block, at, length, index) && !block[index->header + 12];
 }
 
-/* A removal must find the exact entry recorded by its inverse. An
- * insertion must find its position, and the name must still be absent. */
+/* A removal needs the exact entry recorded by its inverse. An insertion
+ * needs an entry boundary and an absent name. Later edits on a page can
+ * move a skipped redo's entry, so verify its position when undo runs. */
 int NTFSLogMatchesIndexEdit(const uint8_t *block, unsigned size, const struct NTFSLogPatch *patch,
-                            const uint8_t *inverse, uint64_t owner, int already_applied)
+                            const uint8_t *inverse, uint64_t owner, int skipped)
 {
     unsigned pos = patch->record_offset + patch->attribute_offset, off, length, name, entry_bytes;
     int root = patch->operation == NTFS_LOG_INSERT_ROOT_ENTRY || patch->operation == NTFS_LOG_DELETE_ROOT_ENTRY;
     int insert = patch->operation == NTFS_LOG_INSERT_ROOT_ENTRY || patch->operation == NTFS_LOG_INSERT_INDEX_ENTRY;
-    int present = insert == already_applied, found = 0;
+    int present = !insert, found = 0;
     const uint8_t *entry = insert ? patch->data : inverse;
     struct IndexEntries index;
 
@@ -372,6 +374,8 @@ int NTFSLogMatchesIndexEdit(const uint8_t *block, unsigned size, const struct NT
         return 0;
     if (!FilenameLeaf(block, size, root, patch->record_offset, &index))
         return 0;
+    if (skipped)
+        return 1;
     name = entry[INDEX_ENTRY_HEADER + 64];
     for (off = index.first; off < index.end; off += length) {
         const uint8_t *current = block + off;
@@ -394,6 +398,70 @@ int NTFSLogMatchesIndexEdit(const uint8_t *block, unsigned size, const struct NT
             return 0;
         if (off == pos)
             found = 1;
+    }
+    return 0;
+}
+
+static int FileNameAttribute(const uint8_t *attr, unsigned length)
+{
+    unsigned value, bytes;
+
+    if (NTFSGet32(attr) != ATTRIBUTE_FILE_NAME || attr[8] || attr[9] || NTFSGet16(attr + 12))
+        return 0;
+    value = NTFSGet16(attr + 20);
+    bytes = NTFSGet32(attr + 16);
+    return value >= 24 && Fits(value, bytes, length) && bytes >= 66 && attr[value + 64] &&
+        bytes == 66u + 2u * attr[value + 64] && attr[value + 65] <= 3;
+}
+
+int NTFSLogMatchesFileNameEdit(const uint8_t *file, unsigned size, const struct NTFSLogPatch *patch,
+                               const uint8_t *inverse, int skipped)
+{
+    int insert = patch->operation == NTFS_LOG_CREATE_ATTRIBUTE, found = 0;
+    const uint8_t *entry = insert ? patch->data : inverse;
+    unsigned entry_bytes = insert ? patch->bytes : patch->replaced;
+    unsigned pos, at = patch->record_offset, first, used, length, instance;
+    uint32_t previous_type = 0;
+
+    if (size < FILE_HEADER || NTFSGet64(file + 32) ||
+        (NTFSGet16(file + 22) != 1 && NTFSGet16(file + 22) != 3) ||
+        patch->attribute_offset || !entry_bytes || (insert ? patch->replaced : patch->bytes) ||
+        !AttributeSize(entry, entry_bytes, &length) || !length || length != entry_bytes ||
+        !FileNameAttribute(entry, length))
+        return 0;
+    instance = NTFSGet16(entry + 14);
+    if (instance == UINT16_MAX)
+        return 0;
+    first = NTFSGet16(file + 20);
+    used = NTFSGet32(file + 24);
+    if (first < FILE_HEADER || first < NTFSGet16(file + 4) + 2u * NTFSGet16(file + 6) ||
+        first > used || used > size)
+        return 0;
+    for (pos = first; pos < used; pos += length) {
+        const uint8_t *current = file + pos;
+        uint32_t type;
+
+        if (!AttributeSize(current, used - pos, &length))
+            return 0;
+        type = NTFSGet32(current);
+        if (!length)
+            return skipped || found || (insert && pos == at && previous_type <= ATTRIBUTE_FILE_NAME);
+        if (type < previous_type || type == ATTRIBUTE_LIST ||
+            (type == ATTRIBUTE_FILE_NAME && !FileNameAttribute(current, length)))
+            return 0;
+        if (!skipped) {
+            int same_instance = NTFSGet16(current + 14) == instance;
+
+            if (same_instance != (!insert && pos == at) ||
+                (same_instance && (length != entry_bytes || memcmp(current, entry, length))))
+                return 0;
+            if (pos == at) {
+                if (insert && (previous_type > ATTRIBUTE_FILE_NAME || type < ATTRIBUTE_FILE_NAME))
+                    return 0;
+                found = 1;
+            }
+        }
+        previous_type = type;
     }
     return 0;
 }
