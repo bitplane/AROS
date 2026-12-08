@@ -1247,8 +1247,46 @@ static int HasFilenameIndexName(const uint8_t *attr, unsigned bytes)
         IsFilenameIndexName(attr + at, attr[9]);
 }
 
+struct IndexExtentLayout {
+    uint64_t bytes, clusters, next_vcn;
+};
+
+static int DecodeIndexExtent(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
+                             struct DataStream *runs, struct IndexExtentLayout *layout)
+{
+    uint32_t cluster = image->geometry.cluster_bytes;
+    uint64_t vcn = NTFSGet64(attr + 16), end;
+
+    if (vcn != layout->next_vcn || !DecodeRuns(attr, bytes, image, runs))
+        return 0;
+    if (!vcn) {
+        uint64_t allocated = NTFSGet64(attr + 40);
+
+        layout->bytes = NTFSGet64(attr + 48);
+        if (allocated % cluster || layout->bytes > allocated || layout->bytes != NTFSGet64(attr + 56))
+            return 0;
+        layout->clusters = allocated / cluster;
+        if (layout->clusters > image->geometry.clusters)
+            return 0;
+    }
+    end = NTFSGet64(attr + 24) + 1;
+    if (end > layout->clusters)
+        return 0;
+    layout->next_vcn = end;
+    return 1;
+}
+
+static const uint8_t *ResidentIndexBitmap(const uint8_t *attr, unsigned attr_bytes, unsigned *value_bytes)
+{
+    unsigned name = NTFSGet16(attr + 10), start = NTFSGet16(attr + 20);
+
+    if (NTFSGet16(attr + 12) || name > start || start - name < 8)
+        return NULL;
+    return ResidentValue(attr, attr_bytes, value_bytes);
+}
+
 struct IndexExtentProof {
-    uint64_t next_vcn, clusters;
+    struct IndexExtentLayout layout;
     unsigned covered;
     int found, resident;
 };
@@ -1265,37 +1303,26 @@ static int CheckIndexExtent(const struct NTFSLogImage *image, const struct Targe
     const uint64_t offset = bitmap ? bit / 8 : block->offset;
     struct IndexExtentProof *p = &proof[bitmap];
     uint64_t vcn, end;
+    unsigned needed = bitmap ? 1 : block->bytes;
 
     if (p->resident || NTFSGet16(attr + 12))
         return 0;
     if (!attr[8]) {
-        unsigned name = NTFSGet16(attr + 10), start = NTFSGet16(attr + 20);
-        const uint8_t *value = ResidentValue(attr, bytes, &bytes);
+        unsigned value_bytes;
+        const uint8_t *value = ResidentIndexBitmap(attr, bytes, &value_bytes);
 
-        if (!bitmap || p->next_vcn || !value || offset >= bytes || name > start || start - name < 8)
+        if (!bitmap || p->layout.next_vcn || !value || offset >= value_bytes)
             return 0;
         p->resident = 1;
         p->found = (value[offset] >> (bit & 7)) & 1;
         return 1;
     }
     vcn = NTFSGet64(attr + 16);
-    if (vcn != p->next_vcn || !DecodeRuns(attr, bytes, image, runs))
+    if (!DecodeIndexExtent(image, attr, bytes, runs, &p->layout) ||
+        offset > p->layout.bytes || needed > p->layout.bytes - offset ||
+        (bitmap && OverlapsStream(image, runs, block->physical, block->bytes)))
         return 0;
-    if (!vcn) {
-        uint64_t allocated = NTFSGet64(attr + 40), size = NTFSGet64(attr + 48);
-        unsigned needed = bitmap ? 1 : block->bytes;
-
-        if (allocated % cluster || size > allocated || size != NTFSGet64(attr + 56) ||
-            offset > size || needed > size - offset)
-            return 0;
-        p->clusters = allocated / cluster;
-        if (p->clusters > image->geometry.clusters)
-            return 0;
-    }
-    end = NTFSGet64(attr + 24) + 1;
-    if (end > p->clusters || (bitmap && OverlapsStream(image, runs, block->physical, block->bytes)))
-        return 0;
-    p->next_vcn = end;
+    end = p->layout.next_vcn;
     if (!bitmap)
         return CoverStreamRange(image, runs, vcn * cluster, end * cluster, block, &p->covered);
     if (offset / cluster >= vcn && offset / cluster < end) {
@@ -1310,16 +1337,32 @@ static int CheckIndexExtent(const struct NTFSLogImage *image, const struct Targe
     return 1;
 }
 
-static int CheckIndexList(const struct NTFSLogImage *image, uint64_t reference,
-                          const struct TargetRange *block, const uint8_t *list_attr, unsigned list_bytes,
-                          struct DataStream *runs, struct IndexExtentProof proof[2])
+typedef int (*IndexAttributeVisitor)(void *, const uint8_t *, unsigned, struct DataStream *);
+
+struct IndexListSource {
+    uint64_t reference;
+    const uint8_t *base, *list;
+    unsigned first, used, list_bytes;
+};
+
+static int SelectedIndexType(uint32_t type, int include_root, int include_bitmap)
+{
+    return type == ATTRIBUTE_INDEX_ALLOCATION ||
+        (include_bitmap && type == ATTRIBUTE_BITMAP) || (include_root && type == ATTRIBUTE_INDEX_ROOT);
+}
+
+static int VisitIndexList(const struct NTFSLogImage *image, const struct IndexListSource *source,
+                          struct DataStream *runs, int include_root, int include_bitmap,
+                          IndexAttributeVisitor visit, void *context)
 {
     uint8_t record[FILE_RECORD_BYTES], *storage = NULL;
-    const uint8_t *list = ReadAttributeList(image, list_attr, list_bytes, runs, &storage, &list_bytes);
-    unsigned i, size;
+    uint8_t listed_base[FILE_RECORD_BYTES / 8 / 8] = {0};
+    unsigned i, size, list_bytes;
+    const uint8_t *list = ReadAttributeList(image, source->list, source->list_bytes,
+                                            runs, &storage, &list_bytes);
     int ok = 0;
 
-    if (!list)
+    if (!list || !(source->reference >> 48))
         goto done;
     for (i = 0; i < list_bytes; i += size) {
         const uint8_t *entry = list + i, *attr;
@@ -1331,21 +1374,55 @@ static int CheckIndexList(const struct NTFSLogImage *image, uint64_t reference,
         if (!size)
             goto done;
         type = NTFSGet32(entry);
-        if ((type != ATTRIBUTE_INDEX_ALLOCATION && type != ATTRIBUTE_BITMAP) ||
+        if (!SelectedIndexType(type, include_root, include_bitmap) ||
             entry[6] != 4 || !IsFilenameIndexName(entry + entry[7], entry[6]))
             continue;
         owner = NTFSGet64(entry + 16);
-        if (!ReadFileRecord(image, owner, record, &first, &used) ||
-            NTFSGet64(record + 32) != (owner == reference ? 0 : reference))
+        if (owner == source->reference) {
+            unsigned slot;
+
+            attr = FindListExtent(source->base, source->first, source->used, entry, &bytes);
+            if (!attr)
+                goto done;
+            slot = (attr - source->base) / 8;
+            listed_base[slot / 8] |= 1u << (slot % 8);
+        } else {
+            if (!ReadFileRecord(image, owner, record, &first, &used) ||
+                NTFSGet64(record + 32) != source->reference)
+                goto done;
+            attr = FindListExtent(record, first, used, entry, &bytes);
+        }
+        if (!attr || !visit(context, attr, bytes, runs))
             goto done;
-        attr = FindListExtent(record, first, used, entry, &bytes);
-        if (!attr || !CheckIndexExtent(image, block, attr, bytes, runs, proof))
-            goto done;
+    }
+    if (include_root) {
+        /* A base stream omitted from the list cannot be used to
+         * prove which version of the directory is authoritative. */
+        for (i = source->first; (size = AttributeSize(source->base + i, source->used - i)) != 0; i += size) {
+            const uint8_t *attr = source->base + i;
+
+            if (SelectedIndexType(NTFSGet32(attr), include_root, include_bitmap) &&
+                HasFilenameIndexName(attr, size) && !(listed_base[i / 64] & (1u << (i / 8 % 8))))
+                goto done;
+        }
     }
     ok = 1;
 done:
     free(storage);
     return ok;
+}
+
+struct IndexBlockProof {
+    const struct NTFSLogImage *image;
+    const struct TargetRange *range;
+    struct IndexExtentProof *extents;
+};
+
+static int CheckListedIndexExtent(void *context, const uint8_t *attr, unsigned bytes, struct DataStream *runs)
+{
+    const struct IndexBlockProof *proof = context;
+
+    return CheckIndexExtent(proof->image, proof->range, attr, bytes, runs, proof->extents);
 }
 
 int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *image, uint64_t reference,
@@ -1386,14 +1463,18 @@ int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *image, uint64_t refere
     runs = malloc(sizeof(*runs));
     if (!runs)
         return 0;
-    if (list)
-        ok = CheckIndexList(image, reference, &block, list, list_bytes, runs, proof);
-    else
+    if (list) {
+        struct IndexBlockProof context = { image, &block, proof };
+        struct IndexListSource source = { reference, record, list, first, used, list_bytes };
+
+        ok = VisitIndexList(image, &source, runs, 0, 1, CheckListedIndexExtent, &context);
+    } else
         ok = attrs[0] && attrs[1] && CheckIndexExtent(image, &block, attrs[0], sizes[0], runs, proof) &&
             CheckIndexExtent(image, &block, attrs[1], sizes[1], runs, proof);
     free(runs);
     return ok && proof[0].covered == bytes && proof[1].found &&
-        proof[0].next_vcn == proof[0].clusters && proof[1].next_vcn == proof[1].clusters;
+        proof[0].layout.next_vcn == proof[0].layout.clusters &&
+        proof[1].layout.next_vcn == proof[1].layout.clusters;
 }
 
 /* Resolve the original allocation bitmap independently of the verified
@@ -1502,14 +1583,138 @@ static int IndexSlotAllocated(const struct NTFSLogImage *image, struct Directory
     return (value & (1u << (slot % 8))) != 0;
 }
 
+static uint8_t *DirectoryRootValue(const uint8_t *attr, unsigned bytes, unsigned *root_bytes)
+{
+    uint8_t *root = (uint8_t *)ResidentValue(attr, bytes, root_bytes);
+
+    return root && *root_bytes >= 32 && NTFSGet32(root) == ATTRIBUTE_NAME &&
+        NTFSGet32(root + 4) == 1 && NTFSGet32(root + 8) == LOG_INDEX_BYTES ? root : NULL;
+}
+
+static int WalkIndexTree(const struct NTFSLogImage *image, uint8_t *root, unsigned root_bytes,
+                         struct DirectoryIndexWalk *walk, struct DirectoryIndexBitmap *bitmap,
+                         NTFSVisitIndexKey visit, void *context)
+{
+    unsigned i;
+
+    if (!root[28])
+        return NTFSLogVisitIndexKeys(root, root_bytes, 1, visit, context);
+    if (!walk || !walk->allocation.count || (bitmap && !bitmap->resident && !bitmap->stream))
+        return 0;
+    walk->count = 0;
+    walk->context = context;
+    walk->visit = visit;
+    if (!NTFSLogVisitIndexKeys(root, root_bytes, 1, QueueIndexChild, walk))
+        return 0;
+    for (i = 0; i < walk->count; ++i) {
+        uint64_t vcn = walk->children[i], at;
+
+        if (vcn >= image->geometry.clusters)
+            return 0;
+        at = vcn * image->geometry.cluster_bytes;
+        if (at % LOG_INDEX_BYTES ||
+            (bitmap && !IndexSlotAllocated(image, bitmap, at / LOG_INDEX_BYTES)) ||
+            !ReadStream(image, &walk->allocation, at, walk->page, sizeof(walk->page)) ||
+            NTFSDecodeRecord(walk->page, sizeof(walk->page), "INDX") != NTFS_RECORD_OK ||
+            NTFSGet64(walk->page + 16) != vcn ||
+            !NTFSLogVisitIndexKeys(walk->page, sizeof(walk->page), 0, QueueIndexChild, walk))
+            return 0;
+    }
+    return 1;
+}
+
+struct ListedDirectoryIndex {
+    const struct NTFSLogImage *image;
+    struct DataStream *allocation;
+    struct IndexExtentLayout layout[2];
+    struct DirectoryIndexBitmap bitmap;
+    unsigned root_bytes;
+    uint8_t root[FILE_RECORD_BYTES];
+    uint8_t resident[FILE_RECORD_BYTES];
+};
+
+static int AppendListedIndexExtent(void *context, const uint8_t *attr, unsigned bytes, struct DataStream *extent)
+{
+    struct ListedDirectoryIndex *index = context;
+    uint32_t type = NTFSGet32(attr);
+    int bitmap = type == ATTRIBUTE_BITMAP;
+    struct DataStream *stream = index->allocation;
+    struct IndexExtentLayout *layout = &index->layout[bitmap];
+
+    if (type == ATTRIBUTE_INDEX_ROOT) {
+        const uint8_t *root;
+
+        if (index->root_bytes || !(root = DirectoryRootValue(attr, bytes, &index->root_bytes)))
+            return 0;
+        memcpy(index->root, root, index->root_bytes);
+        return 1;
+    }
+    if (bitmap) {
+        if (index->bitmap.resident || NTFSGet16(attr + 12))
+            return 0;
+        if (!attr[8]) {
+            const uint8_t *resident = ResidentIndexBitmap(attr, bytes, &index->bitmap.resident_bytes);
+
+            if (index->bitmap.stream || !resident || !index->bitmap.resident_bytes)
+                return 0;
+            memcpy(index->resident, resident, index->bitmap.resident_bytes);
+            index->bitmap.resident = index->resident;
+            return 1;
+        }
+        if (!index->bitmap.stream) {
+            index->bitmap.stream = calloc(1, sizeof(*index->bitmap.stream));
+            if (!index->bitmap.stream)
+                return 0;
+        }
+        stream = index->bitmap.stream;
+    }
+    if (!attr[8] || !DecodeIndexExtent(index->image, attr, bytes, extent, layout) ||
+        extent->count > MAX_RUNS - stream->count)
+        return 0;
+    memcpy(stream->runs + stream->count, extent->runs, extent->count * sizeof(*extent->runs));
+    stream->count += extent->count;
+    return 1;
+}
+
+static int WalkListedDirectoryIndex(const struct NTFSLogImage *image, const struct IndexListSource *source,
+                                    NTFSVisitIndexKey visit, void *context, int check_bitmap)
+{
+    struct DirectoryIndexWalk *walk = calloc(1, sizeof(*walk));
+    struct ListedDirectoryIndex *index = calloc(1, sizeof(*index));
+    struct DataStream *extent = malloc(sizeof(*extent));
+    int ok = 0;
+
+    if (walk && index && extent) {
+        index->image = image;
+        index->allocation = &walk->allocation;
+        index->bitmap.cached_at = UINT64_MAX;
+        if (VisitIndexList(image, source, extent, 1, check_bitmap, AppendListedIndexExtent, index) &&
+            index->root_bytes && index->layout[0].next_vcn == index->layout[0].clusters &&
+            index->layout[1].next_vcn == index->layout[1].clusters) {
+            walk->allocation.size = index->layout[0].bytes;
+            if (index->bitmap.stream)
+                index->bitmap.stream->size = index->layout[1].bytes;
+            ok = WalkIndexTree(image, index->root, index->root_bytes, walk,
+                               check_bitmap ? &index->bitmap : NULL, visit, context);
+        }
+    }
+    if (index)
+        free(index->bitmap.stream);
+    free(index);
+    free(extent);
+    free(walk);
+    return ok;
+}
+
 /* Root and rollback checks both walk from the resident index root.
  * Rollback also verifies each child's bit in the recovered $I30 bitmap. */
-static int WalkDirectoryIndex(const struct NTFSLogImage *image, uint8_t *record, unsigned first,
-                              unsigned used, NTFSVisitIndexKey visit, void *context, int check_bitmap)
+static int WalkDirectoryIndex(const struct NTFSLogImage *image, uint64_t reference,
+                              uint8_t *record, unsigned first, unsigned used,
+                              NTFSVisitIndexKey visit, void *context, int check_bitmap)
 {
     uint8_t *root = NULL;
-    const uint8_t *allocation = NULL, *bitmap = NULL;
-    unsigned pos, size, root_bytes = 0, allocation_bytes = 0, bitmap_bytes = 0, i;
+    const uint8_t *allocation = NULL, *bitmap = NULL, *list = NULL;
+    unsigned pos, size, root_bytes = 0, allocation_bytes = 0, bitmap_bytes = 0, list_bytes = 0;
     struct DirectoryIndexWalk *walk = NULL;
     struct DirectoryIndexBitmap slots = { .cached_at = UINT64_MAX };
     int ok = 0;
@@ -1518,16 +1723,16 @@ static int WalkDirectoryIndex(const struct NTFSLogImage *image, uint8_t *record,
         uint8_t *attr = record + pos;
         uint32_t type = NTFSGet32(attr);
 
-        if (type == ATTRIBUTE_LIST)
-            return 0;
-        if (!HasFilenameIndexName(attr, size))
+        if (type == ATTRIBUTE_LIST) {
+            if (!reference || list || attr[9])
+                return 0;
+            list = attr;
+            list_bytes = size;
+        }
+        if (list || !HasFilenameIndexName(attr, size))
             continue;
         if (type == ATTRIBUTE_INDEX_ROOT) {
-            if (root)
-                return 0;
-            root = (uint8_t *)ResidentValue(attr, size, &root_bytes);
-            if (!root || root_bytes < 32 || NTFSGet32(root) != ATTRIBUTE_NAME ||
-                NTFSGet32(root + 4) != 1 || NTFSGet32(root + 8) != LOG_INDEX_BYTES)
+            if (root || !(root = DirectoryRootValue(attr, size, &root_bytes)))
                 return 0;
         } else if (type == ATTRIBUTE_INDEX_ALLOCATION) {
             if (allocation || !attr[8])
@@ -1541,21 +1746,24 @@ static int WalkDirectoryIndex(const struct NTFSLogImage *image, uint8_t *record,
             bitmap_bytes = size;
         }
     }
-    if (!root || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+    if (used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return 0;
+    if (list) {
+        struct IndexListSource source = { reference, record, list, first, used, list_bytes };
+
+        return WalkListedDirectoryIndex(image, &source, visit, context, check_bitmap);
+    }
+    if (!root)
         return 0;
     if (!root[28])
-        return NTFSLogVisitIndexKeys(root, root_bytes, 1, visit, context);
+        return WalkIndexTree(image, root, root_bytes, NULL, NULL, visit, context);
     if (!allocation || (check_bitmap && !bitmap))
         return 0;
 
     walk = malloc(sizeof(*walk));
     if (!walk)
         return 0;
-    walk->count = 0;
-    walk->context = context;
-    walk->visit = visit;
-    if (!NTFSLogVisitIndexKeys(root, root_bytes, 1, QueueIndexChild, walk) ||
-        !DecodeStream(allocation, allocation_bytes, image, &walk->allocation))
+    if (!DecodeStream(allocation, allocation_bytes, image, &walk->allocation))
         goto done;
     if (bitmap) {
         if (bitmap[8]) {
@@ -1563,26 +1771,12 @@ static int WalkDirectoryIndex(const struct NTFSLogImage *image, uint8_t *record,
             if (!slots.stream || !DecodeStream(bitmap, bitmap_bytes, image, slots.stream))
                 goto done;
         } else {
-            slots.resident = ResidentValue(bitmap, bitmap_bytes, &slots.resident_bytes);
+            slots.resident = ResidentIndexBitmap(bitmap, bitmap_bytes, &slots.resident_bytes);
             if (!slots.resident)
                 goto done;
         }
     }
-    for (i = 0; i < walk->count; ++i) {
-        uint64_t vcn = walk->children[i], at;
-
-        if (vcn >= image->geometry.clusters)
-            goto done;
-        at = vcn * image->geometry.cluster_bytes;
-        if (at % LOG_INDEX_BYTES ||
-            (check_bitmap && !IndexSlotAllocated(image, &slots, at / LOG_INDEX_BYTES)) ||
-            !ReadStream(image, &walk->allocation, at, walk->page, sizeof(walk->page)) ||
-            NTFSDecodeRecord(walk->page, sizeof(walk->page), "INDX") != NTFS_RECORD_OK ||
-            NTFSGet64(walk->page + 16) != vcn ||
-            !NTFSLogVisitIndexKeys(walk->page, sizeof(walk->page), 0, QueueIndexChild, walk))
-            goto done;
-    }
-    ok = 1;
+    ok = WalkIndexTree(image, root, root_bytes, walk, check_bitmap ? &slots : NULL, visit, context);
 done:
     free(slots.stream);
     free(walk);
@@ -1593,18 +1787,23 @@ static int CheckMountRoot(const struct NTFSLogImage *image, const uint8_t *saved
 {
     uint8_t record[FILE_RECORD_BYTES];
     unsigned first, used;
+    uint64_t reference = 0;
     int hibernated = 0, ok;
 
+    /* A saved root contains only one record, so it cannot establish
+     * the version of a listed extent or a nonresident attribute list. */
     if (saved) {
         memcpy(record, saved, sizeof(record));
         if (NTFSDecodeRecord(record, sizeof(record), "FILE") != NTFS_RECORD_OK ||
             !FileBounds(record, &first, &used) ||
             NTFSGet16(record + 22) != (NTFS_RECORD_IN_USE | NTFS_RECORD_DIRECTORY) || NTFSGet64(record + 32))
             return 0;
-    } else if (!ReadSystemRecord(image, ROOT_FILE_RECORD, record, &first, &used)) {
-        return 0;
+    } else {
+        if (!ReadSystemRecord(image, ROOT_FILE_RECORD, record, &first, &used))
+            return 0;
+        reference = ROOT_FILE_RECORD | (uint64_t)NTFSGet16(record + 16) << 48;
     }
-    ok = WalkDirectoryIndex(image, record, first, used, VisitRootKey, &hibernated, 0);
+    ok = WalkDirectoryIndex(image, reference, record, first, used, VisitRootKey, &hibernated, 0);
     return hibernated ? -1 : ok;
 }
 
@@ -2191,7 +2390,7 @@ int NTFSLogImageDirectoryOmitsRecord(const struct NTFSLogImage *image, uint64_t 
 
     if (!ReadFileRecord(image, parent, record, &first, &used) ||
         !DirectoryRecordMatches(record, parent, &first, &used) ||
-        !WalkDirectoryIndex(image, record, first, used, FindDirectoryRecord, &search, 1))
+        !WalkDirectoryIndex(image, parent, record, first, used, FindDirectoryRecord, &search, 1))
         return -1;
     if (search.found)
         return 0;
