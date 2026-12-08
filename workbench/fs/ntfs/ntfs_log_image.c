@@ -2232,6 +2232,39 @@ static const uint8_t *AllocationData(const uint8_t *record, unsigned *bytes)
     return info && used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX ? data : NULL;
 }
 
+int NTFSLogImageAllocationEdit(const uint8_t *before, const uint8_t *after)
+{
+    unsigned bytes;
+    const uint8_t *old = AllocationData(before, &bytes), *next = AllocationData(after, &bytes);
+
+    return old && next && (old[8] || next[8]);
+}
+
+/* Split at bitmap-cluster boundaries so the same run list can always
+ * be released within the native transaction's bitmap budget. */
+static int AppendAllocationRun(struct NTFSNativeAllocation *plan, uint64_t lcn, uint64_t count,
+                                unsigned window)
+{
+    while (count) {
+        struct NTFSNativeDataRun *last = plan->count ? &plan->runs[plan->count - 1] : NULL;
+        uint64_t span = window - lcn % window;
+
+        if (span > count)
+            span = count;
+        if (last && last->lcn + last->clusters == lcn && last->lcn / window == lcn / window) {
+            last->clusters += span;
+        } else {
+            if (plan->count == NTFS_NATIVE_DATA_RUNS)
+                return 0;
+            plan->runs[plan->count++] = (struct NTFSNativeDataRun){ lcn, span };
+        }
+        plan->clusters += span;
+        lcn += span;
+        count -= span;
+    }
+    return 1;
+}
+
 static int DescribeAllocation(const struct NTFSLogImage *image, const uint8_t *record,
                               struct NTFSNativeAllocation *plan, unsigned *attr_at, unsigned *attr_bytes)
 {
@@ -2247,7 +2280,7 @@ static int DescribeAllocation(const struct NTFSLogImage *image, const uint8_t *r
         value = ResidentValue(attr, *attr_bytes, &bytes);
         if (!value)
             return 0;
-        plan->old_size = bytes;
+        plan->size = bytes;
         plan->resident_offset = value - record;
         return 1;
     }
@@ -2256,22 +2289,15 @@ static int DescribeAllocation(const struct NTFSLogImage *image, const uint8_t *r
         return 0;
     ok = DecodeStream(attr, *attr_bytes, image, runs);
     if (ok) {
-        plan->old_size = runs->size;
-        plan->lcn = runs->runs[0].lcn;
-        for (i = 0; i < runs->count; ++i) {
-            if (runs->runs[i].lcn != plan->lcn + plan->old_clusters) {
-                ok = 0;
-                break;
-            }
-            plan->old_clusters += runs->runs[i].clusters;
-        }
+        plan->size = runs->size;
+        for (i = 0; i < runs->count && ok; ++i)
+            ok = AppendAllocationRun(plan, runs->runs[i].lcn, runs->runs[i].clusters,
+                                     image->geometry.cluster_bytes * 8);
     }
     free(runs);
     return ok;
 }
 
-/* The current native transaction can change one cluster of the volume
- * bitmap. Keeping a new run in one such window also keeps it releasable. */
 static int AllocationRange(const struct NTFSLogImage *image, const struct DataStream *bitmap,
                             uint64_t lcn, uint64_t count)
 {
@@ -2283,6 +2309,24 @@ static int AllocationRange(const struct NTFSLogImage *image, const struct DataSt
         NTFSLogImageRange(image, lcn * cluster, count * cluster) &&
         !OverlapsStream(image, &image->mft, lcn * cluster, count * cluster) &&
         !OverlapsStream(image, bitmap, lcn * cluster, count * cluster);
+}
+
+static int CheckAllocationRuns(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                                const struct NTFSNativeAllocation *plan)
+{
+    unsigned i, j;
+
+    for (i = 0; i < plan->count; ++i) {
+        const struct NTFSNativeDataRun *run = &plan->runs[i];
+
+        if (!AllocationRange(image, bitmap, run->lcn, run->clusters))
+            return 0;
+        for (j = 0; j < i; ++j)
+            if (run->lcn < plan->runs[j].lcn + plan->runs[j].clusters &&
+                plan->runs[j].lcn < run->lcn + run->clusters)
+                return 0;
+    }
+    return 1;
 }
 
 static int LoadVolumeBitmap(const struct NTFSLogImage *image, struct DataStream *bitmap, uint64_t *reference)
@@ -2328,8 +2372,8 @@ static int VolumeBitmapRange(const struct NTFSLogImage *image, const struct Data
     return 0;
 }
 
-static int AllocatedPrefix(const struct NTFSLogImage *image, const struct DataStream *bitmap,
-                           uint64_t lcn, uint64_t clusters)
+static int AllocationBits(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                           uint64_t lcn, uint64_t clusters, int allocated)
 {
     uint8_t page[LOG_INDEX_BYTES];
     unsigned cluster = image->geometry.cluster_bytes, first = lcn % (cluster * 8), i;
@@ -2337,37 +2381,148 @@ static int AllocatedPrefix(const struct NTFSLogImage *image, const struct DataSt
     if (!clusters)
         return 1;
     if (!ReadStream(image, bitmap, lcn / (cluster * 8) * cluster, page, cluster))
-        return 0;
+        return -1;
     for (i = first; i < first + clusters; ++i)
-        if (!(page[i / 8] & (1u << (i % 8))))
+        if (!!(page[i / 8] & (1u << (i % 8))) != allocated)
             return 0;
     return 1;
 }
 
 static int ChooseAllocation(const struct NTFSLogImage *image, const struct DataStream *bitmap,
-                            uint64_t clusters, uint64_t *lcn)
+                            const struct NTFSNativeAllocation *plan, uint64_t wanted,
+                            uint64_t *lcn, uint64_t *count)
 {
     uint8_t page[LOG_INDEX_BYTES];
     const unsigned cluster = image->geometry.cluster_bytes, bits = cluster * 8;
     uint64_t base;
 
-    if (clusters > bits)
-        return 0;
+    *count = 0;
     for (base = 0; base < image->geometry.clusters; base += bits) {
+        uint64_t left = image->geometry.clusters - base;
+        unsigned limit = left < bits ? (unsigned)left : bits;
         unsigned j, free = 0;
 
         if (!ReadStream(image, bitmap, base / 8, page, cluster))
-            return -1;
-        for (j = 0; j < bits && base + j < image->geometry.clusters; ++j) {
-            if (page[j / 8] & (1u << (j % 8)))
-                free = 0;
-            else if (++free >= clusters && AllocationRange(image, bitmap, base + j + 1 - clusters, clusters)) {
-                *lcn = base + j + 1 - clusters;
-                return 1;
+            return 0;
+        /* The on-disk bitmap does not show clusters selected earlier
+         * in this transaction. Exclude them before choosing another run. */
+        for (j = 0; j < plan->count; ++j) {
+            const struct NTFSNativeDataRun *run = &plan->runs[j];
+            unsigned bit, end;
+
+            if (run->lcn < base || run->lcn >= base + limit)
+                continue;
+            bit = run->lcn - base;
+            end = bit + run->clusters;
+            for (; bit < end; ++bit)
+                page[bit / 8] |= 1u << (bit % 8);
+        }
+        for (j = 0; j <= limit; ++j) {
+            if (j < limit && !(page[j / 8] & (1u << (j % 8)))) {
+                ++free;
+                if (free >= wanted && AllocationRange(image, bitmap, base + j + 1 - wanted, wanted)) {
+                    *lcn = base + j + 1 - wanted;
+                    *count = wanted;
+                    return 1;
+                }
+                continue;
             }
+            if (free > *count && free < wanted && AllocationRange(image, bitmap, base + j - free, free)) {
+                *lcn = base + j - free;
+                *count = free;
+            }
+            free = 0;
         }
     }
-    return 0;
+    return 1;
+}
+
+static enum NTFSNativeResize ResizeAllocation(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                                              struct NTFSNativeAllocation *plan, uint64_t clusters)
+{
+    unsigned window = image->geometry.cluster_bytes * 8;
+
+    if (clusters > image->geometry.clusters)
+        return NTFS_NATIVE_RESIZE_NO_SPACE;
+    while (clusters > plan->clusters) {
+        const struct NTFSNativeDataRun *last = plan->count ? &plan->runs[plan->count - 1] : NULL;
+        uint64_t add = clusters - plan->clusters, lcn = last ? last->lcn + last->clusters : 0;
+        int adjacent = last && AllocationRange(image, bitmap, lcn, add) &&
+            lcn / window == last->lcn / window;
+        int available = adjacent ? AllocationBits(image, bitmap, lcn, add, 0) : 0;
+
+        if (available < 0)
+            return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+        if (!available) {
+            uint64_t found;
+
+            if (plan->count == NTFS_NATIVE_DATA_RUNS)
+                return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+            if (!ChooseAllocation(image, bitmap, plan, add, &lcn, &found))
+                return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+            if (!found)
+                return NTFS_NATIVE_RESIZE_NO_SPACE;
+            add = found;
+        }
+        if (!AppendAllocationRun(plan, lcn, add, window))
+            return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+    }
+    while (clusters < plan->clusters) {
+        struct NTFSNativeDataRun *last = &plan->runs[plan->count - 1];
+        uint64_t drop = plan->clusters - clusters;
+
+        if (drop >= last->clusters) {
+            plan->clusters -= last->clusters;
+            --plan->count;
+        } else {
+            last->clusters -= drop;
+            plan->clusters -= drop;
+        }
+    }
+    return NTFS_NATIVE_RESIZE_COMPLETE;
+}
+
+/* The retained logical prefix keeps exactly the same physical mapping.
+ * This is also checked when reconstructing the transaction from disk. */
+static int CheckAllocationPrefix(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                                 const struct NTFSNativeAllocation *old, const struct NTFSNativeAllocation *next)
+{
+    uint64_t left = old->clusters < next->clusters ? old->clusters : next->clusters;
+    unsigned i;
+
+    for (i = 0; left; ++i) {
+        const struct NTFSNativeDataRun *a = &old->runs[i], *b = &next->runs[i];
+        uint64_t keep = a->clusters < left ? a->clusters : left;
+
+        if (a->lcn != b->lcn || b->clusters < keep || (left > keep && b->clusters != keep) ||
+            AllocationBits(image, bitmap, a->lcn, keep, 1) != 1)
+            return 0;
+        left -= keep;
+    }
+    return 1;
+}
+
+static int ChangeAllocationTail(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                                 uint64_t reference, const struct NTFSNativeAllocation *plan, uint64_t keep,
+                                 int allocate, struct NTFSNativeBitmaps *changes)
+{
+    unsigned i;
+
+    for (i = 0; i < plan->count; ++i) {
+        const struct NTFSNativeDataRun *run = &plan->runs[i];
+
+        if (keep >= run->clusters) {
+            keep -= run->clusters;
+            continue;
+        }
+        if (changes->count == NTFS_NATIVE_BITMAPS ||
+            !VolumeBitmapRange(image, bitmap, reference, run->lcn + keep, run->clusters - keep,
+                               allocate, &changes->maps[changes->count]))
+            return 0;
+        ++changes->count;
+        keep = 0;
+    }
+    return !keep;
 }
 
 static unsigned PositiveRunWidth(uint64_t value)
@@ -2379,17 +2534,40 @@ static unsigned PositiveRunWidth(uint64_t value)
     return bytes;
 }
 
+static unsigned EncodeAllocationRuns(uint8_t *bytes, const struct NTFSNativeAllocation *plan)
+{
+    uint64_t previous = 0;
+    unsigned pos = 0, i;
+
+    for (i = 0; i < plan->count; ++i) {
+        const struct NTFSNativeDataRun *run = &plan->runs[i];
+        uint64_t delta = run->lcn - previous;
+        unsigned count_bytes = PositiveRunWidth(run->clusters);
+        unsigned delta_bytes = PositiveRunWidth(run->lcn < previous ? ~delta : delta);
+        unsigned n;
+
+        bytes[pos++] = count_bytes | (delta_bytes << 4);
+        for (n = 0; n < count_bytes; ++n)
+            bytes[pos++] = run->clusters >> (8 * n);
+        for (n = 0; n < delta_bytes; ++n)
+            bytes[pos++] = delta >> (8 * n);
+        previous = run->lcn;
+    }
+    bytes[pos++] = 0;
+    return pos;
+}
+
 static int ReplaceAllocationAttribute(uint8_t *record, unsigned at, unsigned old_bytes,
                                       const struct NTFSNativeAllocation *plan, unsigned cluster)
 {
     uint8_t *attr = record + at;
-    unsigned used = NTFSGet32(record + 24), len = 24, i, count_bytes = 0, lcn_bytes = 0;
+    uint8_t runs[17 * NTFS_NATIVE_DATA_RUNS + 1];
+    unsigned used = NTFSGet32(record + 24), len = 24, run_bytes = 0;
     uint16_t instance = NTFSGet16(attr + 14);
 
     if (plan->clusters) {
-        count_bytes = PositiveRunWidth(plan->clusters);
-        lcn_bytes = PositiveRunWidth(plan->lcn);
-        len = (64 + 2 + count_bytes + lcn_bytes + 7u) & ~7u;
+        run_bytes = EncodeAllocationRuns(runs, plan);
+        len = (64 + run_bytes + 7u) & ~7u;
     }
     if (len > FILE_RECORD_BYTES - (used - old_bytes))
         return 0;
@@ -2411,46 +2589,39 @@ static int ReplaceAllocationAttribute(uint8_t *record, unsigned at, unsigned old
     NTFSPut64(attr + 40, plan->clusters * cluster);
     NTFSPut64(attr + 48, plan->size);
     NTFSPut64(attr + 56, plan->size);
-    attr[64] = count_bytes | (lcn_bytes << 4);
-    for (i = 0; i < count_bytes; ++i)
-        attr[65 + i] = plan->clusters >> (8 * i);
-    for (i = 0; i < lcn_bytes; ++i)
-        attr[65 + count_bytes + i] = plan->lcn >> (8 * i);
-    return 1;
-}
-
-int NTFSLogImageAllocationTarget(const struct NTFSLogImage *image, const uint8_t *before,
-                                  const uint8_t *after, uint64_t *size, uint64_t *lcn)
-{
-    struct NTFSNativeAllocation target = {0};
-    unsigned at, bytes;
-    const uint8_t *old = AllocationData(before, &bytes);
-
-    if (!old || !DescribeAllocation(image, after, &target, &at, &bytes) ||
-        (!old[8] && target.resident_offset))
-        return 0;
-    *size = target.old_size;
-    *lcn = target.lcn;
+    memcpy(attr + 64, runs, run_bytes);
     return 1;
 }
 
 enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
-                                                uint64_t id, uint64_t size, uint64_t lcn, int replay,
-                                                struct NTFSNativeAllocation *plan)
+                                                uint64_t id, uint64_t size, const uint8_t *logged_after,
+                                                struct NTFSNativeAllocation *plan, struct NTFSNativeBitmaps *changes)
 {
     const uint64_t cluster = image->geometry.cluster_bytes;
     uint8_t *file = edit->after[0], *parent = edit->after[1], *index, *key;
     const uint8_t *name;
     unsigned name_bytes, name_at, attr_at, attr_bytes;
-    uint64_t parent_ref, parent_id, reference, bitmap_ref, first, count;
+    uint64_t parent_ref, parent_id, reference, bitmap_ref, clusters;
     struct DataStream *bitmap = NULL;
+    struct NTFSNativeAllocation old = {0};
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
-    *plan = (struct NTFSNativeAllocation){ .size = size };
-    if (size > INT64_MAX || !RenameableRecord(edit->before[0], id) ||
+    if (!RenameableRecord(edit->before[0], id) ||
         !(name = SingleFileName(edit->before[0], &name_bytes, &name_at)) || name[65] == 2 ||
-        !DescribeAllocation(image, edit->before[0], plan, &attr_at, &attr_bytes) ||
-        (plan->resident_offset && size <= plan->old_size))
+        !DescribeAllocation(image, edit->before[0], &old, &attr_at, &attr_bytes))
+        return result;
+    if (logged_after) {
+        unsigned at, bytes;
+
+        *plan = (struct NTFSNativeAllocation){0};
+        if (!DescribeAllocation(image, logged_after, plan, &at, &bytes) ||
+            (plan->resident_offset && (old.resident_offset || plan->size)))
+            return result;
+        size = plan->size;
+    } else {
+        *plan = old;
+    }
+    if (size > INT64_MAX || (old.resident_offset && size <= old.size))
         return result;
     parent_ref = NTFSGet64(name);
     parent_id = parent_ref & NTFS_REFERENCE_RECORD;
@@ -2462,37 +2633,30 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     index = ResidentDirectoryIndex(parent, parent_ref);
     if (!index || !(key = FindDirectoryKey(index, name, name_bytes, reference)))
         return result;
-    plan->clusters = (size + cluster - 1) / cluster;
+    clusters = (size + cluster - 1) / cluster;
     bitmap = malloc(sizeof(*bitmap));
-    if (!bitmap || !LoadVolumeBitmap(image, bitmap, &bitmap_ref))
+    if (!bitmap || !LoadVolumeBitmap(image, bitmap, &bitmap_ref) || !CheckAllocationRuns(image, bitmap, &old))
         goto done;
-    if (!plan->old_clusters) {
-        if (replay) {
-            plan->lcn = lcn;
-        } else {
-            int chosen = ChooseAllocation(image, bitmap, plan->clusters, &plan->lcn);
-
-            if (chosen <= 0) {
-                if (!chosen)
-                    result = NTFS_NATIVE_RESIZE_NO_SPACE;
-                goto done;
-            }
-        }
+    if (!logged_after) {
+        result = ResizeAllocation(image, bitmap, plan, clusters);
+        if (result != NTFS_NATIVE_RESIZE_COMPLETE)
+            goto done;
+        result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
     }
-    if ((plan->old_clusters && !AllocationRange(image, bitmap, plan->lcn, plan->old_clusters)) ||
-        (replay && size && lcn != plan->lcn))
+    plan->size = size;
+    plan->resident_offset = old.resident_offset;
+    plan->old_size = old.size;
+    plan->old_clusters = old.clusters;
+    if (plan->clusters != clusters || !CheckAllocationRuns(image, bitmap, plan) ||
+        !CheckAllocationPrefix(image, bitmap, &old, plan))
         goto done;
-    if (plan->clusters && !AllocationRange(image, bitmap, plan->lcn, plan->clusters)) {
-        if (!replay)
-            result = NTFS_NATIVE_RESIZE_NO_SPACE;
+    if (clusters > old.clusters) {
+        if (!ChangeAllocationTail(image, bitmap, bitmap_ref, plan, old.clusters, 1, changes))
+            goto done;
+    } else if (clusters < old.clusters &&
+               !ChangeAllocationTail(image, bitmap, bitmap_ref, &old, clusters, 0, changes)) {
         goto done;
     }
-    first = plan->clusters < plan->old_clusters ? plan->clusters : plan->old_clusters;
-    count = plan->clusters + plan->old_clusters - 2 * first;
-    if (!AllocatedPrefix(image, bitmap, plan->lcn, first) ||
-        (count && !VolumeBitmapRange(image, bitmap, bitmap_ref, plan->lcn + first, count,
-                                     plan->clusters > plan->old_clusters, &plan->bitmap)))
-        goto done;
 
     /* FILE_NAME sorts before DATA. Its value stays in place as the run
      * list changes size, and the directory's duplicate gets both sizes. */
@@ -2501,9 +2665,9 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
         !DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
         !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], parent_id))
         goto done;
-    NTFSPut64(file + (name - edit->before[0]) + 40, plan->clusters * cluster);
+    NTFSPut64(file + (name - edit->before[0]) + 40, clusters * cluster);
     NTFSPut64(file + (name - edit->before[0]) + 48, size);
-    NTFSPut64(key + 40, plan->clusters * cluster);
+    NTFSPut64(key + 40, clusters * cluster);
     NTFSPut64(key + 48, size);
     edit->changes[0].after_record = file;
     edit->changes[1].after_record = parent;
@@ -2611,13 +2775,12 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
         uint64_t bitmap_ref;
         unsigned at;
         int ok = bitmap && DescribeAllocation(image, edit->before[0], &plan, &at, &bytes) &&
-            LoadVolumeBitmap(image, bitmap, &bitmap_ref) &&
-            VolumeBitmapRange(image, bitmap, bitmap_ref, plan.lcn, plan.old_clusters, 0, &bitmaps->maps[1]);
+            LoadVolumeBitmap(image, bitmap, &bitmap_ref) && CheckAllocationRuns(image, bitmap, &plan) &&
+            ChangeAllocationTail(image, bitmap, bitmap_ref, &plan, 0, 0, bitmaps);
 
         free(bitmap);
         if (!ok)
             return NTFS_NATIVE_DELETE_UNSUPPORTED;
-        bitmaps->count = 2;
     }
     NTFSPut16(file + 16, sequence == UINT16_MAX ? 1 : sequence + 1);
     NTFSPut16(file + 18, 0);

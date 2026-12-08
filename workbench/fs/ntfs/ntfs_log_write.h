@@ -36,17 +36,23 @@ struct NTFSNativeBitmap {
     int allocate;
 };
 
-#define NTFS_NATIVE_BITMAPS 2u
+#define NTFS_NATIVE_BITMAPS 6u
+/* Reserve one operation for the MFT bitmap when deleting a file. */
+#define NTFS_NATIVE_DATA_RUNS (NTFS_NATIVE_BITMAPS - 1u)
 
 struct NTFSNativeBitmaps {
     struct NTFSNativeBitmap maps[NTFS_NATIVE_BITMAPS];
     unsigned count;
 };
 
+struct NTFSNativeDataRun {
+    uint64_t lcn, clusters;
+};
+
 struct NTFSNativeAllocation {
-    uint64_t old_size, size, lcn, old_clusters, clusters;
-    unsigned resident_offset;
-    struct NTFSNativeBitmap bitmap;
+    uint64_t old_size, size, old_clusters, clusters;
+    unsigned resident_offset, count;
+    struct NTFSNativeDataRun runs[NTFS_NATIVE_DATA_RUNS];
 };
 
 enum NTFSNativeResize {
@@ -117,9 +123,10 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *, uint64
                                              uint64_t, uint64_t, const uint8_t *, uint8_t *, int64_t *);
 int NTFSLogImageLoadFileAndParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t);
 int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, unsigned);
-int NTFSLogImageAllocationTarget(const struct NTFSLogImage *, const uint8_t *, const uint8_t *, uint64_t *, uint64_t *);
+int NTFSLogImageAllocationEdit(const uint8_t *, const uint8_t *);
 enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
-                                                uint64_t, uint64_t, uint64_t, int, struct NTFSNativeAllocation *);
+                                                uint64_t, uint64_t, const uint8_t *, struct NTFSNativeAllocation *,
+                                                struct NTFSNativeBitmaps *);
 enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t *);
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                              uint64_t, struct NTFSNativeBitmaps *);

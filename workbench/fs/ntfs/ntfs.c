@@ -34,6 +34,7 @@
 #include "ntfs_record.h"
 #include "ntfs_log.h"
 #include "ntfs_log_image.h"
+#include "ntfs_log_write.h"
 #include "ntfs_format.h"
 #include "charset.h"
 
@@ -281,7 +282,7 @@ retry:
     return 0;
 }
 
-/* The prototype handles a base record with one initialized, ordinary data run. */
+/* Overwrite initialized data without changing a file record or bitmap. */
 LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG bytes,
                       ULONG *written)
 {
@@ -293,7 +294,9 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
     UBYTE *end;
     ULONG file_attributes = 0;
     BOOL have_info = FALSE;
-    UQUAD size, initialized, allocated, clusters, sector;
+    UQUAD size, initialized, allocated, clusters;
+    struct NTFSNativeDataRun runs[NTFS_NATIVE_DATA_RUNS];
+    unsigned count = 0, i;
 
     if (mft->mftrec_no < MFT_FIRST_USER_RECORD ||
         !ValidateMFTRecord(record, volume->mft_size << SECTORSIZE_SHIFT) ||
@@ -347,17 +350,45 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
     run.mappingpair = (UBYTE *)data + AROS_LE2WORD(data->data.non_resident.mapping_pairs_offset);
     run.mappingend = (UBYTE *)data + AROS_LE2LONG(data->length);
     clusters = volume->total_sectors / volume->cluster_sectors;
-    if (ReadNTFSRunList(&run) != 0 || (run.flags & RLEFLAG_SPARSE) ||
-        run.mappingpair >= run.mappingend || *run.mappingpair != 0 ||
-        run.curr_lcn == 0 || run.curr_lcn >= clusters ||
-        run.next_vcn > clusters - run.curr_lcn ||
-        run.next_vcn - 1 != AROS_LE2QUAD(data->data.non_resident.highest_vcn) ||
+    do {
+        UQUAD length;
+
+        if (count == (volume->native_logging ? NTFS_NATIVE_DATA_RUNS : 1u) ||
+            ReadNTFSRunList(&run) || (run.flags & RLEFLAG_SPARSE) || run.mappingpair >= run.mappingend ||
+            !run.curr_lcn || run.curr_lcn >= clusters)
+            return ERROR_NOT_IMPLEMENTED;
+        length = run.next_vcn - run.curr_vcn;
+        if (length > clusters - run.curr_lcn || run.next_vcn > clusters)
+            return ERROR_NOT_IMPLEMENTED;
+        for (i = 0; i < count; ++i)
+            if (run.curr_lcn < runs[i].lcn + runs[i].clusters && runs[i].lcn < run.curr_lcn + length)
+                return ERROR_NOT_IMPLEMENTED;
+        runs[count++] = (struct NTFSNativeDataRun){ run.curr_lcn, length };
+    } while (*run.mappingpair);
+    if (run.next_vcn - 1 != AROS_LE2QUAD(data->data.non_resident.highest_vcn) ||
         allocated != run.next_vcn * volume->clustersize)
         return ERROR_NOT_IMPLEMENTED;
 
-    sector = run.curr_lcn * volume->cluster_sectors + (pos >> SECTORSIZE_SHIFT);
-    return Cache_Overwrite(volume->cache, sector, pos & (volume->sectorsize - 1),
-                           src, bytes, written);
+    for (i = 0; i < count && bytes; ++i) {
+        UQUAD remaining = runs[i].clusters * volume->clustersize;
+        ULONG part;
+        LONG err;
+
+        if (pos >= remaining) {
+            pos -= remaining;
+            continue;
+        }
+        remaining -= pos;
+        part = remaining < bytes ? (ULONG)remaining : bytes;
+        err = Cache_Overwrite(volume->cache, runs[i].lcn * volume->cluster_sectors + (pos >> SECTORSIZE_SHIFT),
+                              pos & (volume->sectorsize - 1), src, part, written);
+        if (err)
+            return err;
+        src += part;
+        bytes -= part;
+        pos = 0;
+    }
+    return bytes ? ERROR_SEEK_ERROR : 0;
 }
 
 /* Match the entire home page against the initialized first $MFT run.
