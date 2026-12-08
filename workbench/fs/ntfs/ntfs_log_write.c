@@ -1299,8 +1299,10 @@ static int ReadResidentRecordPage(const struct NTFSLogSource *source, struct Res
     if (!ReadResidentLog(source, work, home, NTFS_WRITE_LOG_PAGE))
         return 0;
     result = NTFSDecodeRecord(work->logged, NTFS_WRITE_LOG_PAGE, "RCRD");
-    if (result != NTFS_RECORD_TORN)
-        return result == NTFS_RECORD_OK;
+    if (result == NTFS_RECORD_OK)
+        return 1;
+    if (result != NTFS_RECORD_TORN && !ErasedBytes(work->logged, NTFS_LOG_SECTOR_BYTES))
+        return 0;
 
     for (i = 2; i < 4; ++i) {
         if (!ReadResidentLog(source, work, i * NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE))
@@ -1314,15 +1316,18 @@ static int ReadResidentRecordPage(const struct NTFSLogSource *source, struct Res
     return 0;
 }
 
-/* The header identifies this precise copy and its generation. A differing
- * sector must have a broken protection tag. Replacing any subset of those
- * sectors therefore leaves the same proof available after another cut. */
+/* An intact header must identify this precise copy and generation.
+ * The restart and another replica can identify a copy with an erased
+ * header. Every other differing sector must have a broken tag. */
 static int CheckResidentReplica(struct ResidentRecovery *work, const uint8_t *expected, unsigned bit)
 {
     unsigned at, tag = NTFSGet16(expected + NTFSGet16(expected + 4));
 
-    if (memcmp(work->logged, expected, NTFS_LOG_SECTOR_BYTES))
-        return 0;
+    if (memcmp(work->logged, expected, NTFS_LOG_SECTOR_BYTES)) {
+        if (!ErasedBytes(work->logged, NTFS_LOG_SECTOR_BYTES))
+            return 0;
+        work->repair_pages |= bit;
+    }
     for (at = NTFS_LOG_SECTOR_BYTES; at < NTFS_WRITE_LOG_PAGE; at += NTFS_LOG_SECTOR_BYTES) {
         const uint8_t *sector = work->logged + at;
 
@@ -1731,6 +1736,8 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
             result = work->log_read_failed ? NTFS_RESIDENT_RECOVERY_IO_ERROR : NTFS_RESIDENT_RECOVERY_REJECTED;
         goto done;
     }
+    /* Reconstructed pages need a restart that matches the rebuilt
+     * transaction. A tail alone cannot publish an incomplete write. */
     if (staged && work->repair_pages)
         goto preparation;
     if (staged) {
