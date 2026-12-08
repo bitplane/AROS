@@ -1192,7 +1192,7 @@ static void IncludeLSN(struct LogLSNScan *scan, const uint8_t *record)
 
 static int CheckSplitIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan,
                                const uint8_t *file, uint64_t reference, const uint8_t *attr, unsigned bytes);
-static int HasFilenameIndexName(const uint8_t *attr, unsigned bytes);
+static const uint8_t *IndexAttributeName(const uint8_t *attr, unsigned bytes);
 
 static int IncludeIndexLSN(struct LogLSNScan *scan)
 {
@@ -1223,7 +1223,7 @@ static int CheckIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *s
     if (!attr[8])
         return 0;
     if (NTFSGet64(attr + 16)) {
-        if (!HasFilenameIndexName(attr, bytes))
+        if (!IndexAttributeName(attr, bytes))
             return 0;
         ++scan->index_continuations;
         return 1;
@@ -1410,19 +1410,26 @@ static int VisitRootKey(void *context, const uint8_t *key, unsigned bytes, const
     return 1;
 }
 
-static int IsFilenameIndexName(const uint8_t *name, unsigned units)
-{
-    static const uint8_t i30[] = { '$', 0, 'I', 0, '3', 0, '0', 0 };
+static const uint8_t FilenameIndexName[] = { '$', 0, 'I', 0, '3', 0, '0', 0 };
 
-    return units == 4 && !memcmp(name, i30, sizeof(i30));
+static const uint8_t *IndexAttributeName(const uint8_t *attr, unsigned bytes)
+{
+    unsigned at = NTFSGet16(attr + 10);
+
+    return attr[9] && at >= (attr[8] ? 64u : 24u) && at <= bytes &&
+        2u * attr[9] <= bytes - at ? attr + at : NULL;
+}
+
+static int IndexNameMatches(const uint8_t *attr, unsigned bytes, const uint8_t *name, unsigned units)
+{
+    const uint8_t *value = IndexAttributeName(attr, bytes);
+
+    return value && attr[9] == units && !memcmp(value, name, 2u * units);
 }
 
 static int HasFilenameIndexName(const uint8_t *attr, unsigned bytes)
 {
-    unsigned at = NTFSGet16(attr + 10);
-
-    return at >= (attr[8] ? 64u : 24u) && at <= bytes && bytes - at >= 8 &&
-        IsFilenameIndexName(attr + at, attr[9]);
+    return IndexNameMatches(attr, bytes, FilenameIndexName, sizeof(FilenameIndexName) / 2);
 }
 
 static const uint8_t *ResidentIndexBitmap(const uint8_t *attr, unsigned attr_bytes, unsigned *value_bytes)
@@ -1490,8 +1497,8 @@ typedef int (*IndexAttributeVisitor)(void *, const uint8_t *, unsigned, struct D
 
 struct IndexListSource {
     uint64_t reference;
-    const uint8_t *base, *list;
-    unsigned first, used, list_bytes;
+    const uint8_t *base, *list, *name;
+    unsigned first, used, list_bytes, name_units;
 };
 
 static int SelectedIndexType(uint32_t type, int include_root, int include_bitmap)
@@ -1524,7 +1531,7 @@ static int VisitIndexList(const struct NTFSLogImage *image, const struct IndexLi
             goto done;
         type = NTFSGet32(entry);
         if (!SelectedIndexType(type, include_root, include_bitmap) ||
-            entry[6] != 4 || !IsFilenameIndexName(entry + entry[7], entry[6]))
+            entry[6] != source->name_units || memcmp(entry + entry[7], source->name, 2u * entry[6]))
             continue;
         owner = NTFSGet64(entry + 16);
         if (owner == source->reference) {
@@ -1553,7 +1560,8 @@ static int VisitIndexList(const struct NTFSLogImage *image, const struct IndexLi
             const uint8_t *attr = source->base + i;
 
             if (SelectedIndexType(NTFSGet32(attr), include_root, include_bitmap) &&
-                HasFilenameIndexName(attr, size) && !(listed_base[i / 64] & (1u << (i / 8 % 8))))
+                IndexNameMatches(attr, size, source->name, source->name_units) &&
+                !(listed_base[i / 64] & (1u << (i / 8 % 8))))
                 goto done;
         }
     }
@@ -1616,14 +1624,14 @@ static int CheckSplitIndexLSNs(const struct NTFSLogImage *image, struct LogLSNSc
                                const uint8_t *file, uint64_t reference, const uint8_t *attr, unsigned bytes)
 {
     uint8_t owner[FILE_RECORD_BYTES];
-    const uint8_t *base = file, *list = NULL;
+    const uint8_t *base = file, *list = NULL, *name = IndexAttributeName(attr, bytes);
     uint64_t base_ref = NTFSGet64(file + 32);
     unsigned first, used, pos, size, list_bytes = 0;
     struct SplitIndexLSNs split = {
         .image = image, .scan = scan, .reference = reference, .offset = attr - file
     };
 
-    if (image->geometry.index_bytes != sizeof(scan->page) || !HasFilenameIndexName(attr, bytes))
+    if (image->geometry.index_bytes != sizeof(scan->page) || !name)
         return 0;
     if (base_ref) {
         if (!ReadFileRecord(image, base_ref, owner, &first, &used) || NTFSGet64(owner + 32))
@@ -1634,7 +1642,7 @@ static int CheckSplitIndexLSNs(const struct NTFSLogImage *image, struct LogLSNSc
             return 0;
         base_ref = reference;
     }
-    if (!(NTFSGet16(base + 22) & NTFS_RECORD_DIRECTORY))
+    if (HasFilenameIndexName(attr, bytes) && !(NTFSGet16(base + 22) & NTFS_RECORD_DIRECTORY))
         return 0;
     for (pos = first; (size = AttributeSize(base + pos, used - pos)) != 0; pos += size) {
         const uint8_t *candidate = base + pos;
@@ -1648,7 +1656,10 @@ static int CheckSplitIndexLSNs(const struct NTFSLogImage *image, struct LogLSNSc
     }
     if (!list || used - pos < 4 || NTFSGet32(base + pos) != UINT32_MAX)
         return 0;
-    const struct IndexListSource source = { base_ref, base, list, first, used, list_bytes };
+    const struct IndexListSource source = {
+        .reference = base_ref, .base = base, .list = list, .name = name,
+        .first = first, .used = used, .list_bytes = list_bytes, .name_units = attr[9]
+    };
 
     return VisitIndexList(image, &source, &scan->stream, 0, 0, ScanListedIndexExtent, &split) &&
         split.layout.next_vcn && split.layout.next_vcn == split.layout.clusters && !split.filled;
@@ -1710,7 +1721,10 @@ int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *image, uint64_t refere
         return 0;
     if (list) {
         struct IndexBlockProof context = { image, &block, proof };
-        struct IndexListSource source = { reference, record, list, first, used, list_bytes };
+        const struct IndexListSource source = {
+            .reference = reference, .base = record, .list = list, .name = FilenameIndexName,
+            .first = first, .used = used, .list_bytes = list_bytes, .name_units = sizeof(FilenameIndexName) / 2
+        };
 
         ok = VisitIndexList(image, &source, runs, 0, 1, CheckListedIndexExtent, &context);
     } else
@@ -1997,7 +2011,10 @@ static int WalkDirectoryIndex(const struct NTFSLogImage *image, uint64_t referen
     if (used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
         return 0;
     if (list) {
-        struct IndexListSource source = { reference, record, list, first, used, list_bytes };
+        const struct IndexListSource source = {
+            .reference = reference, .base = record, .list = list, .name = FilenameIndexName,
+            .first = first, .used = used, .list_bytes = list_bytes, .name_units = sizeof(FilenameIndexName) / 2
+        };
 
         return WalkListedDirectoryIndex(image, &source, visit, context, check_bitmap);
     }
