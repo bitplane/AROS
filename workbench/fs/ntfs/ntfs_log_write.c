@@ -1206,10 +1206,13 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
     }
 
     writer->capacity = count;
+    /* The offline staging command publishes the same pending restart,
+     * but omits the closing checkpoint. It belongs to generic replay. */
     if (BuildResidentWrites(writer, work->pending, work->scratch, source->size,
                             sequence - 2 * step, changes, count,
                             work->bitmap.sectors_per_cluster ? &work->bitmap : NULL) &&
-        writer->count == count && VerifyResidentImages(image, work, changes, count))
+        writer->count == count && NTFSGet64(work->logged + 8) == writer->clean_lsn &&
+        VerifyResidentImages(image, work, changes, count))
         ok = count;
 done:
     free(edit);
