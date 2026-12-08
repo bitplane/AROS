@@ -19,7 +19,8 @@ struct NTFSLogPatch {
 enum NTFSLogPatchShape {
     NTFS_LOG_PATCH_UNSAFE,
     NTFS_LOG_PATCH_FIXED,
-    NTFS_LOG_PATCH_RESIDENT_TAIL
+    NTFS_LOG_PATCH_RESIDENT_TAIL,
+    NTFS_LOG_PATCH_ALLOCATION
 };
 
 enum NTFSLogPatchShape NTFSLogFilePatchShape(const uint8_t *, unsigned, const struct NTFSLogPatch *);

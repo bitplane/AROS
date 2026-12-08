@@ -1632,8 +1632,9 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
         if (homes[i].at % NTFS_LOG_SECTOR_BYTES || !NTFSLogImageRange(image, homes[i].at, NTFS_LOG_SECTOR_BYTES))
             return 0;
 
-    /* Leave the Windows journal pending through all home writes. Each
-     * sector can be replayed again until the writes have been flushed. */
+    /* Leave the Windows journal pending through all home writes. A
+     * FILE sector and its bitmap sector can reach disk in either order.
+     * Both can be replayed until every home write has been flushed. */
     if (!NTFSLogImageFlush(image))
         return -1;
     for (i = 0; i < count; ++i)
@@ -2858,6 +2859,91 @@ static int CheckAllocationPrefix(const struct NTFSLogImage *image, const struct 
         left -= keep;
     }
     return 1;
+}
+
+/* Windows can extend EOF without initializing the new bytes. The
+ * allocation proof still needs a complete plain, non-sparse run list. */
+static int RecoveryAllocation(const struct NTFSLogImage *image, const uint8_t *record,
+                              struct DataStream *runs, struct NTFSNativeAllocation *plan)
+{
+    unsigned length, i;
+    const uint8_t *attr = AllocationData(record, &length);
+    uint64_t allocated, size;
+
+    if (!attr || !attr[8] || attr[34] || NTFSGet64(attr + 16) || !DecodeRuns(attr, length, image, runs))
+        return 0;
+    allocated = NTFSGet64(attr + 40);
+    size = NTFSGet64(attr + 48);
+    if (allocated != (NTFSGet64(attr + 24) + 1) * image->geometry.cluster_bytes ||
+        NTFSGet64(attr + 56) > size || size > allocated)
+        return 0;
+    for (i = 0; i < runs->count; ++i)
+        if (!AppendAllocationRun(plan, runs->runs[i].lcn, runs->runs[i].clusters,
+                                 image->geometry.cluster_bytes * 8))
+            return 0;
+    return 1;
+}
+
+struct ReplayBitmap {
+    const struct NTFSLogImage *image;
+    const struct DataStream *stream;
+    uint64_t reference;
+    NTFSLogBitmapProof logged;
+    const void *context;
+};
+
+static int CheckReplayAllocationTail(const struct ReplayBitmap *bitmap,
+                                     const struct NTFSNativeAllocation *plan, uint64_t keep, int allocated)
+{
+    unsigned i;
+
+    for (i = 0; i < plan->count; ++i) {
+        const struct NTFSNativeDataRun *run = &plan->runs[i];
+        struct NTFSNativeBitmap change;
+        uint64_t lcn, clusters;
+
+        if (keep >= run->clusters) {
+            keep -= run->clusters;
+            continue;
+        }
+        lcn = run->lcn + keep;
+        clusters = run->clusters - keep;
+        if (!VolumeBitmapRange(bitmap->image, bitmap->stream, bitmap->reference, lcn, clusters, allocated, &change) ||
+            !bitmap->logged(bitmap->context, change.at, change.bit, change.count) ||
+            AllocationBits(bitmap->image, bitmap->stream, lcn, clusters, allocated) != 1)
+            return 0;
+        keep = 0;
+    }
+    return 1;
+}
+
+/* Validate the two mappings and their retained prefix. On-disk changes
+ * to allocation require matching bitmap operations in the Windows log. */
+int NTFSLogImageCheckAllocationReplay(const struct NTFSLogImage *updated, uint64_t vbo, const uint8_t *before,
+                                      NTFSLogBitmapProof logged, const void *context)
+{
+    struct NTFSNativeAllocation old = {0}, next = {0};
+    struct DataStream *stream = malloc(sizeof(*stream));
+    struct ReplayBitmap bitmap = { .image = updated, .stream = stream, .logged = logged, .context = context };
+    uint8_t after[FILE_RECORD_BYTES];
+    uint64_t keep;
+    int ok = 0;
+
+    if (!stream)
+        return 0;
+    if (ReadStream(updated, &updated->mft, vbo, after, sizeof(after)) &&
+        NTFSDecodeRecord(after, sizeof(after), "FILE") == NTFS_RECORD_OK &&
+        RecoveryAllocation(updated, before, stream, &old) &&
+        RecoveryAllocation(updated, after, stream, &next) &&
+        LoadVolumeBitmap(updated, stream, &bitmap.reference) &&
+        CheckAllocationRuns(updated, stream, &old) && CheckAllocationRuns(updated, stream, &next)) {
+        keep = old.clusters < next.clusters ? old.clusters : next.clusters;
+        ok = CheckAllocationPrefix(updated, stream, &old, &next) &&
+            CheckReplayAllocationTail(&bitmap, &old, keep, 0) &&
+            CheckReplayAllocationTail(&bitmap, &next, keep, 1);
+    }
+    free(stream);
+    return ok;
 }
 
 static int ChangeAllocationTail(const struct NTFSLogImage *image, const struct DataStream *bitmap,

@@ -349,8 +349,8 @@ static int ChangesOnly(const uint8_t *value, unsigned offset, const struct NTFSL
     return 1;
 }
 
-static int FixedDataSizes(const uint8_t *attr, unsigned at, unsigned length,
-                          const struct NTFSLogPatch *patch)
+static enum NTFSLogPatchShape DataSizeShape(const uint8_t *attr, unsigned at, unsigned length,
+                                            const struct NTFSLogPatch *patch)
 {
     unsigned mapping = NTFSGet16(attr + 32);
     unsigned within = (at + 40) % NTFS_LOG_SECTOR_BYTES;
@@ -358,15 +358,33 @@ static int FixedDataSizes(const uint8_t *attr, unsigned at, unsigned length,
     uint64_t initialized, size;
 
     if (patch->attribute_offset || patch->bytes != 24)
-        return 0;
+        return NTFS_LOG_PATCH_UNSAFE;
     initialized = NTFSGet64(patch->data + 8);
     size = NTFSGet64(patch->data + 16);
-    /* An EOF change within the existing allocation has no mapping to
-     * restore. Keep all three lengths in one sector, away from the
-     * trailer words that are stored in the record's fixup array. */
-    return mapping >= 64 && mapping < length && !NTFSGet64(attr + 16) && NTFSGet64(patch->data) == allocated &&
-        initialized <= size && size <= allocated &&
-        within + 24 <= NTFS_LOG_SECTOR_BYTES - 2;
+    /* An EOF change within the existing allocation needs no run-list
+     * proof. Allocation changes must publish both fields in sector zero. */
+    if (mapping < 64 || mapping >= length || NTFSGet64(attr + 16) ||
+        initialized > size || size > NTFSGet64(patch->data) ||
+        within + 24 > NTFS_LOG_SECTOR_BYTES - 2)
+        return NTFS_LOG_PATCH_UNSAFE;
+    if (NTFSGet64(patch->data) == allocated)
+        return NTFS_LOG_PATCH_FIXED;
+    return at + 64 <= NTFS_LOG_SECTOR_BYTES - 2 ?
+        NTFS_LOG_PATCH_ALLOCATION : NTFS_LOG_PATCH_UNSAFE;
+}
+
+/* Both directions replace the whole mapping array. Keep its aligned
+ * attribute length so the offsets of every other attribute stay valid. */
+static int RepeatableMapping(const uint8_t *attr, unsigned at, unsigned length,
+                             const struct NTFSLogPatch *patch)
+{
+    unsigned mapping = NTFSGet16(attr + 32);
+
+    return !NTFSGet64(attr + 16) && mapping >= 64 && mapping < length &&
+        patch->attribute_offset == mapping && patch->bytes && patch->replaced &&
+        ((mapping + patch->bytes + 7u) & ~7u) == length &&
+        ((mapping + patch->replaced + 7u) & ~7u) == length &&
+        at + length <= NTFS_LOG_SECTOR_BYTES - 2;
 }
 
 /* If the complete resize fits before the first sector trailer, the
@@ -413,6 +431,16 @@ enum NTFSLogPatchShape NTFSLogFilePatchShape(const uint8_t *file, unsigned size,
         first > used || used > size ||
         !FindAttribute(file, first, used, patch->record_offset, &length) || !length)
         return NTFS_LOG_PATCH_UNSAFE;
+    attr = file + patch->record_offset;
+    if (patch->operation == NTFS_LOG_UPDATE_MAPPING || patch->operation == NTFS_LOG_UPDATE_SIZES) {
+        if (flags != 1 || !attr[8] || attr[9] || NTFSGet16(attr + 12) || NTFSGet32(attr) != ATTRIBUTE_DATA)
+            return NTFS_LOG_PATCH_UNSAFE;
+        if (patch->operation == NTFS_LOG_UPDATE_MAPPING)
+            return RepeatableMapping(attr, patch->record_offset, length, patch) ?
+                NTFS_LOG_PATCH_ALLOCATION : NTFS_LOG_PATCH_UNSAFE;
+        return patch->bytes == patch->replaced ? DataSizeShape(attr, patch->record_offset, length, patch) :
+            NTFS_LOG_PATCH_UNSAFE;
+    }
     if (patch->bytes != patch->replaced)
         return patch->operation == NTFS_LOG_UPDATE_RESIDENT &&
             RepeatableResidentTail(file, used, patch->record_offset, length, patch) ?
@@ -422,13 +450,8 @@ enum NTFSLogPatchShape NTFSLogFilePatchShape(const uint8_t *file, unsigned size,
     if (patch->operation == NTFS_LOG_UPDATE_ROOT_NAME)
         return flags == 3 && FixedRootName(file, patch->record_offset, length, patch) ?
             NTFS_LOG_PATCH_FIXED : NTFS_LOG_PATCH_UNSAFE;
-    attr = file + patch->record_offset;
     if (attr[9] || NTFSGet16(attr + 12))
         return NTFS_LOG_PATCH_UNSAFE;
-    if (patch->operation == NTFS_LOG_UPDATE_SIZES)
-        return flags == 1 && attr[8] && NTFSGet32(attr) == ATTRIBUTE_DATA &&
-            FixedDataSizes(attr, patch->record_offset, length, patch) ?
-            NTFS_LOG_PATCH_FIXED : NTFS_LOG_PATCH_UNSAFE;
     if (patch->operation != NTFS_LOG_UPDATE_RESIDENT || attr[8])
         return NTFS_LOG_PATCH_UNSAFE;
     value = NTFSGet16(attr + 20);

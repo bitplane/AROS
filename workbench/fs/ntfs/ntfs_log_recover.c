@@ -13,6 +13,7 @@
 
 #define RECOVERY_FILE_BYTES 1024u
 #define FIRST_USER_FILE_RECORD 24u
+#define VOLUME_BITMAP_RECORD 6u
 
 enum Kind { RAW, FILE_RECORD, INDEX_RECORD };
 
@@ -26,6 +27,7 @@ struct Block {
     int changed;
     enum NTFSLogPatchShape replay_shape;
     uint64_t first_patch_lsn;
+    uint8_t *bitmap_logged;
     uint8_t data[];
 };
 
@@ -52,11 +54,9 @@ static const char *BlockMagic(enum Kind kind)
     return kind == FILE_RECORD ? "FILE" : "INDX";
 }
 
-static struct Block *LoadBlock(struct NTFSLogReplay *replay, uint64_t at, uint64_t vbo,
-                               uint32_t bytes, enum Kind kind, const struct NTFSLogTarget *target)
+static unsigned FindBlock(const struct NTFSLogReplay *replay, uint64_t at)
 {
     unsigned high = replay->blocks_count, low = 0;
-    struct Block *block;
 
     while (low < high) {
         unsigned mid = low + (high - low) / 2;
@@ -66,6 +66,15 @@ static struct Block *LoadBlock(struct NTFSLogReplay *replay, uint64_t at, uint64
         else
             high = mid;
     }
+    return low;
+}
+
+static struct Block *LoadBlock(struct NTFSLogReplay *replay, uint64_t at, uint64_t vbo,
+                               uint32_t bytes, enum Kind kind, const struct NTFSLogTarget *target)
+{
+    unsigned low = FindBlock(replay, at);
+    struct Block *block;
+
     if (low < replay->blocks_count && replay->blocks[low]->at == at) {
         block = replay->blocks[low];
         return block->bytes == bytes && block->kind == kind && block->vbo == vbo &&
@@ -186,6 +195,12 @@ static int PatchRaw(struct NTFSLogReplay *replay, const uint8_t *lcns, unsigned 
         if (bitmap) {
             uint64_t over = (start + part - at) * 8;
 
+            if (repeatable && replay->try_in_place && !block->bitmap_logged &&
+                (target->file & UINT64_C(0xffffffffffff)) == VOLUME_BITMAP_RECORD && target->attribute == 0x80) {
+                block->bitmap_logged = calloc(1, block->bytes);
+                if (!block->bitmap_logged)
+                    replay->try_in_place = 0;
+            }
             if (over > bits_end)
                 over = bits_end;
             while (first < over) {
@@ -196,6 +211,8 @@ static int PatchRaw(struct NTFSLogReplay *replay, const uint8_t *lcns, unsigned 
                     block->data[where] |= 1u << bit;
                 else
                     block->data[where] &= ~(1u << bit);
+                if (repeatable && block->bitmap_logged)
+                    block->bitmap_logged[where] |= 1u << bit;
                 ++first;
             }
         } else {
@@ -256,6 +273,8 @@ static void CheckRepeatablePatch(struct Block *block, const struct NTFSLogRecord
         shape = NTFS_LOG_PATCH_UNSAFE;
     if (!block->first_patch_lsn)
         block->first_patch_lsn = record->lsn;
+    if (shape == NTFS_LOG_PATCH_FIXED && block->replay_shape == NTFS_LOG_PATCH_ALLOCATION)
+        shape = NTFS_LOG_PATCH_ALLOCATION;
     block->replay_shape = shape;
 }
 
@@ -479,8 +498,10 @@ void NTFSFreeLogRecovery(struct NTFSLogReplay *replay)
 
     if (!replay)
         return;
-    for (i = 0; i < replay->blocks_count; ++i)
+    for (i = 0; i < replay->blocks_count; ++i) {
+        free(replay->blocks[i]->bitmap_logged);
         free(replay->blocks[i]);
+    }
     free(replay->blocks);
     free(replay);
 }
@@ -520,6 +541,33 @@ static int CheckIndexHome(const struct NTFSLogImage *image, const struct Block *
     return *updated && NTFSLogImageOwnsIndexBlock(*updated, block->target.file, block->vbo, block->at, block->bytes);
 }
 
+static int BitmapRangeLogged(const void *context, uint64_t physical, unsigned bit, unsigned count)
+{
+    const struct NTFSLogReplay *replay = context;
+    unsigned i = FindBlock(replay, physical);
+    const struct Block *block;
+
+    if (i == replay->blocks_count)
+        return 0;
+    block = replay->blocks[i];
+    if (block->at != physical || !block->bitmap_logged || !block->changed ||
+        bit > block->bytes * 8 || count > block->bytes * 8 - bit)
+        return 0;
+    for (i = bit; i < bit + count; ++i)
+        if (!(block->bitmap_logged[i / 8] & (1u << (i % 8))))
+            return 0;
+    return 1;
+}
+
+static int CheckAllocationHome(const struct NTFSLogReplay *replay, const struct Block *block,
+                               const uint8_t *disk, const struct NTFSImageIO *overlay,
+                               struct NTFSLogImage **updated)
+{
+    if (!*updated)
+        *updated = NTFSOpenLogImage(overlay);
+    return *updated && NTFSLogImageCheckAllocationReplay(*updated, block->vbo, disk, BitmapRangeLogged, replay);
+}
+
 static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct NTFSLogReplay *replay,
                                  const struct NTFSImageIO *overlay, struct NTFSLogImage **updated,
                                  struct NTFSLogHomeSector **homes, unsigned *count)
@@ -543,6 +591,9 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
             if (NTFSGet16(disk + 4) != tag ||
                 NTFSDecodeRecord(disk, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK)
                 return 0;
+            if (block->replay_shape == NTFS_LOG_PATCH_ALLOCATION &&
+                !CheckAllocationHome(replay, block, disk, overlay, updated))
+                return 0;
             original_lsn = NTFSGet64(disk + 8);
             original_tag = NTFSGet16(disk + tag);
             SetHomeProtection(disk, block->bytes, tag, NTFSGet16(block->data + tag), NTFSGet64(block->data + 8));
@@ -561,7 +612,8 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
              * cut. The overlay still has the same logical contents. */
             SetHomeProtection(disk, block->bytes, tag, original_tag, original_lsn);
             SetHomeProtection(block->data, block->bytes, tag, original_tag, original_lsn);
-            if (block->replay_shape == NTFS_LOG_PATCH_RESIDENT_TAIL &&
+            if ((block->replay_shape == NTFS_LOG_PATCH_RESIDENT_TAIL ||
+                 block->replay_shape == NTFS_LOG_PATCH_ALLOCATION) &&
                 memcmp(disk + NTFS_LOG_SECTOR_BYTES, block->data + NTFS_LOG_SECTOR_BYTES,
                        block->bytes - NTFS_LOG_SECTOR_BYTES))
                 return 0;
@@ -773,6 +825,8 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
         for (i = 0; i < replay->blocks_count; ++i) {
             struct Block *block = replay->blocks[i];
 
+            free(block->bitmap_logged);
+            block->bitmap_logged = NULL;
             if (block->changed)
                 replay->blocks[kept++] = block;
             else

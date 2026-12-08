@@ -74,6 +74,9 @@ int NTFSLogImageCheckRecovery(const struct NTFSLogImage *);
 int NTFSLogImageCheckMount(const struct NTFSLogImage *);
 int NTFSLogImageCheckWritableMount(const struct NTFSLogImage *, const uint8_t *);
 int NTFSLogImageCheckMountRecord(const uint8_t *, uint64_t);
+typedef int (*NTFSLogBitmapProof)(const void *, uint64_t, unsigned, unsigned);
+int NTFSLogImageCheckAllocationReplay(const struct NTFSLogImage *, uint64_t, const uint8_t *,
+                                      NTFSLogBitmapProof, const void *);
 struct NTFSLogReplay *NTFSPrepareLogRecovery(const struct NTFSImageIO *, unsigned, int *hibernated);
 struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *, enum NTFSMountReplayStatus *);
 void NTFSFreeLogRecovery(struct NTFSLogReplay *);
