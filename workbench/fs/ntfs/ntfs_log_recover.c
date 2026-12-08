@@ -1017,12 +1017,13 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
 {
     /* Bound reads and peak scratch memory separately from the overlay.
      * Offline recovery retains its larger limits. */
-    static const struct NTFSLogLimits limits = {
+    const struct NTFSLogLimits limits = {
         .record_bytes = 128u * 1024,
         .record_reads = 32768,
         .transactions = 256,
         .dirty_clusters = 16384,
-        .undo_records = 8192
+        .undo_records = 8192,
+        .compensation_records = io->write && io->flush ? 8192 : 0
     };
     struct MountReads reads = { .io = io, .bytes_left = 32u * 1024 * 1024, .calls_left = 8192 };
     struct NTFSImageIO bounded = {

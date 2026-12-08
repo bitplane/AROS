@@ -14,6 +14,7 @@ struct NTFSLogLimits {
     uint32_t transactions;
     uint32_t dirty_clusters;
     uint32_t undo_records;
+    uint32_t compensation_records;
 };
 struct NTFSLogRecord {
     uint64_t lsn;
