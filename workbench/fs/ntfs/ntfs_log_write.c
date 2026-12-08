@@ -875,6 +875,115 @@ static int PublishLogSectors(const struct NTFSLogImage *image, const uint8_t *se
     return WriteLogSector(image, 1, sector) && WriteLogSector(image, 0, sector) && NTFSLogImageFlush(image);
 }
 
+struct ClosedRestartPair {
+    const uint8_t *page;
+    uint64_t lsn;
+    unsigned peer;
+    uint16_t peer_tag;
+    int pending_peer;
+};
+
+/* All restart fields, including the LSN, must already agree.
+ * Canonicalizing the update sequence tag can leave a sector mix. */
+static int MatchesRestartTags(const uint8_t *closed, const uint8_t *peer)
+{
+    const unsigned usa = NTFSGet16(closed + 4);
+    const unsigned trailer = NTFS_LOG_SECTOR_BYTES - 2;
+    const uint16_t tag = NTFSGet16(closed + usa);
+    uint16_t previous = NTFSGet16(peer + usa);
+    int have_previous = previous != tag;
+    unsigned at;
+
+    if (memcmp(closed, peer, usa) ||
+        memcmp(closed + usa + 2, peer + usa + 2, trailer - usa - 2) ||
+        NTFSGet16(peer + trailer) != previous)
+        return 0;
+    for (at = NTFS_LOG_SECTOR_BYTES; at < NTFS_WRITE_LOG_PAGE; at += NTFS_LOG_SECTOR_BYTES) {
+        uint16_t actual = NTFSGet16(peer + at + trailer);
+
+        if (memcmp(closed + at, peer + at, trailer))
+            return 0;
+        if (actual == tag)
+            continue;
+        if (!have_previous) {
+            have_previous = 1;
+            previous = actual;
+        } else if (actual != previous) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int MatchesPendingPeer(const uint8_t *closed, const uint8_t *peer, uint64_t size,
+                              const struct NTFSLogRestart *restart, uint8_t *scratch, uint8_t *encoded)
+{
+    unsigned usa = NTFSGet16(closed + 4);
+
+    if (NTFSGet16(peer + 4) != usa)
+        return 0;
+    memcpy(scratch, peer, NTFS_WRITE_LOG_PAGE);
+    if (!NTFSCloseLogRestartPage(scratch, encoded, NTFS_WRITE_LOG_PAGE, size,
+                                 restart->lsn, restart->last_record_bytes))
+        return 0;
+    RetagPage(encoded, NTFS_WRITE_LOG_PAGE, NTFSGet16(closed + usa));
+    if (memcmp(closed, encoded, NTFS_WRITE_LOG_PAGE))
+        return 0;
+    /* Windows recovery published its closure in the first sector. The
+     * pending peer must already have the other sectors of that page. */
+    RetagPage(encoded, NTFS_WRITE_LOG_PAGE, NTFSGet16(peer + usa));
+    return !memcmp(encoded + NTFS_LOG_SECTOR_BYTES, peer + NTFS_LOG_SECTOR_BYTES,
+                   NTFS_WRITE_LOG_PAGE - NTFS_LOG_SECTOR_BYTES);
+}
+
+static int PlanClosedRestartPair(const struct NTFSLogSource *source, const uint8_t *primary, const uint8_t *secondary,
+                                 uint8_t *scratch, uint8_t *encoded, struct ClosedRestartPair *plan)
+{
+    const uint8_t *pages[] = {primary, secondary};
+    unsigned copy;
+
+    for (copy = 0; copy < 2; ++copy) {
+        const uint8_t *closed = pages[copy];
+        const uint8_t *peer = pages[copy ^ 1u];
+        struct NTFSLogRestart restart = {0};
+        int pending;
+
+        memcpy(scratch, closed, NTFS_WRITE_LOG_PAGE);
+        if (NTFSDecodeLogRestart(scratch, NTFS_WRITE_LOG_PAGE, source->size, &restart) != 1 ||
+            !IsClosedNativeRestart(&restart, source->size) || !PreparationArea(closed) ||
+            memcmp(closed + LOG_PREPARE_OFFSET, (const uint8_t [LOG_PREPARE_BYTES]){0}, LOG_PREPARE_BYTES))
+            continue;
+        pending = !MatchesRestartTags(closed, peer);
+        if (pending && !MatchesPendingPeer(closed, peer, source->size, &restart, scratch, encoded))
+            continue;
+        if (!CheckLogBody(source, &restart, restart.lsn, 0, 0))
+            return 0;
+        *plan = (struct ClosedRestartPair){ .page = closed, .lsn = restart.lsn, .peer = copy ^ 1u,
+            .peer_tag = NTFSGet16(peer + NTFSGet16(closed + 4)), .pending_peer = pending };
+        return 1;
+    }
+    return 0;
+}
+
+static int PublishClosedRestartPair(const struct NTFSLogImage *image, const struct ClosedRestartPair *plan)
+{
+    if (plan->pending_peer) {
+        uint8_t sector[NTFS_LOG_SECTOR_BYTES];
+        const unsigned usa = NTFSGet16(plan->page + 4);
+        const uint16_t tag = NTFSGet16(plan->page + usa);
+
+        /* Close the pending peer with its own tag first. If the later
+         * tag normalization tears, either sector layout is now closed. */
+        memcpy(sector, plan->page, sizeof(sector));
+        RetagPage(sector, sizeof(sector), plan->peer_tag);
+        if (!WriteLogSector(image, plan->peer, sector) || !NTFSLogImageFlush(image))
+            return 0;
+        if (plan->peer_tag == tag)
+            return 1;
+    }
+    return NTFSLogImagePublishRestart(image, plan->peer, plan->page);
+}
+
 /* The earlier body check proved each slot erased or carrying one tag
  * across all sectors, so the first trailer supplies the old tag. Include
  * inactive home slots as well as the tail copies and the anchor. */
@@ -985,7 +1094,8 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
     };
     const uint32_t scratch_bytes = 2 * NTFS_WRITE_LOG_PAGE;
     struct BitmapWrite *bitmap_writes = NULL;
-    uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL, *previous, *page;
+    struct ClosedRestartPair repaired = {0};
+    uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL, *restart_copy = NULL, *previous, *page;
     uint64_t floor, log_lsn, empty, step, sectors[NTFS_NATIVE_RECORDS];
     unsigned i, old_tag, restart_bytes, shortened = 0, bitmap_count = 0, preceding;
     int ok = 0;
@@ -1015,11 +1125,24 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
 
     /* Establish a durable, closed baseline on a wholly erased log
      * before staging the first transaction. Existing logs keep their history. */
-    if (!source->read(source->context, 0, scratch, scratch_bytes) ||
-        memcmp(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE))
+    if (!source->read(source->context, 0, scratch, scratch_bytes))
         goto done;
     memcpy(header, scratch, sizeof(header));
-    if (ErasedBytes(scratch, NTFS_WRITE_LOG_PAGE)) {
+    if (memcmp(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE)) {
+        if (!NTFSLogImageNativePlacement(image) ||
+            !PlanClosedRestartPair(source, scratch, scratch + NTFS_WRITE_LOG_PAGE, previous, page, &repaired) ||
+            NTFSLogImageCheckWritableMount(image, NULL) != 1 || !NTFSLogImageWriteLSN(image, &floor))
+            goto done;
+        log_lsn = repaired.lsn;
+        restart_copy = malloc(NTFS_WRITE_LOG_PAGE);
+        if (!restart_copy)
+            goto done;
+        /* The log builder reuses the original restart read buffers. */
+        memcpy(restart_copy, repaired.page, NTFS_WRITE_LOG_PAGE);
+        repaired.page = restart_copy;
+        memcpy(header, restart_copy, sizeof(header));
+        memset(page, 0, NTFS_WRITE_LOG_PAGE);
+    } else if (ErasedBytes(scratch, NTFS_WRITE_LOG_PAGE)) {
         uint8_t *clean = scratch + NTFS_WRITE_LOG_PAGE;
 
         if (!NTFSLogImageNativePlacement(image) || NTFSLogImageCheckWritableMount(image, NULL) != 1 ||
@@ -1028,13 +1151,11 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
             goto done;
         log_lsn = 0;
         memcpy(header, clean, sizeof(header));
-        old_tag = NTFSGet16(header + NTFSGet16(header + 4));
-    } else {
-        if (!CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 1) ||
-            !NTFSLogImageWriteLSN(image, &floor))
-            goto done;
-        old_tag = NTFSGet16(header + NTFSGet16(header + 4));
+    } else if (!CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 1) ||
+               !NTFSLogImageWriteLSN(image, &floor)) {
+        goto done;
     }
+    old_tag = NTFSGet16(header + NTFSGet16(header + 4));
     step = UINT64_C(1) << LogOffsetBits(source->size);
     empty = (floor > log_lsn ? floor : log_lsn) & ~(step - 1);
     writer.page.update_tag = NextLogPageTag(source, previous, count, preceding);
@@ -1054,7 +1175,8 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
     NTFSPut16(scratch + NTFSGet16(scratch + 4), old_tag);
     if (NTFSEncodeRecord(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK ||
         !NTFSLogImageNativePlacement(image) ||
-        (allocation && !WriteAllocationData(image, allocation)) || !PublishLogSectors(image, header) ||
+        (allocation && !WriteAllocationData(image, allocation)) ||
+        (repaired.page && !PublishClosedRestartPair(image, &repaired)) || !PublishLogSectors(image, header) ||
         !NTFSLogImageWriteLog(image, scratch + NTFS_WRITE_LOG_PAGE, page, writer.count, previous, preceding, 0))
         goto done;
 
@@ -1072,6 +1194,7 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
         (!bitmap_count || WriteBitmaps(image, bitmap_writes, bitmap_count)) &&
         NTFSLogImageFlush(image) && NTFSLogImagePublishRestarts(image, scratch);
 done:
+    free(restart_copy);
     free(bitmap_writes);
     free(scratch);
     return ok;
@@ -1991,6 +2114,17 @@ done:
         (ReadPreparation(work->restarts[0], work->scratch, source->size, &restart[0]) ||
          ReadPreparation(work->restarts[1], work->scratch, source->size, &restart[1])))
         result = NTFS_RESIDENT_RECOVERY_REJECTED;
+    /* Finish an already-proven Windows close only after the native
+     * replay checks have had a chance to handle their own transactions. */
+    if (result == NTFS_RESIDENT_RECOVERY_NONE && work && !work->log_read_failed &&
+        memcmp(work->restarts[0], work->restarts[1], NTFS_WRITE_LOG_PAGE)) {
+        struct ClosedRestartPair repaired;
+
+        if (PlanClosedRestartPair(source, work->restarts[0], work->restarts[1], work->scratch, work->clean, &repaired) &&
+            NTFSLogImageCheckWritableMount(image, NULL) == 1)
+            result = PublishClosedRestartPair(image, &repaired) ?
+                NTFS_RESIDENT_RECOVERY_COMPLETE : NTFS_RESIDENT_RECOVERY_IO_ERROR;
+    }
     free(bitmap_writes);
     free(work);
     NTFSCloseLogImage(image);
