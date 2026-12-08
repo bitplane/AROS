@@ -2185,8 +2185,8 @@ static int DescribeRecordBitmap(const struct NTFSLogImage *image, uint64_t id, s
                     !OverlapsStream(image, &image->mft, physical, cluster)) {
                     *bitmap = (struct NTFSNativeBitmap){
                         .reference = reference, .vcn = vcn, .lcn = lcn,
-                        .at = physical + ((bit / 8) & ~(BOOT_SECTOR_BYTES - 1u)),
-                        .bit = bit, .sectors_per_cluster = cluster / BOOT_SECTOR_BYTES
+                        .at = physical, .bit = bit, .count = 1, .type = ATTRIBUTE_BITMAP,
+                        .sectors_per_cluster = cluster / BOOT_SECTOR_BYTES
                     };
                     ok = 1;
                 }
@@ -2199,7 +2199,321 @@ static int DescribeRecordBitmap(const struct NTFSLogImage *image, uint64_t id, s
     return ok;
 }
 
-static int ResidentFileCanBeDeleted(const uint8_t *record, int directory)
+static const uint8_t *AllocationData(const uint8_t *record, unsigned *bytes)
+{
+    const uint8_t *data = NULL;
+    unsigned first, used, pos, len;
+    int info = 0;
+
+    if (!FileBounds(record, &first, &used) || NTFSGet16(record + 22) != NTFS_RECORD_IN_USE ||
+        NTFSGet16(record + 18) != 1 || NTFSGet64(record + 32))
+        return NULL;
+    for (pos = first; (len = AttributeSize(record + pos, used - pos)) != 0; pos += len) {
+        const uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr);
+
+        if (type == ATTRIBUTE_LIST || type == 0xc0)
+            return NULL;
+        if (type == 0x10) {
+            unsigned n;
+            const uint8_t *value = ResidentValue(attr, len, &n);
+
+            if (info || !value || n < 36 || (NTFSGet32(value + 32) & 0x7ce45u))
+                return NULL;
+            info = 1;
+        }
+        if (type != ATTRIBUTE_DATA || attr[9])
+            continue;
+        if (data || NTFSGet16(attr + 12))
+            return NULL;
+        data = attr;
+        *bytes = len;
+    }
+    return info && used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX ? data : NULL;
+}
+
+static int DescribeAllocation(const struct NTFSLogImage *image, const uint8_t *record,
+                              struct NTFSNativeAllocation *plan, unsigned *attr_at, unsigned *attr_bytes)
+{
+    const uint8_t *attr = AllocationData(record, attr_bytes), *value;
+    struct DataStream *runs;
+    unsigned bytes, i;
+    int ok;
+
+    if (!attr)
+        return 0;
+    *attr_at = attr - record;
+    if (!attr[8]) {
+        value = ResidentValue(attr, *attr_bytes, &bytes);
+        if (!value)
+            return 0;
+        plan->old_size = bytes;
+        plan->resident_offset = value - record;
+        return 1;
+    }
+    runs = malloc(sizeof(*runs));
+    if (!runs)
+        return 0;
+    ok = DecodeStream(attr, *attr_bytes, image, runs);
+    if (ok) {
+        plan->old_size = runs->size;
+        plan->lcn = runs->runs[0].lcn;
+        for (i = 0; i < runs->count; ++i) {
+            if (runs->runs[i].lcn != plan->lcn + plan->old_clusters) {
+                ok = 0;
+                break;
+            }
+            plan->old_clusters += runs->runs[i].clusters;
+        }
+    }
+    free(runs);
+    return ok;
+}
+
+/* The current native transaction can change one cluster of the volume
+ * bitmap. Keeping a new run in one such window also keeps it releasable. */
+static int AllocationRange(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                            uint64_t lcn, uint64_t count)
+{
+    const uint64_t cluster = image->geometry.cluster_bytes;
+
+    return lcn && lcn < image->geometry.clusters && count && count <= cluster * 8 &&
+        count <= image->geometry.clusters - lcn &&
+        lcn % (cluster * 8) + count <= cluster * 8 &&
+        NTFSLogImageRange(image, lcn * cluster, count * cluster) &&
+        !OverlapsStream(image, &image->mft, lcn * cluster, count * cluster) &&
+        !OverlapsStream(image, bitmap, lcn * cluster, count * cluster);
+}
+
+static int LoadVolumeBitmap(const struct NTFSLogImage *image, struct DataStream *bitmap, uint64_t *reference)
+{
+    uint8_t raw[FILE_RECORD_BYTES];
+    uint32_t cluster = image->geometry.cluster_bytes;
+
+    if (!ReadStream(image, &image->mft, BITMAP_FILE_RECORD * FILE_RECORD_BYTES, raw, sizeof(raw)) ||
+        !FindData(raw, image, bitmap) || (image->geometry.clusters + 7) / 8 > bitmap->size)
+        return 0;
+    *reference = BITMAP_FILE_RECORD | (uint64_t)NTFSGet16(raw + 16) << 48;
+    bitmap->size = (bitmap->size + cluster - 1) & ~(uint64_t)(cluster - 1);
+    return 1;
+}
+
+static int VolumeBitmapRange(const struct NTFSLogImage *image, const struct DataStream *bitmap, uint64_t ref,
+                              uint64_t lcn, uint64_t count, int allocate, struct NTFSNativeBitmap *change)
+{
+    const uint64_t cluster = image->geometry.cluster_bytes, vcn = lcn / (cluster * 8);
+    uint64_t run_offset = vcn;
+    unsigned i;
+
+    if (!AllocationRange(image, bitmap, lcn, count))
+        return 0;
+    for (i = 0; i < bitmap->count; ++i) {
+        const struct DataRun *run = &bitmap->runs[i];
+
+        if (run_offset < run->clusters) {
+            uint64_t physical = (run->lcn + run_offset) * cluster;
+
+            if (!NTFSLogImageRange(image, physical, cluster) ||
+                OverlapsStream(image, &image->mft, physical, cluster))
+                return 0;
+            *change = (struct NTFSNativeBitmap){
+                .reference = ref, .vcn = vcn, .lcn = run->lcn + run_offset, .at = physical,
+                .bit = lcn % (cluster * 8), .count = count, .type = ATTRIBUTE_DATA,
+                .sectors_per_cluster = cluster / BOOT_SECTOR_BYTES, .allocate = allocate
+            };
+            return 1;
+        }
+        run_offset -= run->clusters;
+    }
+    return 0;
+}
+
+static int AllocatedPrefix(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                           uint64_t lcn, uint64_t clusters)
+{
+    uint8_t page[LOG_INDEX_BYTES];
+    unsigned cluster = image->geometry.cluster_bytes, first = lcn % (cluster * 8), i;
+
+    if (!clusters)
+        return 1;
+    if (!ReadStream(image, bitmap, lcn / (cluster * 8) * cluster, page, cluster))
+        return 0;
+    for (i = first; i < first + clusters; ++i)
+        if (!(page[i / 8] & (1u << (i % 8))))
+            return 0;
+    return 1;
+}
+
+static int ChooseAllocation(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                            uint64_t clusters, uint64_t *lcn)
+{
+    uint8_t page[LOG_INDEX_BYTES];
+    const unsigned cluster = image->geometry.cluster_bytes, bits = cluster * 8;
+    uint64_t base;
+
+    if (clusters > bits)
+        return 0;
+    for (base = 0; base < image->geometry.clusters; base += bits) {
+        unsigned j, free = 0;
+
+        if (!ReadStream(image, bitmap, base / 8, page, cluster))
+            return -1;
+        for (j = 0; j < bits && base + j < image->geometry.clusters; ++j) {
+            if (page[j / 8] & (1u << (j % 8)))
+                free = 0;
+            else if (++free >= clusters && AllocationRange(image, bitmap, base + j + 1 - clusters, clusters)) {
+                *lcn = base + j + 1 - clusters;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static unsigned PositiveRunWidth(uint64_t value)
+{
+    unsigned bytes = 1;
+
+    for (; value > 127u && bytes < 8; value >>= 8)
+        ++bytes;
+    return bytes;
+}
+
+static int ReplaceAllocationAttribute(uint8_t *record, unsigned at, unsigned old_bytes,
+                                      const struct NTFSNativeAllocation *plan, unsigned cluster)
+{
+    uint8_t *attr = record + at;
+    unsigned used = NTFSGet32(record + 24), len = 24, i, count_bytes = 0, lcn_bytes = 0;
+    uint16_t instance = NTFSGet16(attr + 14);
+
+    if (plan->clusters) {
+        count_bytes = PositiveRunWidth(plan->clusters);
+        lcn_bytes = PositiveRunWidth(plan->lcn);
+        len = (64 + 2 + count_bytes + lcn_bytes + 7u) & ~7u;
+    }
+    if (len > FILE_RECORD_BYTES - (used - old_bytes))
+        return 0;
+    memmove(attr + len, attr + old_bytes, used - at - old_bytes);
+    memset(attr, 0, len);
+    NTFSPut32(attr, ATTRIBUTE_DATA);
+    NTFSPut32(attr + 4, len);
+    NTFSPut16(attr + 14, instance);
+    NTFSPut32(record + 24, used - old_bytes + len);
+    if (len < old_bytes)
+        memset(record + used - old_bytes + len, 0, old_bytes - len);
+    if (!plan->clusters) {
+        NTFSPut16(attr + 20, 24);
+        return 1;
+    }
+    attr[8] = 1;
+    NTFSPut64(attr + 24, plan->clusters - 1);
+    NTFSPut16(attr + 32, 64);
+    NTFSPut64(attr + 40, plan->clusters * cluster);
+    NTFSPut64(attr + 48, plan->size);
+    NTFSPut64(attr + 56, plan->size);
+    attr[64] = count_bytes | (lcn_bytes << 4);
+    for (i = 0; i < count_bytes; ++i)
+        attr[65 + i] = plan->clusters >> (8 * i);
+    for (i = 0; i < lcn_bytes; ++i)
+        attr[65 + count_bytes + i] = plan->lcn >> (8 * i);
+    return 1;
+}
+
+int NTFSLogImageAllocationTarget(const struct NTFSLogImage *image, const uint8_t *before,
+                                  const uint8_t *after, uint64_t *size, uint64_t *lcn)
+{
+    struct NTFSNativeAllocation target = {0};
+    unsigned at, bytes;
+    const uint8_t *old = AllocationData(before, &bytes);
+
+    if (!old || !DescribeAllocation(image, after, &target, &at, &bytes) ||
+        (!old[8] && target.resident_offset))
+        return 0;
+    *size = target.old_size;
+    *lcn = target.lcn;
+    return 1;
+}
+
+enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                                uint64_t id, uint64_t size, uint64_t lcn, int replay,
+                                                struct NTFSNativeAllocation *plan)
+{
+    const uint64_t cluster = image->geometry.cluster_bytes;
+    uint8_t *file = edit->after[0], *parent = edit->after[1], *index, *key;
+    const uint8_t *name;
+    unsigned name_bytes, name_at, attr_at, attr_bytes;
+    uint64_t parent_ref, parent_id, reference, bitmap_ref, first, count;
+    struct DataStream *bitmap = NULL;
+    enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
+
+    *plan = (struct NTFSNativeAllocation){ .size = size };
+    if (size > INT64_MAX || !RenameableRecord(edit->before[0], id) ||
+        !(name = SingleFileName(edit->before[0], &name_bytes, &name_at)) || name[65] == 2 ||
+        !DescribeAllocation(image, edit->before[0], plan, &attr_at, &attr_bytes) ||
+        (plan->resident_offset && size <= plan->old_size))
+        return result;
+    parent_ref = NTFSGet64(name);
+    parent_id = parent_ref & NTFS_REFERENCE_RECORD;
+    if (!UserDirectoryNumber(parent_id) || parent_id == id)
+        return result;
+    reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
+    memcpy(file, edit->before[0], FILE_RECORD_BYTES);
+    memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
+    index = ResidentDirectoryIndex(parent, parent_ref);
+    if (!index || !(key = FindDirectoryKey(index, name, name_bytes, reference)))
+        return result;
+    plan->clusters = (size + cluster - 1) / cluster;
+    bitmap = malloc(sizeof(*bitmap));
+    if (!bitmap || !LoadVolumeBitmap(image, bitmap, &bitmap_ref))
+        goto done;
+    if (!plan->old_clusters) {
+        if (replay) {
+            plan->lcn = lcn;
+        } else {
+            int chosen = ChooseAllocation(image, bitmap, plan->clusters, &plan->lcn);
+
+            if (chosen <= 0) {
+                if (!chosen)
+                    result = NTFS_NATIVE_RESIZE_NO_SPACE;
+                goto done;
+            }
+        }
+    }
+    if ((plan->old_clusters && !AllocationRange(image, bitmap, plan->lcn, plan->old_clusters)) ||
+        (replay && size && lcn != plan->lcn))
+        goto done;
+    if (plan->clusters && !AllocationRange(image, bitmap, plan->lcn, plan->clusters)) {
+        if (!replay)
+            result = NTFS_NATIVE_RESIZE_NO_SPACE;
+        goto done;
+    }
+    first = plan->clusters < plan->old_clusters ? plan->clusters : plan->old_clusters;
+    count = plan->clusters + plan->old_clusters - 2 * first;
+    if (!AllocatedPrefix(image, bitmap, plan->lcn, first) ||
+        (count && !VolumeBitmapRange(image, bitmap, bitmap_ref, plan->lcn + first, count,
+                                     plan->clusters > plan->old_clusters, &plan->bitmap)))
+        goto done;
+
+    /* FILE_NAME sorts before DATA. Its value stays in place as the run
+     * list changes size, and the directory's duplicate gets both sizes. */
+    if (name_at >= attr_at || (unsigned)(name - edit->before[0]) + name_bytes > attr_at ||
+        !ReplaceAllocationAttribute(file, attr_at, attr_bytes, plan, cluster) ||
+        !DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
+        !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], parent_id))
+        goto done;
+    NTFSPut64(file + (name - edit->before[0]) + 40, plan->clusters * cluster);
+    NTFSPut64(file + (name - edit->before[0]) + 48, size);
+    NTFSPut64(key + 40, plan->clusters * cluster);
+    NTFSPut64(key + 48, size);
+    edit->changes[0].after_record = file;
+    edit->changes[1].after_record = parent;
+    result = NTFS_NATIVE_RESIZE_COMPLETE;
+done:
+    free(bitmap);
+    return result;
+}
+
+static int FileCanBeDeleted(const uint8_t *record, int directory, int *allocated)
 {
     unsigned first, used, pos, size;
 
@@ -2209,7 +2523,7 @@ static int ResidentFileCanBeDeleted(const uint8_t *record, int directory)
         const uint8_t *attr = record + pos;
         uint32_t type = NTFSGet32(attr);
 
-        if (attr[8] || NTFSGet16(attr + 12))
+        if (NTFSGet16(attr + 12) || (attr[8] && (directory || type != ATTRIBUTE_DATA || attr[9])))
             return 0;
         switch (type) {
         case 0x10: /* $STANDARD_INFORMATION */
@@ -2221,6 +2535,7 @@ static int ResidentFileCanBeDeleted(const uint8_t *record, int directory)
         case ATTRIBUTE_DATA:
             if (directory)
                 return 0;
+            *allocated |= attr[8];
             break;
         case ATTRIBUTE_INDEX_ROOT:
             if (!directory || !HasFilenameIndexName(attr, size))
@@ -2244,7 +2559,7 @@ static int CheckDeleteDirectoryKey(void *context, const uint8_t *key, unsigned b
 }
 
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
-                                             uint64_t id, struct NTFSNativeBitmap *bitmap)
+                                             uint64_t id, struct NTFSNativeBitmaps *bitmaps)
 {
     uint8_t *file = edit->after[0], *parent = edit->after[1], *key, *index;
     const uint8_t *name;
@@ -2252,9 +2567,11 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
     unsigned bytes;
     uint16_t sequence = NTFSGet16(edit->before[0] + 16);
     int directory = (NTFSGet16(edit->before[0] + 22) & NTFS_RECORD_DIRECTORY) != 0;
+    int allocated = 0;
     struct NTFSLogPatch patch;
 
-    if (!sequence || !RenameableRecord(edit->before[0], id) || !ResidentFileCanBeDeleted(edit->before[0], directory) ||
+    if (!sequence || !RenameableRecord(edit->before[0], id) ||
+        !FileCanBeDeleted(edit->before[0], directory, &allocated) ||
         !(name = SingleFileName(edit->before[0], &bytes, NULL)) || name[65] == 2)
         return NTFS_NATIVE_DELETE_UNSUPPORTED;
     parent_ref = NTFSGet64(name);
@@ -2285,8 +2602,23 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
     if (!NTFSLogPatchFile(parent, FILE_RECORD_BYTES, &patch) ||
         !DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
         !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], parent_id) ||
-        !DescribeRecordBitmap(image, id, bitmap))
+        !DescribeRecordBitmap(image, id, &bitmaps->maps[0]))
         return NTFS_NATIVE_DELETE_UNSUPPORTED;
+    bitmaps->count = 1;
+    if (allocated) {
+        struct NTFSNativeAllocation plan = {0};
+        struct DataStream *bitmap = malloc(sizeof(*bitmap));
+        uint64_t bitmap_ref;
+        unsigned at;
+        int ok = bitmap && DescribeAllocation(image, edit->before[0], &plan, &at, &bytes) &&
+            LoadVolumeBitmap(image, bitmap, &bitmap_ref) &&
+            VolumeBitmapRange(image, bitmap, bitmap_ref, plan.lcn, plan.old_clusters, 0, &bitmaps->maps[1]);
+
+        free(bitmap);
+        if (!ok)
+            return NTFS_NATIVE_DELETE_UNSUPPORTED;
+        bitmaps->count = 2;
+    }
     NTFSPut16(file + 16, sequence == UINT16_MAX ? 1 : sequence + 1);
     NTFSPut16(file + 18, 0);
     NTFSPut16(file + 22, NTFSGet16(file + 22) & ~NTFS_RECORD_IN_USE);

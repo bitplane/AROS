@@ -193,7 +193,7 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
             else if (lock->gl->attr & ATTR_READ_ONLY)
                 err = ERROR_WRITE_PROTECTED;
             else {
-                err = ResizeNativeResidentData(lock->entry->entry, 0);
+                err = ResizeNativeData(lock->entry->entry, 0);
                 if (!err) {
                     lock->do_notify = lock->gl->size != 0;
                     lock->gl->size = 0;
@@ -398,10 +398,17 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
     if (lock->data->native_logging) {
         if (lock->pos > lock->gl->size)
             return ERROR_SEEK_ERROR;
-        err = WriteNativeResidentData(lock->entry->entry, lock->pos, data, want);
-        if (!err) {
-            lock->gl->size = lock->entry->entry->size;
-            *written = want;
+        /* An overwrite of initialized nonresident data changes no metadata.
+         * Resident data lives in the MFT and must go through the log. */
+        err = ERROR_NOT_IMPLEMENTED;
+        if (want <= lock->gl->size - lock->pos)
+            err = OverwriteMFTData(lock->entry->entry, lock->pos, data, want, written);
+        if (err == ERROR_NOT_IMPLEMENTED) {
+            err = WriteNativeData(lock->entry->entry, lock->pos, data, want);
+            if (!err) {
+                lock->gl->size = lock->entry->entry->size;
+                *written = want;
+            }
         }
     } else {
         err = OverwriteMFTData(lock->entry->entry, lock->pos, data, want, written);
@@ -476,7 +483,7 @@ LONG OpSetFileSize(struct ExtFileLock *lock, QUAD offset, LONG offsetfrom, UQUAD
                     return err;
                 lock->recheck_overwrite = FALSE;
             }
-            err = ResizeNativeResidentData(lock->entry->entry, size);
+            err = ResizeNativeData(lock->entry->entry, size);
             if (err)
                 return err;
             lock->gl->size = size;

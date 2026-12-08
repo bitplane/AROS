@@ -627,45 +627,70 @@ static LONG NativeWriteError(const struct NativeWrite *write)
     return CheckWriteMedia(volume) ? ERROR_NOT_IMPLEMENTED : ERROR_DEVICE_NOT_MOUNTED;
 }
 
-static LONG UpdateNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data,
-                                     ULONG bytes, BOOL resize)
+static void AccountNativeClusters(struct FSData *volume, int64_t delta)
+{
+    if (delta > 0) {
+        UQUAD sectors = (UQUAD)delta * volume->cluster_sectors;
+
+        if (volume->used_sectors <= volume->total_sectors &&
+            sectors <= volume->total_sectors - volume->used_sectors)
+            volume->used_sectors += sectors;
+    } else if (delta < 0) {
+        UQUAD sectors = (UQUAD)-delta * volume->cluster_sectors;
+
+        if (sectors <= volume->used_sectors)
+            volume->used_sectors -= sectors;
+    }
+}
+
+static LONG UpdateNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data,
+                             ULONG bytes, BOOL resize)
 {
     struct FSData *volume = mft->data;
     struct NativeWrite write;
     const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
     UBYTE committed[NTFS_NATIVE_FILE_BYTES];
     UQUAD size;
+    int64_t cluster_delta = 0;
     int ok;
 
-    if (!mft->buf || offset >= NTFS_NATIVE_FILE_BYTES || bytes > NTFS_NATIVE_FILE_BYTES - offset ||
-        volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
+    if (!mft->buf || volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT ||
+        offset > INT64_MAX || bytes > INT64_MAX - offset)
         return ERROR_NOT_IMPLEMENTED;
     if (!CheckWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
     size = offset + bytes;
     resize = resize || size > mft->size;
-    if (resize)
-        ok = NTFSCommitResidentResize(&io, mft->mftrec_no, mft->indexed_sequence, size, offset, data, committed);
-    else
-        ok = NTFSCommitResidentWrite(&io, mft->mftrec_no, mft->indexed_sequence, offset, data, bytes, committed);
+    if (resize) {
+        enum NTFSNativeResize result = NTFSCommitNativeResize(&io, mft->mftrec_no, mft->indexed_sequence,
+                                                               size, offset, data, committed, &cluster_delta);
+
+        if (result == NTFS_NATIVE_RESIZE_NO_SPACE)
+            return ERROR_DISK_FULL;
+        ok = result == NTFS_NATIVE_RESIZE_COMPLETE;
+    } else {
+        ok = size <= NTFS_NATIVE_FILE_BYTES &&
+            NTFSCommitResidentWrite(&io, mft->mftrec_no, mft->indexed_sequence, offset, data, bytes, committed);
+    }
     if (ok && CheckWriteMedia(volume) &&
         NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") == NTFS_RECORD_OK) {
         memcpy(mft->buf, committed, NTFS_NATIVE_FILE_BYTES);
         if (resize)
             mft->size = size;
+        AccountNativeClusters(volume, cluster_delta);
         return 0;
     }
     return NativeWriteError(&write);
 }
 
-LONG WriteNativeResidentData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data, ULONG bytes)
+LONG WriteNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data, ULONG bytes)
 {
-    return UpdateNativeResidentData(mft, offset, data, bytes, FALSE);
+    return UpdateNativeData(mft, offset, data, bytes, FALSE);
 }
 
-LONG ResizeNativeResidentData(struct NTFSMFTEntry *mft, UQUAD size)
+LONG ResizeNativeData(struct NTFSMFTEntry *mft, UQUAD size)
 {
-    return UpdateNativeResidentData(mft, size, NULL, 0, TRUE);
+    return UpdateNativeData(mft, size, NULL, 0, TRUE);
 }
 
 LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE *name, ULONG units,
@@ -785,14 +810,17 @@ LONG DeleteNativeFileRecord(struct NTFSMFTEntry *mft)
     struct NativeWrite write;
     const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
     enum NTFSNativeDelete result;
+    uint64_t released = 0;
 
     if (volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
         return ERROR_NOT_IMPLEMENTED;
     if (!CheckWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
-    result = NTFSCommitDelete(&io, mft->mftrec_no, mft->indexed_sequence);
-    if (result == NTFS_NATIVE_DELETE_COMPLETE && CheckWriteMedia(volume))
+    result = NTFSCommitDelete(&io, mft->mftrec_no, mft->indexed_sequence, &released);
+    if (result == NTFS_NATIVE_DELETE_COMPLETE && CheckWriteMedia(volume)) {
+        AccountNativeClusters(volume, -(int64_t)released);
         return 0;
+    }
     if (result == NTFS_NATIVE_DELETE_NOT_EMPTY)
         return ERROR_DIRECTORY_NOT_EMPTY;
     if (result == NTFS_NATIVE_DELETE_STALE)
