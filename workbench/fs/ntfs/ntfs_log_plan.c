@@ -4,6 +4,7 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "ntfs_log_memory.h"
 #include "ntfs_log_plan.h"
@@ -19,6 +20,7 @@
 #define LEGACY_OPEN_ATTRIBUTE_BYTES 44u
 #define DIRTY_PAGE_BYTES 32u
 #define TRANSACTION_BYTES 40u
+#define COMPENSATION_PROOF_BYTES 1024u
 enum TransactionState {
     TRANSACTION_ACTIVE = 1,
     TRANSACTION_PREPARED,
@@ -133,6 +135,7 @@ int NTFSLogUpdate(const struct NTFSLogRecord *record, struct NTFSLogUpdate *upda
     update->undo_bytes = NTFSGet16(body + 10);
     update->redo_data = update->undo_data = NULL;
     update->redo_present = 0;
+    update->compensation = NULL;
     if (update->redo_bytes) {
         if (redo < header || redo > record->bytes)
             return 0;
@@ -524,8 +527,61 @@ static const struct DirtyCluster *FindDirty(const struct ReplayTables *tables,
     return bsearch(&key, tables->dirty, tables->dirty_count, sizeof(*tables->dirty), CompareDirtyKey);
 }
 
-static int VisitUpdate(const struct ReplayTables *tables, const struct NTFSLogRecord *record,
-                       int undo, NTFSVisitLogUpdate visit, void *context)
+static int ReadCompensatedUpdate(struct NTFSLogWalk *walk, const struct NTFSLogRecord *record,
+                                 const struct NTFSLogUpdate *update, struct NTFSLogCompensation *proof)
+{
+    struct NTFSLogRecord original;
+    struct NTFSLogUpdate earlier;
+    uint16_t clusters = NTFSGet16(record->data + 14);
+    uint64_t lsn = record->previous;
+
+    if (!lsn || lsn >= record->lsn || !NTFSReadCachedLogRecord(walk, lsn, &original) ||
+        original.transaction != record->transaction || !NTFSLogUpdate(&original, &earlier))
+        return 0;
+    if (earlier.undo == NTFS_LOG_COMPENSATION || earlier.redo == NTFS_LOG_END_ACTION) {
+        uint64_t next = original.undo_next;
+
+        if (!next || next >= lsn || !NTFSReadCachedLogRecord(walk, next, &original) ||
+            original.transaction != record->transaction || !NTFSLogUpdate(&original, &earlier))
+            return 0;
+    }
+    if (update->redo_present != update->redo_bytes ||
+        original.undo_next != record->undo_next || original.undo_next >= original.lsn ||
+        earlier.undo != update->redo || earlier.redo_present != earlier.redo_bytes ||
+        earlier.undo_bytes != update->redo_bytes || NTFSGet16(original.data + 14) != clusters ||
+        memcmp(original.data + 12, record->data + 12, UPDATE_HEADER_BYTES - 12 + 8u * clusters) ||
+        (earlier.undo_bytes && memcmp(earlier.undo_data, update->redo_data, earlier.undo_bytes)))
+        return 0;
+    *proof = (struct NTFSLogCompensation){ original.lsn, earlier.redo_data, earlier.redo, earlier.redo_bytes };
+    return 1;
+}
+
+static int VisitCompensation(struct NTFSLogWalk *walk, const struct NTFSLogTarget *target,
+                             const struct NTFSLogRecord *record, NTFSVisitLogUpdate visit, void *context)
+{
+    uint8_t body[COMPENSATION_PROOF_BYTES];
+    struct NTFSLogRecord saved = *record;
+    struct NTFSLogUpdate update;
+    struct NTFSLogCompensation proof;
+
+    /* The journal reader shares its record buffer across lookups.
+     * Keep the compensation record while inspecting its predecessor. */
+    memcpy(body, record->data, record->bytes);
+    saved.data = body;
+    if (!NTFSLogUpdate(&saved, &update))
+        return 0;
+    if (ReadCompensatedUpdate(walk, &saved, &update, &proof) && proof.bytes <= sizeof(body) - saved.bytes) {
+        if (proof.bytes) {
+            memcpy(body + saved.bytes, proof.inverse, proof.bytes);
+            proof.inverse = body + saved.bytes;
+        }
+        update.compensation = &proof;
+    }
+    return visit(context, target, &saved, &update, 0);
+}
+
+static int VisitUpdate(struct NTFSLogWalk *walk, const struct ReplayTables *tables,
+                       const struct NTFSLogRecord *record, int undo, NTFSVisitLogUpdate visit, void *context)
 {
     struct NTFSLogUpdate update;
     uint16_t id, clusters, operation;
@@ -562,6 +618,11 @@ static int VisitUpdate(const struct ReplayTables *tables, const struct NTFSLogRe
         return 1;
     if (id % tables->attribute_stride || !tables->attributes[id / tables->attribute_stride].attribute)
         return 0;
+    if (!undo && NTFSLogWalkLimits(walk) && update.undo == NTFS_LOG_COMPENSATION &&
+        (operation == NTFS_LOG_CREATE_ATTRIBUTE || operation == NTFS_LOG_DELETE_ATTRIBUTE ||
+         (operation >= NTFS_LOG_INSERT_ROOT_ENTRY && operation <= NTFS_LOG_DELETE_INDEX_ENTRY)) &&
+        record->bytes <= COMPENSATION_PROOF_BYTES)
+        return VisitCompensation(walk, &tables->attributes[id / tables->attribute_stride], record, visit, context);
     return visit(context, &tables->attributes[id / tables->attribute_stride], record, &update, undo);
 }
 
@@ -587,7 +648,7 @@ int NTFSVisitLogUpdates(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analys
         if (!NTFSReadLogRecord(walk, lsn, &record))
             goto done;
         record.prior_redo = prior;
-        if (!VisitUpdate(&tables, &record, 0, visit, context))
+        if (!VisitUpdate(walk, &tables, &record, 0, visit, context))
             goto done;
         if (lsn == analysis->newest)
             break;
@@ -600,7 +661,7 @@ int NTFSVisitLogUpdates(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analys
         struct NTFSLogRecord record;
 
         if (!NTFSReadLogRecord(walk, tables.undo[i], &record) ||
-            !VisitUpdate(&tables, &record, 1, visit, context))
+            !VisitUpdate(walk, &tables, &record, 1, visit, context))
             goto done;
     }
     ok = 1;

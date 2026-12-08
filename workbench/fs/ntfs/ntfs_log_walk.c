@@ -262,7 +262,7 @@ int NTFSLogCanReplayIncompleteTail(const struct NTFSLogWalk *walk)
         walk->torn_end <= walk->newest;
 }
 
-int NTFSReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogRecord *record)
+static int ReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogRecord *record, int cached)
 {
     const struct NTFSLogRestart *r = &walk->restart;
     uint64_t offset = NTFSLogOffset(lsn, r->sequence_bits), home;
@@ -271,11 +271,12 @@ int NTFSReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogReco
     const uint8_t *header;
     unsigned wraps = 0;
 
-    if (walk->limits && walk->record_reads++ >= walk->limits->record_reads)
+    if (!cached && walk->limits && walk->record_reads++ >= walk->limits->record_reads)
         return 0;
     home = offset - at;
     if (!lsn || lsn > walk->newest || home < walk->first || home >= r->size ||
         at < r->page_data || at > r->record_page - r->record_header ||
+        (cached && (home != walk->cached_home || lsn > walk->cached_last)) ||
         !ChoosePage(walk, home, lsn))
         return 0;
     header = walk->page + at;
@@ -291,7 +292,8 @@ int NTFSReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogReco
     record->transaction = NTFSGet32(header + 36);
     record->flags = NTFSGet16(header + 40);
     if (record->bytes > r->size - walk->first ||
-        (walk->limits && record->bytes > walk->limits->record_bytes))
+        (walk->limits && record->bytes > walk->limits->record_bytes) ||
+        (cached && record->bytes > r->record_page - at - r->record_header))
         return 0;
     if (record->bytes > walk->record_capacity) {
         uint8_t *data = realloc(walk->record, record->bytes);
@@ -336,6 +338,16 @@ int NTFSReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogReco
     record->next = ((wrap + wraps) << (64 - r->sequence_bits)) | ((home + at) >> 3);
     record->data = walk->record;
     return record->next > lsn;
+}
+
+int NTFSReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogRecord *record)
+{
+    return ReadLogRecord(walk, lsn, record, 0);
+}
+
+int NTFSReadCachedLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogRecord *record)
+{
+    return ReadLogRecord(walk, lsn, record, 1);
 }
 
 static uint64_t IncompleteLSN(const struct NTFSLogWalk *walk)
