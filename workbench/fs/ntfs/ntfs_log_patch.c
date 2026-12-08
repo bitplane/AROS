@@ -373,18 +373,57 @@ static enum NTFSLogPatchShape DataSizeShape(const uint8_t *attr, unsigned at, un
         NTFS_LOG_PATCH_ALLOCATION : NTFS_LOG_PATCH_UNSAFE;
 }
 
-/* Both directions replace the whole mapping array. Keep its aligned
- * attribute length so the offsets of every other attribute stay valid. */
-static int RepeatableMapping(const uint8_t *attr, unsigned at, unsigned length,
-                             const struct NTFSLogPatch *patch)
+static int MappingClusters(const uint8_t *data, unsigned bytes, int sparse, uint64_t *clusters)
 {
-    unsigned mapping = NTFSGet16(attr + 32);
+    unsigned pos = 0;
 
-    return !NTFSGet64(attr + 16) && mapping >= 64 && mapping < length &&
-        patch->attribute_offset == mapping && patch->bytes && patch->replaced &&
-        ((mapping + patch->bytes + 7u) & ~7u) == length &&
-        ((mapping + patch->replaced + 7u) & ~7u) == length &&
-        at + length <= NTFS_LOG_SECTOR_BYTES - 2;
+    *clusters = 0;
+    while (pos < bytes) {
+        unsigned lengths = data[pos++];
+        unsigned count = lengths & 15u, delta = lengths >> 4, n;
+        uint64_t run = 0;
+
+        if (!lengths)
+            return 1;
+        if (!count || count > 8 || delta > 8 || (!sparse && !delta) ||
+            !Fits(pos, count + delta, bytes) || (data[pos + count - 1] & 0x80))
+            return 0;
+        for (n = count; n; --n)
+            run = (run << 8) | data[pos + n - 1];
+        pos += count;
+        if (!run || run > UINT64_MAX - *clusters)
+            return 0;
+        *clusters += run;
+        pos += delta;
+    }
+    return 0;
+}
+
+/* Both directions replace the whole mapping array. If resizing it
+ * moves attributes, the FILE header and moved bytes must fit together. */
+static enum NTFSLogPatchShape MappingShape(const uint8_t *attr, unsigned at, unsigned length,
+                                            unsigned used, const struct NTFSLogPatch *patch,
+                                            const uint8_t *reverse)
+{
+    const unsigned limit = NTFS_LOG_SECTOR_BYTES - 2;
+    unsigned mapping = NTFSGet16(attr + 32), before, after;
+    uint64_t clusters;
+
+    if (NTFSGet64(attr + 16) || mapping < 64 || mapping >= length ||
+        patch->attribute_offset != mapping || !patch->bytes || !patch->replaced)
+        return NTFS_LOG_PATCH_UNSAFE;
+    before = (mapping + patch->replaced + 7u) & ~7u;
+    after = (mapping + patch->bytes + 7u) & ~7u;
+    if (before == length && after == length && at + length <= limit)
+        return NTFS_LOG_PATCH_ALLOCATION;
+
+    /* A move can change the padding after the logged array. Both
+     * payloads must supply their own terminators in that case. */
+    if (used > limit || !Fits(used - length, before, limit) || !Fits(used - length, after, limit) ||
+        !MappingClusters(patch->data, patch->bytes, 0, &clusters) || !clusters ||
+        !MappingClusters(reverse, patch->replaced, 0, &clusters) || !clusters)
+        return NTFS_LOG_PATCH_UNSAFE;
+    return NTFS_LOG_PATCH_MOVING_ALLOCATION;
 }
 
 /* If the complete resize fits before the first sector trailer, the
@@ -414,7 +453,7 @@ static int RepeatableResidentTail(const uint8_t *file, unsigned used, unsigned a
 /* Fixed writes keep attribute boundaries, file references and directory
  * order stable. A resident tail resize needs one atomic sector. */
 enum NTFSLogPatchShape NTFSLogFilePatchShape(const uint8_t *file, unsigned size,
-                                            const struct NTFSLogPatch *patch)
+                                            const struct NTFSLogPatch *patch, const uint8_t *reverse)
 {
     const uint8_t *attr;
     unsigned first, used, length, value, bytes, offset, flags;
@@ -436,8 +475,7 @@ enum NTFSLogPatchShape NTFSLogFilePatchShape(const uint8_t *file, unsigned size,
         if (flags != 1 || !attr[8] || attr[9] || NTFSGet16(attr + 12) || NTFSGet32(attr) != ATTRIBUTE_DATA)
             return NTFS_LOG_PATCH_UNSAFE;
         if (patch->operation == NTFS_LOG_UPDATE_MAPPING)
-            return RepeatableMapping(attr, patch->record_offset, length, patch) ?
-                NTFS_LOG_PATCH_ALLOCATION : NTFS_LOG_PATCH_UNSAFE;
+            return MappingShape(attr, patch->record_offset, length, used, patch, reverse);
         return patch->bytes == patch->replaced ? DataSizeShape(attr, patch->record_offset, length, patch) :
             NTFS_LOG_PATCH_UNSAFE;
     }
@@ -549,8 +587,8 @@ static int UpdateMapping(uint8_t *file, unsigned size, unsigned used, unsigned a
                          const struct NTFSLogPatch *patch)
 {
     uint8_t *attr = file + at;
-    unsigned first, pos, offset = patch->attribute_offset, new_length = (offset + patch->bytes + 7u) & ~7u;
-    uint64_t clusters = 0, vcn;
+    unsigned first, offset = patch->attribute_offset, new_length = (offset + patch->bytes + 7u) & ~7u;
+    uint64_t clusters, vcn;
 
     if (!attr[8])
         return 0;
@@ -560,22 +598,7 @@ static int UpdateMapping(uint8_t *file, unsigned size, unsigned used, unsigned a
         !Store(attr, new_length, offset, patch->data, patch->bytes))
         return 0;
     vcn = NTFSGet64(attr + 16);
-    for (pos = first; pos < new_length && attr[pos];) {
-        unsigned sizes = attr[pos++], count = sizes & 15, delta = sizes >> 4;
-        uint64_t run = 0;
-        unsigned n;
-
-        if (!count || count > 8 || delta > 8 || !Fits(pos, count + delta, new_length) ||
-            (attr[pos + count - 1] & 0x80))
-            return 0;
-        for (n = count; n; --n)
-            run = (run << 8) | attr[pos + n - 1];
-        if (!run || run > UINT64_MAX - clusters)
-            return 0;
-        clusters += run;
-        pos += count + delta;
-    }
-    if (pos == new_length || clusters > UINT64_MAX - vcn)
+    if (!MappingClusters(attr + first, new_length - first, 1, &clusters) || clusters > UINT64_MAX - vcn)
         return 0;
     NTFSPut64(attr + 24, vcn + clusters - 1);
     return 1;

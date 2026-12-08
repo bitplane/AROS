@@ -20,10 +20,11 @@ enum NTFSLogPatchShape {
     NTFS_LOG_PATCH_UNSAFE,
     NTFS_LOG_PATCH_FIXED,
     NTFS_LOG_PATCH_RESIDENT_TAIL,
-    NTFS_LOG_PATCH_ALLOCATION
+    NTFS_LOG_PATCH_ALLOCATION,
+    NTFS_LOG_PATCH_MOVING_ALLOCATION
 };
 
-enum NTFSLogPatchShape NTFSLogFilePatchShape(const uint8_t *, unsigned, const struct NTFSLogPatch *);
+enum NTFSLogPatchShape NTFSLogFilePatchShape(const uint8_t *, unsigned, const struct NTFSLogPatch *, const uint8_t *);
 int NTFSLogIsFixedIndexPatch(const uint8_t *, unsigned, const struct NTFSLogPatch *, uint64_t);
 int NTFSLogPatchFile(uint8_t *, unsigned, const struct NTFSLogPatch *);
 int NTFSLogPatchIndex(uint8_t *, unsigned, const struct NTFSLogPatch *);

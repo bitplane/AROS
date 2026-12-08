@@ -26,6 +26,8 @@ struct Block {
     int valid;
     int changed;
     enum NTFSLogPatchShape replay_shape;
+    unsigned highest_attribute_offset;
+    unsigned moving_attribute_offset;
     uint64_t first_patch_lsn;
     uint8_t *bitmap_logged;
     uint8_t data[];
@@ -254,14 +256,15 @@ static int DecodeRawFileCreate(const struct NTFSLogUpdate *update, uint64_t id, 
 }
 
 static void CheckRepeatablePatch(struct Block *block, const struct NTFSLogRecord *record,
-                                 const struct NTFSLogUpdate *update, const struct NTFSLogPatch *patch)
+                                 const struct NTFSLogUpdate *update, const struct NTFSLogPatch *patch, int undo)
 {
     enum NTFSLogPatchShape shape = NTFS_LOG_PATCH_UNSAFE;
 
     if (block->valid && update->redo == patch->operation && update->undo == patch->operation &&
         update->redo_present == update->redo_bytes) {
         if (block->kind == FILE_RECORD)
-            shape = NTFSLogFilePatchShape(block->data, block->bytes, patch);
+            shape = NTFSLogFilePatchShape(block->data, block->bytes, patch,
+                                          undo ? update->redo_data : update->undo_data);
         else if (NTFSLogIsFixedIndexPatch(block->data, block->bytes, patch, block->target.file))
             shape = NTFS_LOG_PATCH_FIXED;
     }
@@ -273,8 +276,20 @@ static void CheckRepeatablePatch(struct Block *block, const struct NTFSLogRecord
         shape = NTFS_LOG_PATCH_UNSAFE;
     if (!block->first_patch_lsn)
         block->first_patch_lsn = record->lsn;
-    if (shape == NTFS_LOG_PATCH_FIXED && block->replay_shape == NTFS_LOG_PATCH_ALLOCATION)
-        shape = NTFS_LOG_PATCH_ALLOCATION;
+    if (shape != NTFS_LOG_PATCH_UNSAFE && block->kind == FILE_RECORD) {
+        if (patch->record_offset > block->highest_attribute_offset)
+            block->highest_attribute_offset = patch->record_offset;
+
+        /* An absolute mapping update can move successors repeatedly.
+         * Other logged updates must keep addressing the same attribute. */
+        if (shape == NTFS_LOG_PATCH_MOVING_ALLOCATION && !block->moving_attribute_offset)
+            block->moving_attribute_offset = patch->record_offset;
+        if (block->moving_attribute_offset)
+            shape = block->highest_attribute_offset <= block->moving_attribute_offset ?
+                NTFS_LOG_PATCH_MOVING_ALLOCATION : NTFS_LOG_PATCH_UNSAFE;
+        else if (shape == NTFS_LOG_PATCH_FIXED && block->replay_shape == NTFS_LOG_PATCH_ALLOCATION)
+            shape = NTFS_LOG_PATCH_ALLOCATION;
+    }
     block->replay_shape = shape;
 }
 
@@ -374,10 +389,10 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
         if (!undo && page_lsn >= record->lsn)
             return 1;
     }
-    /* A skipped redo stays skipped because publication keeps the
-     * original home LSN. A changing update can only narrow eligibility. */
+    /* Publication keeps the original home LSN, and each applied patch
+     * stamps the same LSN on retry. Only applied patches use offsets. */
     if (block->replay_shape)
-        CheckRepeatablePatch(block, record, update, &patch);
+        CheckRepeatablePatch(block, record, update, &patch, undo);
     initialize = patch.bytes >= 4 &&
         (patch.operation == NTFS_LOG_INITIALIZE_FILE ||
          (kind == INDEX_RECORD && patch.operation == NTFS_LOG_UPDATE_NONRESIDENT &&
@@ -580,6 +595,8 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
         uint64_t original_lsn = 0;
         uint16_t original_tag = 0;
         unsigned tag = 0, at;
+        int allocation = block->replay_shape == NTFS_LOG_PATCH_ALLOCATION ||
+            block->replay_shape == NTFS_LOG_PATCH_MOVING_ALLOCATION;
 
         if (!block->changed)
             continue;
@@ -591,8 +608,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
             if (NTFSGet16(disk + 4) != tag ||
                 NTFSDecodeRecord(disk, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK)
                 return 0;
-            if (block->replay_shape == NTFS_LOG_PATCH_ALLOCATION &&
-                !CheckAllocationHome(replay, block, disk, overlay, updated))
+            if (allocation && !CheckAllocationHome(replay, block, disk, overlay, updated))
                 return 0;
             original_lsn = NTFSGet64(disk + 8);
             original_tag = NTFSGet16(disk + tag);
@@ -612,8 +628,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
              * cut. The overlay still has the same logical contents. */
             SetHomeProtection(disk, block->bytes, tag, original_tag, original_lsn);
             SetHomeProtection(block->data, block->bytes, tag, original_tag, original_lsn);
-            if ((block->replay_shape == NTFS_LOG_PATCH_RESIDENT_TAIL ||
-                 block->replay_shape == NTFS_LOG_PATCH_ALLOCATION) &&
+            if ((block->replay_shape == NTFS_LOG_PATCH_RESIDENT_TAIL || allocation) &&
                 memcmp(disk + NTFS_LOG_SECTOR_BYTES, block->data + NTFS_LOG_SECTOR_BYTES,
                        block->bytes - NTFS_LOG_SECTOR_BYTES))
                 return 0;
