@@ -929,6 +929,16 @@ static int RecordBitmapClear(const struct NTFSLogImage *image, uint64_t id, uint
     return value && id / 8 < size && !(value[id / 8] & (1u << (id % 8)));
 }
 
+int NTFSLogImageRecordBitmapClear(const struct NTFSLogImage *image, uint64_t id, uint64_t physical)
+{
+    uint8_t record[FILE_RECORD_BYTES];
+    struct DataStream *bitmap = malloc(sizeof(*bitmap));
+    int clear = bitmap && RecordBitmapClear(image, id, physical, FILE_RECORD_BYTES, record, bitmap);
+
+    free(bitmap);
+    return clear;
+}
+
 /* A retired directory's old index contents no longer matter. Dropping
  * the change requires the original mapping and explicit retirement in
  * the recovered FILE header, record bitmap and volume bitmap. */

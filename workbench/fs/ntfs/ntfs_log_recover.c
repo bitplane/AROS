@@ -41,6 +41,7 @@ struct Block {
     enum Kind kind;
     int valid;
     int changed;
+    int restored_create; /* data holds the protected inactive slot, or zeroes */
     enum NTFSLogPatchShape replay_shape;
     unsigned highest_attribute_offset;
     unsigned moving_attribute_offset;
@@ -277,6 +278,28 @@ static int DecodeRawFileCreate(const struct NTFSLogUpdate *update, uint64_t id, 
         NTFSGet32(record + 44) == id && !NTFSGet64(record + 32);
 }
 
+static int UndoRawFileCreate(struct Block *block, const struct NTFSLogRecord *record,
+                             const struct NTFSLogUpdate *update, uint8_t *created)
+{
+    unsigned fixup = NTFSGet16(created + 4);
+
+    if (!block->valid || block->observed_lsn != record->lsn || fixup < 48)
+        return 0;
+
+    /* Later edits must already have been undone. Compare the decoded
+     * contents, allowing only the LSN and fixup array to differ. */
+    memcpy(created + 8, block->data + 8, 8);
+    memcpy(created + fixup, block->data + fixup, 2u * NTFSGet16(created + 6));
+    if (memcmp(created, block->data, block->bytes))
+        return 0;
+
+    /* Preserve the old record's sequence and exact disk representation.
+     * An unused slot can be all zeroes and has no FILE fixups to encode. */
+    memcpy(block->data, update->undo_data, block->bytes);
+    block->restored_create = block->changed = 1;
+    return 1;
+}
+
 static void CheckRepeatablePatch(struct Block *block, const struct NTFSLogRecord *record,
                                  const struct NTFSLogUpdate *update, const struct NTFSLogPatch *patch, int undo)
 {
@@ -485,7 +508,7 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
             goto fail;
     block = LoadBlock(replay, lcn * replay->geometry->cluster_bytes + at % replay->geometry->cluster_bytes,
                       vcn * replay->geometry->cluster_bytes + at, size, kind, target);
-    if (!block)
+    if (!block || block->restored_create)
         goto fail;
     if (!block->observed_lsn)
         block->observed_lsn = record->lsn;
@@ -495,9 +518,15 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
         if (block->replay_shape == NTFS_LOG_PATCH_STRUCTURE)
             block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
 
-        if (undo || patch.record_offset || patch.attribute_offset ||
+        if (patch.record_offset || patch.attribute_offset ||
             !DecodeRawFileCreate(update, block->vbo / size, record->lsn, zeroed))
             goto fail;
+        if (undo) {
+            if (!UndoRawFileCreate(block, record, update, zeroed))
+                goto fail;
+            ++replay->applied[1];
+            return 1;
+        }
         if (block->valid && NTFSGet64(block->data + 8) > record->lsn) {
             if (NTFSGet64(block->data + 8) > replay->newest ||
                 (NTFSGet16(block->data + 4) != 42 && NTFSGet32(block->data + 44) != block->vbo / size) ||
@@ -585,7 +614,7 @@ static int EncodeUpdates(const struct NTFSLogReplay *replay, int mount)
     for (i = 0; i < replay->blocks_count; ++i) {
         struct Block *block = replay->blocks[i];
 
-        if (!block->changed || block->kind == RAW)
+        if (!block->changed || block->kind == RAW || block->restored_create)
             continue;
         if (mount && block->kind == FILE_RECORD &&
             NTFSLogImageCheckMountRecord(block->data, block->vbo) <= 0)
@@ -620,8 +649,12 @@ static int VerifyTargets(const struct NTFSLogReplay *replay, const struct NTFSLo
     for (i = 0; i < replay->blocks_count; ++i) {
         struct Block *block = replay->blocks[i];
 
-        if (!block->changed ||
-            NTFSLogImageTarget(updated, block->target.file, block->target.attribute,
+        if (!block->changed)
+            continue;
+        if (block->restored_create &&
+            !NTFSLogImageRecordBitmapClear(updated, block->vbo / RECOVERY_FILE_BYTES, block->at))
+            return 0;
+        if (NTFSLogImageTarget(updated, block->target.file, block->target.attribute,
                                block->vbo, block->at, block->bytes))
             continue;
         if (block->kind != INDEX_RECORD ||
@@ -810,6 +843,13 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
         if (block->bytes > sizeof(disk) ||
             !NTFSLogImageRead(image, block->at, disk, block->bytes))
             return 0;
+        if (block->restored_create) {
+            /* The rollback preimage is already encoded, or is blank.
+             * A home that still needs this change uses read-only replay. */
+            if (memcmp(disk, block->data, block->bytes))
+                return 0;
+            continue;
+        }
         if (block->kind != RAW) {
             tag = NTFSGet16(block->data + 4);
             if (NTFSGet16(disk + 4) != tag ||
