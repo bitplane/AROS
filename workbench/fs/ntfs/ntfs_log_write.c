@@ -1251,9 +1251,10 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
               (checkpoint & ~(step - 1)) - 2 * step != restart[0].lsn)) ||
             !PrepareStagedRestart(work, &restart[0], source->size, checkpoint))
             goto done;
-    } else if (state[0] == RESIDENT_RESTART_OTHER || state[1] == RESIDENT_RESTART_OTHER) {
-        goto done;
     }
+    result = NTFS_RESIDENT_RECOVERY_REJECTED;
+    if (!staged && (state[0] == RESIDENT_RESTART_OTHER || state[1] == RESIDENT_RESTART_OTHER))
+        goto done;
     other = authority ^ 1u;
     if (!CheckLogBody(source, &restart[authority], writer.clean_lsn, 0) ||
         NTFSLogImageCheckWritableMount(image, work->root_preimage) != 1)
@@ -1315,6 +1316,12 @@ preparation:
             result = NTFS_RESIDENT_RECOVERY_IO_ERROR;
     }
 done:
+    /* A receipt identifies a native preparation even when its record
+     * pages are incomplete. A generic replayer cannot resolve that state. */
+    if (result == NTFS_RESIDENT_RECOVERY_NONE && work &&
+        (ReadPreparation(work->restarts[0], work->scratch, source->size, &restart[0]) ||
+         ReadPreparation(work->restarts[1], work->scratch, source->size, &restart[1])))
+        result = NTFS_RESIDENT_RECOVERY_REJECTED;
     free(work);
     NTFSCloseLogImage(image);
     return result;

@@ -72,7 +72,8 @@ int NTFSStageResidentWrites(const struct NTFSImageIO *, const struct NTFSStagedW
 enum NTFSResidentRecovery {
     NTFS_RESIDENT_RECOVERY_NONE,
     NTFS_RESIDENT_RECOVERY_COMPLETE,
-    NTFS_RESIDENT_RECOVERY_IO_ERROR
+    NTFS_RESIDENT_RECOVERY_IO_ERROR,
+    NTFS_RESIDENT_RECOVERY_REJECTED /* Identified an AROS transaction but could not verify recovery. */
 };
 enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *);
 int NTFSLogImageDescribeResident(const struct NTFSLogImage *, struct NTFSResidentWrite *,

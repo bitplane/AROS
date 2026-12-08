@@ -313,7 +313,8 @@ static int EditImage(const char *source, const char *path, const struct NTFSStag
     char *directory = NULL, *temporary = NULL;
     FILE *in = NULL, *out = NULL;
     struct stat original, after;
-    struct NTFSImageIO io;
+    struct NTFSNativeIO io;
+    enum NTFSResidentRecovery native = NTFS_RESIDENT_RECOVERY_NONE;
     uint64_t applied[2];
     int hibernated = 0;
     int ok = 0, reserved = 0, edited;
@@ -338,14 +339,24 @@ static int EditImage(const char *source, const char *path, const struct NTFSStag
         fputs("Could not make a stable copy of the source NTFS image\n", stderr);
         goto done;
     }
-    io = (struct NTFSImageIO){ .volume = { out, original.st_size, ReadImage }, .write = WriteImage };
-    if (count)
-        edited = NTFSStageResidentWrites(&io, changes, count);
-    else
-        edited = NTFSRecoverLogImage(&io, applied, &hibernated);
+    io = (struct NTFSNativeIO){ .image = {
+        .volume = { out, original.st_size, ReadImage }, .write = WriteImage, .flush = FlushImage
+    } };
+    if (count) {
+        edited = NTFSStageResidentWrites(&io.image, changes, count);
+    } else {
+        /* Recover the handler's interrupted publications before walking
+         * Windows records. Incomplete preparations have no redo to read. */
+        native = NTFSRecoverResidentWrite(&io);
+        if (native == NTFS_RESIDENT_RECOVERY_NONE)
+            edited = NTFSRecoverLogImage(&io.image, applied, &hibernated);
+        else
+            edited = native == NTFS_RESIDENT_RECOVERY_COMPLETE;
+    }
     if (!edited || fflush(out) != 0) {
         fputs(count ? "Could not stage the native NTFS transaction on the image copy\n" :
               hibernated ? "Recovery is unavailable for images containing hiberfil.sys\n" :
+              native == NTFS_RESIDENT_RECOVERY_REJECTED ? "Could not verify the interrupted AROS NTFS log\n" :
               "Could not recover the native NTFS log on the image copy\n", stderr);
         goto done;
     }
@@ -365,9 +376,13 @@ static int EditImage(const char *source, const char *path, const struct NTFSStag
         puts("Staged one NTFS overwrite in the native log for replay");
     else if (ok && count)
         printf("Staged %u NTFS overwrites in one native transaction\n", count);
-    if (ok && !count)
-        printf("Applied %" PRIu64 " redo and %" PRIu64 " undo records to the image copy\n",
-               applied[0], applied[1]);
+    if (ok && !count) {
+        if (native == NTFS_RESIDENT_RECOVERY_COMPLETE)
+            puts("Recovered the interrupted AROS NTFS log on the image copy");
+        else
+            printf("Applied %" PRIu64 " redo and %" PRIu64 " undo records to the image copy\n",
+                   applied[0], applied[1]);
+    }
 done:
     if (out)
         fclose(out);

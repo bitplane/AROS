@@ -722,6 +722,11 @@ LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULON
             return ERROR_UNKNOWN;
         if (result == NTFS_RESIDENT_RECOVERY_COMPLETE)
             return 0;
+        if (result == NTFS_RESIDENT_RECOVERY_REJECTED) {
+            volume->overwrite = volume->timestamps = FALSE;
+            bug("[NTFS] Interrupted AROS log could not be verified, using the unreplayed read-only volume.\n");
+            return 0;
+        }
     }
 
     /* General replay stays private to this mount. The original journal
