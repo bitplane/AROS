@@ -8,6 +8,9 @@
 #include <stdint.h>
 
 #define NTFS_LOG_SECTOR_BYTES 512u
+#define NTFS_LOG1_TAIL_PAGES 2u
+#define NTFS_LOG2_TAIL_PAGES 32u
+#define NTFS_LOG2_PAGE_FILE_OFFSET 60u
 
 /* Offsets refer to the unnamed $DATA stream of $LogFile. */
 struct NTFSLogSource {

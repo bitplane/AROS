@@ -3528,9 +3528,8 @@ done:
 
 /* A staged image starts a new sequence. Remove inactive pages from
  * the previous log dialect before publishing the new restart pages. */
-static int ClearInactiveLog(const struct NTFSLogImage *image, uint64_t at)
+static int ClearLogRange(const struct NTFSLogImage *image, uint64_t at, uint64_t end)
 {
-    uint64_t end = image->log.size - NTFS_WRITE_LOG_PAGE;
     uint8_t *buffer = malloc(CHECK_BUFFER_BYTES);
     int ok = 1;
 
@@ -3595,15 +3594,17 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
 {
     uint64_t start = image->log.runs[0].lcn * image->geometry.cluster_bytes;
     uint32_t bytes = count * NTFS_WRITE_LOG_PAGE;
-    uint64_t end = NTFS_WRITE_LOG_HOME + (uint64_t)bytes;
+    unsigned major = NTFSGet16(restart + 28);
+    uint64_t home = NTFSNativeLogHome(major), end = home + bytes;
     uint8_t *page;
     uint64_t lsn;
     int tails_written;
 
-    if (!count || count > NTFS_STAGE_MAX_WRITES + 1 || !preceding || preceding > NTFS_NATIVE_RECORDS ||
-        image->log.size < end + preceding * NTFS_WRITE_LOG_PAGE ||
+    if ((major != 1 && major != 2) || !count || count > NTFS_STAGE_MAX_WRITES + 1 ||
+        !preceding || preceding > NTFS_NATIVE_RECORDS || image->log.size < end + preceding * NTFS_WRITE_LOG_PAGE ||
         !(image->io.flush ? NTFSLogImageNativePlacement(image) : LogPlacementDisjoint(image)) ||
-        (reuse && !ClearInactiveLog(image, end)) ||
+        (reuse && (!ClearLogRange(image, end, image->log.size - NTFS_WRITE_LOG_PAGE) ||
+                   (major == 2 && !ClearLogRange(image, 2 * NTFS_WRITE_LOG_PAGE, home)))) ||
         !NTFSLogImageWrite(image, start + image->log.size - preceding * NTFS_WRITE_LOG_PAGE,
                            previous, preceding * NTFS_WRITE_LOG_PAGE))
         return 0;
@@ -3612,11 +3613,12 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
      * carries its LSN. This field is outside the protected trailers. */
     page = pages + bytes - NTFS_WRITE_LOG_PAGE;
     lsn = NTFSGet64(page + 8);
-    NTFSPut64(page + 8, end - NTFS_WRITE_LOG_PAGE);
-    tails_written = NTFSLogImageWrite(image, start + 2 * NTFS_WRITE_LOG_PAGE, page, NTFS_WRITE_LOG_PAGE) &&
-        NTFSLogImageWrite(image, start + 3 * NTFS_WRITE_LOG_PAGE, page, NTFS_WRITE_LOG_PAGE);
+    if (major == 1)
+        NTFSPut64(page + 8, end - NTFS_WRITE_LOG_PAGE);
+    tails_written = NTFSLogImageWrite(image, start + NTFSNativeLogTail(major, 0), page, NTFS_WRITE_LOG_PAGE) &&
+        NTFSLogImageWrite(image, start + NTFSNativeLogTail(major, 1), page, NTFS_WRITE_LOG_PAGE);
     NTFSPut64(page + 8, lsn);
-    if (!tails_written || !NTFSLogImageWrite(image, start + NTFS_WRITE_LOG_HOME, pages, bytes))
+    if (!tails_written || !NTFSLogImageWrite(image, start + home, pages, bytes))
         return 0;
     if (image->io.flush)
         return NTFSLogImageFlush(image) && NTFSLogImagePublishRestarts(image, restart);

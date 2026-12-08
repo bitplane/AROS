@@ -208,7 +208,7 @@ static int CheckpointClosesLog(const struct NTFSLogSource *source, const struct 
 {
     uint32_t bytes = restart->record_page, header = restart->record_header;
     uint64_t tail = 2 * (uint64_t)restart->system_page;
-    uint64_t first_record = tail + (restart->major == 1 ? 2u : 32u) * bytes;
+    uint64_t first_record = tail + (restart->major == 1 ? NTFS_LOG1_TAIL_PAGES : NTFS_LOG2_TAIL_PAGES) * bytes;
     uint64_t offset, home, pos;
     uint32_t in_page, end, client_bytes;
     const uint8_t *record, *checkpoint;
@@ -288,7 +288,7 @@ static int MatchesClosedRestart(const struct NTFSLogSource *source, uint8_t *pag
 {
     uint32_t bytes = closed->system_page, record_page = closed->record_page;
     unsigned tag_offset;
-    uint64_t at = 2u * bytes, first_record = at + (closed->major == 1 ? 2u : 32u) * record_page;
+    uint64_t at = 2u * bytes, first_record = at + (closed->major == 1 ? NTFS_LOG1_TAIL_PAGES : NTFS_LOG2_TAIL_PAGES) * record_page;
 
     if (bytes > scratch_bytes / 2 || !source->read(source->context, pending_offset, page, bytes))
         return 0;

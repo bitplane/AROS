@@ -10,8 +10,6 @@
 #include "ntfs_log_walk.h"
 #include "ntfs_record.h"
 
-#define LOG1_TAIL_PAGES 2u
-#define LOG2_TAIL_PAGES 32u
 #define LOG_RECORD_HEADER_BYTES 48u
 #define LOG_PAGE_RECORD_END 1u
 
@@ -26,7 +24,7 @@ struct NTFSLogWalk {
     struct NTFSLogRestart restart;
     const struct NTFSLogLimits *limits;
     uint32_t record_reads;
-    struct TailPage tails[LOG2_TAIL_PAGES];
+    struct TailPage tails[NTFS_LOG2_TAIL_PAGES];
     uint64_t first;
     uint64_t newest;
     uint64_t last_page_lsn;
@@ -133,7 +131,7 @@ static int IndexPages(struct NTFSLogWalk *walk)
             /* LFS 1.1 puts the destination in place of LastLsn and
              * uses LastEndLsn to identify the staged version. */
             uint64_t home = restart->major == 1 ? NTFSGet64(walk->page + 8) :
-                NTFSGet32(walk->page + 60);
+                NTFSGet32(walk->page + NTFS_LOG2_PAGE_FILE_OFFSET);
 
             if ((restart->major == 1 && !record_end) || home < walk->first ||
                 home >= restart->size || home % page_bytes)
@@ -169,7 +167,7 @@ struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *source, const st
         uint32_t both = r->record_page > r->system_page ? r->record_page : r->system_page;
 
         walk->first = 2u * r->system_page +
-            (r->major == 1 ? LOG1_TAIL_PAGES : LOG2_TAIL_PAGES) * r->record_page;
+            (r->major == 1 ? NTFS_LOG1_TAIL_PAGES : NTFS_LOG2_TAIL_PAGES) * r->record_page;
         if (r->record_page != 4096 || !r->ntfs_client ||
             !r->checkpoint || r->size != source->size ||
             r->sequence_bits < 3 || r->sequence_bits >= 64 ||

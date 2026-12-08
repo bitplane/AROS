@@ -10,7 +10,18 @@
 /* Native commit/repair validates log pages without building a replay overlay. */
 #define NTFS_NATIVE_LOG_BYTES (64u * 1024 * 1024)
 #define NTFS_WRITE_LOG_PAGE 4096u
-#define NTFS_WRITE_LOG_HOME (4u * NTFS_WRITE_LOG_PAGE)
+#define NTFS_WRITE_LOG_HOME ((2u + NTFS_LOG1_TAIL_PAGES) * NTFS_WRITE_LOG_PAGE)
+
+/* Both supported native layouts use 4 KiB restart and record pages. */
+static inline unsigned NTFSNativeLogHome(unsigned major)
+{
+    return major == 2 ? (2u + NTFS_LOG2_TAIL_PAGES) * NTFS_WRITE_LOG_PAGE : NTFS_WRITE_LOG_HOME;
+}
+
+static inline unsigned NTFSNativeLogTail(unsigned major, unsigned copy)
+{
+    return (2u + copy * (major == 2 ? NTFS_LOG2_TAIL_PAGES / 2u : 1u)) * NTFS_WRITE_LOG_PAGE;
+}
 #define NTFS_STAGE_MAX_WRITES 256u
 #define NTFS_NATIVE_FILE_BYTES 1024u
 #define NTFS_RESIZE_RECORDS 2u
