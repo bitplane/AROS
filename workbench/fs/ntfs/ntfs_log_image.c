@@ -1026,7 +1026,7 @@ struct LogLSNScan;
 struct LogLSNScan {
     struct DataStream stream;
     uint8_t page[NTFS_WRITE_LOG_PAGE];
-    uint64_t newest;
+    uint64_t newest, index_continuations, listed_continuations;
 };
 
 static void IncludeLSN(struct LogLSNScan *scan, const uint8_t *record)
@@ -1038,7 +1038,18 @@ static void IncludeLSN(struct LogLSNScan *scan, const uint8_t *record)
 }
 
 static int CheckSplitIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan,
-                               const uint8_t *file, const uint8_t *attr, unsigned bytes);
+                               const uint8_t *file, uint64_t reference, const uint8_t *attr, unsigned bytes);
+static int HasFilenameIndexName(const uint8_t *attr, unsigned bytes);
+
+static int IncludeIndexLSN(struct LogLSNScan *scan)
+{
+    if (NTFSGet32(scan->page)) {
+        if (NTFSDecodeRecord(scan->page, sizeof(scan->page), "INDX") != NTFS_RECORD_OK)
+            return 0;
+        IncludeLSN(scan, scan->page);
+    }
+    return 1; /* unused index blocks may be zero-initialized */
+}
 
 static int ReadIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan)
 {
@@ -1047,27 +1058,30 @@ static int ReadIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *sc
     if (scan->stream.size % sizeof(scan->page))
         return 0;
     for (at = 0; at < scan->stream.size; at += sizeof(scan->page)) {
-        if (!ReadStream(image, &scan->stream, at, scan->page, sizeof(scan->page)))
+        if (!ReadStream(image, &scan->stream, at, scan->page, sizeof(scan->page)) || !IncludeIndexLSN(scan))
             return 0;
-        if (!NTFSGet32(scan->page))
-            continue; /* unused, zero-initialized index block */
-        if (NTFSDecodeRecord(scan->page, sizeof(scan->page), "INDX") != NTFS_RECORD_OK)
-            return 0;
-        IncludeLSN(scan, scan->page);
     }
     return 1;
 }
 
 static int CheckIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan,
-                          const uint8_t *file, const uint8_t *attr, unsigned bytes)
+                          const uint8_t *file, uint64_t reference, const uint8_t *attr, unsigned bytes)
 {
     if (!attr[8])
         return 0;
-    if (!NTFSGet64(attr + 16) && !NTFSGet64(attr + 48) && !NTFSGet64(attr + 56))
-        return 1; /* no initialized index blocks */
+    if (NTFSGet64(attr + 16)) {
+        if (!HasFilenameIndexName(attr, bytes))
+            return 0;
+        ++scan->index_continuations;
+        return 1;
+    }
+    if (!NTFSGet64(attr + 48) && !NTFSGet64(attr + 56) &&
+        (!NTFSGet64(attr + 40) || (DecodeRuns(attr, bytes, image, &scan->stream) &&
+         NTFSGet64(attr + 40) == (NTFSGet64(attr + 24) + 1) * image->geometry.cluster_bytes)))
+        return 1; /* no initialized index blocks and no continuation */
     if (DecodeStream(attr, bytes, image, &scan->stream))
         return ReadIndexLSNs(image, scan);
-    return CheckSplitIndexLSNs(image, scan, file, attr, bytes);
+    return CheckSplitIndexLSNs(image, scan, file, reference, attr, bytes);
 }
 
 static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buffer,
@@ -1107,7 +1121,8 @@ static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buff
                 unsigned bytes, type = NTFSGet32(attr);
 
                 if (scan && type == ATTRIBUTE_INDEX_ALLOCATION &&
-                    !CheckIndexLSNs(image, scan, record, attr, size))
+                    !CheckIndexLSNs(image, scan, record, (at + i) / FILE_RECORD_BYTES |
+                                    (uint64_t)NTFSGet16(record + 16) << 48, attr, size))
                     return 0;
                 if (scan && type == ATTRIBUTE_INDEX_ROOT) {
                     value = ResidentValue(attr, size, &bytes);
@@ -1137,7 +1152,9 @@ static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buff
         }
         at += part;
     }
-    return version;
+    /* Each accepted list resolves distinct continuations of its own
+     * stream, so equality rules out any unlisted MFT continuation. */
+    return version && (!scan || scan->index_continuations == scan->listed_continuations);
 }
 
 int NTFSLogImageCanRecover(const struct NTFSLogImage *image)
@@ -1284,71 +1301,6 @@ static int DecodeIndexExtent(const struct NTFSLogImage *image, const uint8_t *at
     return 1;
 }
 
-/* The MFT scan sees each continuation record independently. Use the
- * directory's first extent for its initialized length, then read only
- * the part mapped by the current extent. */
-static int CheckSplitIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan,
-                               const uint8_t *file, const uint8_t *attr, unsigned bytes)
-{
-    uint8_t owner[FILE_RECORD_BYTES];
-    struct IndexExtentLayout layout = {0};
-    const uint8_t *head = NULL;
-    uint64_t reference = NTFSGet64(file + 32), vcn = NTFSGet64(attr + 16), start, end;
-    uint32_t cluster = image->geometry.cluster_bytes;
-    unsigned first, used, pos, size, head_bytes = 0;
-    int listed = 0;
-
-    if (image->geometry.index_bytes != sizeof(scan->page) || !HasFilenameIndexName(attr, bytes))
-        return 0;
-    if (reference) {
-        if (!ReadFileRecord(image, reference, owner, &first, &used) || NTFSGet64(owner + 32))
-            return 0;
-        file = owner;
-    } else if (!FileBounds(file, &first, &used)) {
-        return 0;
-    }
-    if (!(NTFSGet16(file + 22) & NTFS_RECORD_DIRECTORY))
-        return 0;
-    for (pos = first; (size = AttributeSize(file + pos, used - pos)) != 0; pos += size) {
-        const uint8_t *candidate = file + pos;
-        uint32_t type = NTFSGet32(candidate);
-
-        if (type == ATTRIBUTE_LIST) {
-            if (listed || candidate[9])
-                return 0;
-            listed = 1;
-        } else if (type == ATTRIBUTE_INDEX_ALLOCATION && candidate[8] &&
-                   !NTFSGet64(candidate + 16) && HasFilenameIndexName(candidate, size)) {
-            if (head)
-                return 0;
-            head = candidate;
-            head_bytes = size;
-        }
-    }
-    if (!listed || used - pos < 4 || NTFSGet32(file + pos) != UINT32_MAX)
-        return 0;
-    if (vcn) {
-        if (!head || !DecodeIndexExtent(image, head, head_bytes, &scan->stream, &layout) ||
-            vcn < layout.next_vcn)
-            return 0;
-        layout.next_vcn = vcn;
-    } else if (head && head != attr) {
-        return 0;
-    }
-    if (!DecodeIndexExtent(image, attr, bytes, &scan->stream, &layout))
-        return 0;
-    start = vcn * cluster;
-    end = layout.next_vcn * cluster;
-    if (end > layout.bytes)
-        end = layout.bytes;
-    if (start >= end)
-        return 1; /* this extent only reserves space beyond the initialized index */
-    if (start % sizeof(scan->page))
-        return 0;
-    scan->stream.size = end - start;
-    return ReadIndexLSNs(image, scan);
-}
-
 static const uint8_t *ResidentIndexBitmap(const uint8_t *attr, unsigned attr_bytes, unsigned *value_bytes)
 {
     unsigned name = NTFSGet16(attr + 10), start = NTFSGet16(attr + 20);
@@ -1410,7 +1362,7 @@ static int CheckIndexExtent(const struct NTFSLogImage *image, const struct Targe
     return 1;
 }
 
-typedef int (*IndexAttributeVisitor)(void *, const uint8_t *, unsigned, struct DataStream *);
+typedef int (*IndexAttributeVisitor)(void *, const uint8_t *, unsigned, struct DataStream *, uint64_t, unsigned);
 
 struct IndexListSource {
     uint64_t reference;
@@ -1438,7 +1390,7 @@ static int VisitIndexList(const struct NTFSLogImage *image, const struct IndexLi
     if (!list || !(source->reference >> 48))
         goto done;
     for (i = 0; i < list_bytes; i += size) {
-        const uint8_t *entry = list + i, *attr;
+        const uint8_t *entry = list + i, *owner_record, *attr;
         unsigned first, used, bytes;
         uint64_t owner;
         uint32_t type;
@@ -1454,7 +1406,8 @@ static int VisitIndexList(const struct NTFSLogImage *image, const struct IndexLi
         if (owner == source->reference) {
             unsigned slot;
 
-            attr = FindListExtent(source->base, source->first, source->used, entry, &bytes);
+            owner_record = source->base;
+            attr = FindListExtent(owner_record, source->first, source->used, entry, &bytes);
             if (!attr)
                 goto done;
             slot = (attr - source->base) / 8;
@@ -1463,9 +1416,10 @@ static int VisitIndexList(const struct NTFSLogImage *image, const struct IndexLi
             if (!ReadFileRecord(image, owner, record, &first, &used) ||
                 NTFSGet64(record + 32) != source->reference)
                 goto done;
-            attr = FindListExtent(record, first, used, entry, &bytes);
+            owner_record = record;
+            attr = FindListExtent(owner_record, first, used, entry, &bytes);
         }
-        if (!attr || !visit(context, attr, bytes, runs))
+        if (!attr || !visit(context, attr, bytes, runs, owner, attr - owner_record))
             goto done;
     }
     if (include_root) {
@@ -1485,16 +1439,110 @@ done:
     return ok;
 }
 
+struct SplitIndexLSNs {
+    const struct NTFSLogImage *image;
+    struct LogLSNScan *scan;
+    struct IndexExtentLayout layout;
+    uint64_t reference;
+    unsigned offset, filled;
+};
+
+static int ScanListedIndexExtent(void *context, const uint8_t *attr, unsigned bytes, struct DataStream *extent,
+                               uint64_t owner, unsigned offset)
+{
+    struct SplitIndexLSNs *split = context;
+    struct LogLSNScan *scan = split->scan;
+    uint32_t cluster = split->image->geometry.cluster_bytes;
+    uint64_t start = split->layout.next_vcn * cluster, end, at;
+
+    if (!attr[8] || (!start && (owner != split->reference || offset != split->offset)) ||
+        !DecodeIndexExtent(split->image, attr, bytes, extent, &split->layout) ||
+        (!start && split->layout.bytes % sizeof(scan->page)))
+        return 0;
+    if (start)
+        ++scan->listed_continuations;
+    end = split->layout.next_vcn * cluster;
+    if (end > split->layout.bytes)
+        end = split->layout.bytes;
+    if (start >= end)
+        return 1;
+    extent->size = end - start;
+    for (at = 0; at < extent->size;) {
+        unsigned part = sizeof(scan->page) - split->filled;
+
+        if (part > extent->size - at)
+            part = extent->size - at;
+        if (!ReadStream(split->image, extent, at, scan->page + split->filled, part))
+            return 0;
+        at += part;
+        split->filled += part;
+        if (split->filled == sizeof(scan->page)) {
+            if (!IncludeIndexLSN(scan))
+                return 0;
+            split->filled = 0;
+        }
+    }
+    return 1;
+}
+
+/* Scan a listed index when the MFT scan reaches its VCN-zero extent.
+ * Keep an unfinished index block between extents so each attribute can
+ * retain its own run-list limit and each initialized byte is read once. */
+static int CheckSplitIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan,
+                               const uint8_t *file, uint64_t reference, const uint8_t *attr, unsigned bytes)
+{
+    uint8_t owner[FILE_RECORD_BYTES];
+    const uint8_t *base = file, *list = NULL;
+    uint64_t base_ref = NTFSGet64(file + 32);
+    unsigned first, used, pos, size, list_bytes = 0;
+    struct SplitIndexLSNs split = {
+        .image = image, .scan = scan, .reference = reference, .offset = attr - file
+    };
+
+    if (image->geometry.index_bytes != sizeof(scan->page) || !HasFilenameIndexName(attr, bytes))
+        return 0;
+    if (base_ref) {
+        if (!ReadFileRecord(image, base_ref, owner, &first, &used) || NTFSGet64(owner + 32))
+            return 0;
+        base = owner;
+    } else {
+        if (!FileBounds(base, &first, &used))
+            return 0;
+        base_ref = reference;
+    }
+    if (!(NTFSGet16(base + 22) & NTFS_RECORD_DIRECTORY))
+        return 0;
+    for (pos = first; (size = AttributeSize(base + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *candidate = base + pos;
+
+        if (NTFSGet32(candidate) == ATTRIBUTE_LIST) {
+            if (list || candidate[9])
+                return 0;
+            list = candidate;
+            list_bytes = size;
+        }
+    }
+    if (!list || used - pos < 4 || NTFSGet32(base + pos) != UINT32_MAX)
+        return 0;
+    const struct IndexListSource source = { base_ref, base, list, first, used, list_bytes };
+
+    return VisitIndexList(image, &source, &scan->stream, 0, 0, ScanListedIndexExtent, &split) &&
+        split.layout.next_vcn && split.layout.next_vcn == split.layout.clusters && !split.filled;
+}
+
 struct IndexBlockProof {
     const struct NTFSLogImage *image;
     const struct TargetRange *range;
     struct IndexExtentProof *extents;
 };
 
-static int CheckListedIndexExtent(void *context, const uint8_t *attr, unsigned bytes, struct DataStream *runs)
+static int CheckListedIndexExtent(void *context, const uint8_t *attr, unsigned bytes, struct DataStream *runs,
+                                  uint64_t owner, unsigned offset)
 {
     const struct IndexBlockProof *proof = context;
 
+    (void)owner;
+    (void)offset;
     return CheckIndexExtent(proof->image, proof->range, attr, bytes, runs, proof->extents);
 }
 
@@ -1706,7 +1754,8 @@ struct ListedDirectoryIndex {
     uint8_t resident[FILE_RECORD_BYTES];
 };
 
-static int AppendListedIndexExtent(void *context, const uint8_t *attr, unsigned bytes, struct DataStream *extent)
+static int AppendListedIndexExtent(void *context, const uint8_t *attr, unsigned bytes, struct DataStream *extent,
+                                   uint64_t owner, unsigned offset)
 {
     struct ListedDirectoryIndex *index = context;
     uint32_t type = NTFSGet32(attr);
@@ -1714,6 +1763,8 @@ static int AppendListedIndexExtent(void *context, const uint8_t *attr, unsigned 
     struct DataStream *stream = index->allocation;
     struct IndexExtentLayout *layout = &index->layout[bitmap];
 
+    (void)owner;
+    (void)offset;
     if (type == ATTRIBUTE_INDEX_ROOT) {
         const uint8_t *root;
 
@@ -1922,7 +1973,7 @@ int NTFSLogImageWriteLSN(const struct NTFSLogImage *image, uint64_t *floor)
 
     if (!buffer || !scan)
         goto done;
-    scan->newest = 0;
+    scan->newest = scan->index_continuations = scan->listed_continuations = 0;
     if (CheckRecoveredRecords(image, buffer, scan) != 1 ||
         !ReadAt(&image->io.volume, mirror, buffer, 4 * FILE_RECORD_BYTES))
         goto done;
