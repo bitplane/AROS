@@ -15,6 +15,7 @@ struct NTFSImageIO {
 
 struct NTFSLogImage;
 struct NTFSLogReplay;
+struct NTFSLogWalk;
 
 #define NTFS_MOUNT_LOG_BYTES (16u * 1024 * 1024)
 
@@ -45,6 +46,7 @@ int NTFSLogImageRetiredIndex(const struct NTFSLogImage *, const struct NTFSLogIm
 int NTFSLogImageRange(const struct NTFSLogImage *, uint64_t, unsigned);
 int NTFSLogImageSameStream(const struct NTFSLogImage *, const struct NTFSLogImage *);
 int NTFSLogImageCanRecover(const struct NTFSLogImage *);
+int NTFSLogImageDiscardTail(struct NTFSLogImage *, struct NTFSLogWalk *);
 int NTFSLogImageFinishRecovery(const struct NTFSLogImage *, uint64_t, uint32_t);
 
 struct NTFSEFSStream;

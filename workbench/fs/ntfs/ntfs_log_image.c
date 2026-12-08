@@ -9,6 +9,7 @@
 #include "ntfs_log_memory.h"
 #include "ntfs_log_image.h"
 #include "ntfs_log_patch.h"
+#include "ntfs_log_walk.h"
 #include "ntfs_record.h"
 
 #include "ntfs_log_write.h"
@@ -1654,6 +1655,46 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
     return 1;
 }
 
+static int WriteRecoveryLog(void *context, uint64_t at, const uint8_t *data, unsigned bytes)
+{
+    const struct NTFSLogImage *image = context;
+
+    return WriteStream(image, &image->log, at, data, bytes);
+}
+
+/* A private copy may use multiple $LogFile runs. Validate placement
+ * before writing through the mapping, including aliases within it. */
+static int RecoveryLogPlacement(const struct NTFSLogImage *image)
+{
+    const uint64_t cluster = image->geometry.cluster_bytes;
+    uint64_t mirror = image->mirror * cluster;
+    unsigned i, j;
+
+    if (OverlapsStream(image, &image->mft, mirror, 4 * FILE_RECORD_BYTES) ||
+        OverlapsStream(image, &image->log, mirror, 4 * FILE_RECORD_BYTES))
+        return 0;
+    for (i = 0; i < image->log.count; ++i) {
+        const struct DataRun *run = &image->log.runs[i];
+
+        if (OverlapsStream(image, &image->mft, run->lcn * cluster, run->clusters * cluster))
+            return 0;
+        for (j = 0; j < i; ++j) {
+            const struct DataRun *previous = &image->log.runs[j];
+
+            if (run->lcn < previous->lcn + previous->clusters &&
+                previous->lcn < run->lcn + run->clusters)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+/* The caller must discard its private copy if any tail write fails. */
+int NTFSLogImageDiscardTail(struct NTFSLogImage *image, struct NTFSLogWalk *walk)
+{
+    return RecoveryLogPlacement(image) && NTFSDiscardUnpublishedLogTail(walk, WriteRecoveryLog, image);
+}
+
 /* The caller must discard its private copy if any write fails. */
 int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image, uint64_t newest, uint32_t newest_bytes)
 {
@@ -1662,7 +1703,6 @@ int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image, uint64_t newest
     uint64_t mirror = image->mirror * cluster_bytes;
     struct DataStream *mirror_stream = malloc(sizeof(*mirror_stream));
     uint32_t scratch_bytes, page_bytes;
-    unsigned i;
     int ok = 0;
 
     if (!mirror_stream || !NTFSReadLogHeader(&image->source, header) ||
@@ -1676,16 +1716,9 @@ int NTFSLogImageFinishRecovery(const struct NTFSLogImage *image, uint64_t newest
         !ReadStream(image, &image->mft, FILE_RECORD_BYTES, buffer, FILE_RECORD_BYTES) ||
         !FindData(buffer, image, mirror_stream) ||
         !StreamPlacement(image, mirror_stream, 0, mirror, 4 * FILE_RECORD_BYTES) ||
-        OverlapsStream(image, &image->mft, mirror, 4 * FILE_RECORD_BYTES) ||
-        OverlapsStream(image, &image->log, mirror, 4 * FILE_RECORD_BYTES))
+        !RecoveryLogPlacement(image))
         goto done;
 
-    for (i = 0; i < image->log.count; ++i) {
-        const struct DataRun *run = &image->log.runs[i];
-
-        if (OverlapsStream(image, &image->mft, run->lcn * cluster_bytes, run->clusters * cluster_bytes))
-            goto done;
-    }
     if (!ReadStream(image, &image->mft, 0, buffer, 4 * FILE_RECORD_BYTES) ||
         !NTFSLogImageWrite(image, mirror, buffer, 4 * FILE_RECORD_BYTES))
         goto done;

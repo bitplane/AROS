@@ -655,7 +655,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
 
 static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, unsigned block_limit,
                                                  const struct NTFSLogLimits *limits, int *hibernated,
-                                                 enum NTFSMountReplayStatus *status)
+                                                 enum NTFSMountReplayStatus *status, int repair_tail)
 {
     struct NTFSLogReplay *replay = NULL;
     struct NTFSLogImage *image = NTFSOpenLogImage(io), *updated = NULL;
@@ -711,9 +711,17 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     replay->geometry = NTFSLogImageGeometry(image);
     replay->blocks_limit = block_limit;
     replay->try_in_place = limits && io->write && io->flush;
-    walk = NTFSOpenLogWalk(source, limits);
-    if (!walk || (!limits && NTFSLogHasIncompleteTail(walk)))
+    walk = NTFSOpenLogWalk(source, limits, repair_tail);
+    if (!walk)
         goto done;
+    if (!limits && NTFSLogHasIncompleteTail(walk)) {
+        if (!repair_tail || !NTFSLogImageDiscardTail(image, walk))
+            goto done;
+        NTFSCloseLogWalk(walk);
+        walk = NTFSOpenLogWalk(source, limits, 0);
+        if (!walk || NTFSLogHasIncompleteTail(walk))
+            goto done;
+    }
     replay->newest = NTFSLogNewest(walk);
     if (!NTFSVisitLogUpdates(walk, &analysis, Apply, replay) || !EncodeUpdates(replay, limits != NULL))
         goto done;
@@ -748,7 +756,7 @@ done:
 struct NTFSLogReplay *NTFSPrepareLogRecovery(const struct NTFSImageIO *io, unsigned block_limit,
                                              int *hibernated)
 {
-    return PrepareLogRecovery(io, block_limit, NULL, hibernated, NULL);
+    return PrepareLogRecovery(io, block_limit, NULL, hibernated, NULL, 0);
 }
 
 struct MountReads {
@@ -807,7 +815,7 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
     /* The handler separately verifies an explicitly writable mount when
      * no native replay is available or applicable. */
     *status = NTFS_MOUNT_REPLAY_NONE;
-    replay = PrepareLogRecovery(&bounded, 1024, &limits, NULL, status);
+    replay = PrepareLogRecovery(&bounded, 1024, &limits, NULL, status, 0);
     if (reads.limited) {
         NTFSFreeLogRecovery(replay);
         *status = NTFS_MOUNT_REPLAY_SKIPPED;
@@ -860,7 +868,7 @@ int NTFSRecoverLogImage(const struct NTFSImageIO *io, uint64_t applied[2], int *
     unsigned i;
     int ok = 0;
 
-    if (!io->write || !(replay = NTFSPrepareLogRecovery(io, 32768, hibernated)))
+    if (!io->write || !(replay = PrepareLogRecovery(io, 32768, NULL, hibernated, NULL, 1)))
         return 0;
     for (i = 0; i < replay->blocks_count; ++i) {
         const struct Block *block = replay->blocks[i];
