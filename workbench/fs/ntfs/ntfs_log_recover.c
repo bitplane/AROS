@@ -415,14 +415,15 @@ static int PlanStructuralEdit(struct NTFSLogReplay *replay, struct Block *block,
     return 1;
 }
 
-static int PlanIndexImage(struct Block *block, const struct NTFSLogRecord *record,
+static int PlanIndexImage(const struct NTFSLogImage *image, struct Block *block, const struct NTFSLogRecord *record,
                           const struct NTFSLogUpdate *update, const struct NTFSLogPatch *patch)
 {
     if (block->kind != INDEX_RECORD || block->observed_lsn != record->lsn ||
         NTFSGet64(block->data + 8) > record->lsn || update->redo != NTFS_LOG_UPDATE_NONRESIDENT ||
         update->undo != NTFS_LOG_UPDATE_NONRESIDENT || update->redo_present != update->redo_bytes ||
         patch->record_offset || patch->attribute_offset || !update->undo_data ||
-        !NTFSLogMatchesIndexImages(block->data, block->bytes, update, block->target.file))
+        !NTFSLogMatchesIndexImages(block->data, block->bytes, update, block->target.file) ||
+        !NTFSLogImageOwnsIndexBlock(image, block->target.file, block->vbo, block->at, block->bytes))
         return 0;
     block->replay_shape = NTFS_LOG_PATCH_INDEX_IMAGE;
     return 1;
@@ -530,7 +531,7 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
     }
     if (block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE && block->observed_lsn != record->lsn)
         block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
-    if (replay->try_in_place && !undo && PlanIndexImage(block, record, update, &patch)) {
+    if (!undo && PlanIndexImage(replay->image, block, record, update, &patch)) {
         /* This update replaces the live leaf even if its LSN is already present. */
         skipped = 0;
     } else if (block->replay_shape != NTFS_LOG_PATCH_INDEX_IMAGE &&
@@ -576,28 +577,40 @@ fail:
 
 static int EncodeUpdates(const struct NTFSLogReplay *replay, int mount)
 {
+    struct NTFSLogNameCollation *collation = NULL;
     uint8_t storage[4096];
     unsigned i;
+    int ok = 0;
 
     for (i = 0; i < replay->blocks_count; ++i) {
         struct Block *block = replay->blocks[i];
 
-        if (!block->changed)
+        if (!block->changed || block->kind == RAW)
             continue;
-        if (block->kind != RAW) {
-            if (mount && block->kind == FILE_RECORD &&
-                NTFSLogImageCheckMountRecord(block->data, block->vbo) <= 0)
-                return 0;
-            if (block->kind == INDEX_RECORD &&
-                (!NTFSLogValidateIndex(block->data, block->bytes) ||
-                 NTFSGet64(block->data + 16) != block->vbo / replay->geometry->cluster_bytes))
-                return 0;
-            if (NTFSEncodeRecord(block->data, storage, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK)
-                return 0;
-            memcpy(block->data, storage, block->bytes);
+        if (mount && block->kind == FILE_RECORD &&
+            NTFSLogImageCheckMountRecord(block->data, block->vbo) <= 0)
+            goto done;
+        if (block->kind == INDEX_RECORD &&
+            (!NTFSLogValidateIndex(block->data, block->bytes) ||
+             NTFSGet64(block->data + 16) != block->vbo / replay->geometry->cluster_bytes))
+            goto done;
+        if (block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE) {
+            /* A mixed home cannot establish the index order. Check
+             * the reconstructed leaf before making it visible. */
+            if (!collation)
+                collation = NTFSLogImageOpenCollation(replay->image);
+            if (!collation || !NTFSLogIndexNamesInOrder(block->data, block->bytes, 0, 0,
+                                                        NTFSLogCompareIndexNames, collation))
+                goto done;
         }
+        if (NTFSEncodeRecord(block->data, storage, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK)
+            goto done;
+        memcpy(block->data, storage, block->bytes);
     }
-    return 1;
+    ok = 1;
+done:
+    free(collation);
+    return ok;
 }
 
 static int VerifyTargets(const struct NTFSLogReplay *replay, const struct NTFSLogImage *updated)
@@ -703,7 +716,9 @@ static int BitmapChangesFit(const struct NTFSLogImage *image, const struct Block
 static int CheckIndexHome(const struct NTFSLogImage *image, const struct Block *block,
                           const struct NTFSImageIO *overlay, struct NTFSLogImage **updated)
 {
-    if (!NTFSLogImageOwnsIndexBlock(image, block->target.file, block->vbo, block->at, block->bytes))
+    /* Whole-image planning has already checked the live $I30 slot. */
+    if (block->replay_shape != NTFS_LOG_PATCH_INDEX_IMAGE &&
+        !NTFSLogImageOwnsIndexBlock(image, block->target.file, block->vbo, block->at, block->bytes))
         return 0;
     if (!*updated)
         *updated = NTFSOpenLogImage(overlay);
@@ -764,14 +779,11 @@ static int IndexEditOrder(const struct Block *block, const uint8_t *disk,
 {
     uint8_t after[4096];
     int root = block->kind == FILE_RECORD;
-    unsigned at = block->structure ? block->structure->index_offset : 0;
+    unsigned at = block->structure->index_offset;
 
-    /* A whole-image update may have left a mixed home on a retry.
-     * Only the reconstructed index has to be walked in that case. */
     memcpy(after, block->data, block->bytes);
     return NTFSDecodeRecord(after, block->bytes, BlockMagic(block->kind)) == NTFS_RECORD_OK &&
-        (!block->structure ||
-         NTFSLogIndexNamesInOrder(disk, block->bytes, at, root, NTFSLogCompareIndexNames, collation)) &&
+        NTFSLogIndexNamesInOrder(disk, block->bytes, at, root, NTFSLogCompareIndexNames, collation) &&
         NTFSLogIndexNamesInOrder(after, block->bytes, at, root, NTFSLogCompareIndexNames, collation);
 }
 
@@ -812,7 +824,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
                 if (!StructuralHomeLSN(edits, original_lsn, &home_lsn))
                     return 0;
             }
-            if (index_image || (structural && !block->structure->file_name)) {
+            if (structural && !block->structure->file_name) {
                 if (!*collation)
                     *collation = NTFSLogImageOpenCollation(image);
                 if (!*collation || !IndexEditOrder(block, disk, *collation))
