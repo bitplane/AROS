@@ -496,6 +496,85 @@ int NTFSLogIndexNamesInOrder(const uint8_t *block, unsigned size, unsigned at, i
     return 0;
 }
 
+static int CompleteIndexLeaf(const uint8_t *image, unsigned bytes, unsigned size, uint64_t owner)
+{
+    struct IndexEntries index;
+    unsigned at, length;
+
+    /* Validate the header against the allocated block size. Only walk
+     * entries once the logged prefix is known to contain all of them. */
+    if (bytes < INDEX_HEADER + 16 || bytes > size || !IndexBlockEntries(image, size, &index) ||
+        image[index.header + 12] || index.end > bytes)
+        return 0;
+    for (at = index.first; at < index.end; at += length) {
+        const uint8_t *entry = image + at;
+
+        length = IndexEntrySize(entry, index.end - at);
+        if (!length)
+            return 0;
+        if (NTFSGet16(entry + 12) == INDEX_ENTRY_END)
+            return !NTFSGet16(entry + 10) && at + length == index.end;
+        if (!FilenameLeafKey(entry, length, owner))
+            return 0;
+    }
+    return 0;
+}
+
+static int IndexImageSectorMatches(const uint8_t *block, const uint8_t *image,
+                                   unsigned at, unsigned end, unsigned fixup_end)
+{
+    /* Ignore the LSN and the update sequence array in sector zero.
+     * Sector trailers may still carry a tag from either version. */
+    if (!at) {
+        if (memcmp(block + 16, image + 16, INDEX_HEADER))
+            return 0;
+        at = fixup_end;
+    }
+    return !memcmp(block + at, image + at, end - at);
+}
+
+/* An absolute replacement of the used leaf can be repeated from a
+ * mixture of the logged versions, even if the current home is torn. */
+int NTFSLogMatchesIndexImages(const uint8_t *block, unsigned size, const struct NTFSLogUpdate *update,
+                              uint64_t owner)
+{
+    const uint8_t *image = update->redo_data, *reverse = update->undo_data;
+    const unsigned fixup_offset = INDEX_HEADER + 16;
+    unsigned at, common, fixup_end = fixup_offset + 2u * (size / NTFS_LOG_SECTOR_BYTES + 1);
+    uint32_t fixup = fixup_offset | (size / NTFS_LOG_SECTOR_BYTES + 1) << 16;
+
+    if (size < NTFS_LOG_SECTOR_BYTES || size % NTFS_LOG_SECTOR_BYTES || fixup_end > NTFS_LOG_SECTOR_BYTES - 2 ||
+        !(owner >> 48) || update->redo_bytes < fixup_end || update->undo_bytes < fixup_end ||
+        !CompleteIndexLeaf(image, update->redo_bytes, size, owner) ||
+        !CompleteIndexLeaf(reverse, update->undo_bytes, size, owner) ||
+        memcmp(block, "INDX", 4) || memcmp(image, block, 8) || memcmp(reverse, block, 8) ||
+        NTFSGet32(block + 4) != fixup ||
+        NTFSGet64(image + 16) != NTFSGet64(block + 16) || NTFSGet64(reverse + 16) != NTFSGet64(block + 16))
+        return 0;
+
+    /* Only the common prefix has two known versions. The longer
+     * update supplies any extra live bytes when it is applied. */
+    common = update->redo_bytes < update->undo_bytes ? update->redo_bytes : update->undo_bytes;
+    for (at = 0; at < common; at += NTFS_LOG_SECTOR_BYTES) {
+        unsigned trailer = at + NTFS_LOG_SECTOR_BYTES - 2;
+        unsigned end = trailer < common ? trailer : common;
+
+        if (!IndexImageSectorMatches(block, image, at, end, fixup_end) &&
+            !IndexImageSectorMatches(block, reverse, at, end, fixup_end))
+            return 0;
+        if (trailer + 2 <= common) {
+            /* The saved value is from the version of sector zero on
+             * disk, which can differ from that of this sector. */
+            unsigned saved = fixup_offset + 2u * (at / NTFS_LOG_SECTOR_BYTES + 1);
+            uint16_t word = NTFSGet16(block + saved);
+
+            if (word != NTFSGet16(image + trailer) && word != NTFSGet16(reverse + trailer))
+                return 0;
+        }
+    }
+    return 1;
+}
+
 int NTFSLogIsFixedIndexPatch(const uint8_t *block, unsigned size, const struct NTFSLogPatch *patch,
                              uint64_t owner)
 {

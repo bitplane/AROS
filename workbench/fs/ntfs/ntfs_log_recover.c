@@ -378,6 +378,19 @@ static int PlanStructuralEdit(struct NTFSLogReplay *replay, struct Block *block,
     return 1;
 }
 
+static int PlanIndexImage(struct Block *block, const struct NTFSLogRecord *record,
+                          const struct NTFSLogUpdate *update, const struct NTFSLogPatch *patch)
+{
+    if (block->kind != INDEX_RECORD || block->observed_lsn != record->lsn ||
+        NTFSGet64(block->data + 8) > record->lsn || update->redo != NTFS_LOG_UPDATE_NONRESIDENT ||
+        update->undo != NTFS_LOG_UPDATE_NONRESIDENT || update->redo_present != update->redo_bytes ||
+        patch->record_offset || patch->attribute_offset || !update->undo_data ||
+        !NTFSLogMatchesIndexImages(block->data, block->bytes, update, block->target.file))
+        return 0;
+    block->replay_shape = NTFS_LOG_PATCH_INDEX_IMAGE;
+    return 1;
+}
+
 static int Apply(void *context, const struct NTFSLogTarget *target,
                  const struct NTFSLogRecord *record, const struct NTFSLogUpdate *update, int undo)
 {
@@ -478,7 +491,13 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
             goto fail;
         skipped = !undo && page_lsn >= record->lsn;
     }
-    if (!replay->try_in_place || !PlanStructuralEdit(replay, block, record, update, &patch, undo, skipped)) {
+    if (block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE && block->observed_lsn != record->lsn)
+        block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
+    if (replay->try_in_place && !undo && PlanIndexImage(block, record, update, &patch)) {
+        /* This update replaces the live leaf even if its LSN is already present. */
+        skipped = 0;
+    } else if (block->replay_shape != NTFS_LOG_PATCH_INDEX_IMAGE &&
+               (!replay->try_in_place || !PlanStructuralEdit(replay, block, record, update, &patch, undo, skipped))) {
         if (block->replay_shape == NTFS_LOG_PATCH_STRUCTURE)
             block->replay_shape = NTFS_LOG_PATCH_UNSAFE;
         /* Repeatable edits keep the original LSN. Only applied patches
@@ -714,12 +733,14 @@ static int IndexEditOrder(const struct Block *block, const uint8_t *disk,
 {
     uint8_t after[4096];
     int root = block->kind == FILE_RECORD;
-    unsigned at = block->structure->index_offset;
+    unsigned at = block->structure ? block->structure->index_offset : 0;
 
-    /* EncodeUpdates prepared the after-image for disk publication. */
+    /* A whole-image update may have left a mixed home on a retry.
+     * Only the reconstructed index has to be walked in that case. */
     memcpy(after, block->data, block->bytes);
     return NTFSDecodeRecord(after, block->bytes, BlockMagic(block->kind)) == NTFS_RECORD_OK &&
-        NTFSLogIndexNamesInOrder(disk, block->bytes, at, root, NTFSLogCompareIndexNames, collation) &&
+        (!block->structure ||
+         NTFSLogIndexNamesInOrder(disk, block->bytes, at, root, NTFSLogCompareIndexNames, collation)) &&
         NTFSLogIndexNamesInOrder(after, block->bytes, at, root, NTFSLogCompareIndexNames, collation);
 }
 
@@ -733,13 +754,13 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
 
     for (i = 0; i < replay->blocks_count; ++i) {
         struct Block *block = replay->blocks[i];
-        uint64_t original_lsn = 0;
+        uint64_t original_lsn = 0, home_lsn = 0;
         uint16_t original_tag = 0;
         unsigned tag = 0, at;
         int allocation = block->replay_shape == NTFS_LOG_PATCH_ALLOCATION ||
             block->replay_shape == NTFS_LOG_PATCH_MOVING_ALLOCATION;
         int structural = block->replay_shape == NTFS_LOG_PATCH_STRUCTURE;
-        uint64_t home_lsn;
+        int index_image = block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE;
 
         if (!block->changed)
             continue;
@@ -749,7 +770,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
         if (block->kind != RAW) {
             tag = NTFSGet16(block->data + 4);
             if (NTFSGet16(disk + 4) != tag ||
-                NTFSDecodeRecord(disk, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK)
+                (!index_image && NTFSDecodeRecord(disk, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK))
                 return 0;
             if (allocation && !CheckAllocationHome(replay, block, disk, overlay, updated))
                 return 0;
@@ -759,17 +780,24 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
 
                 if (!StructuralHomeLSN(edits, original_lsn, &home_lsn))
                     return 0;
-                if (!edits->file_name) {
-                    if (!*collation)
-                        *collation = NTFSLogImageOpenCollation(image);
-                    if (!*collation || !IndexEditOrder(block, disk, *collation))
-                        return 0;
-                }
-                if (edits->undone && original_lsn < edits->lsns[0])
-                    continue; /* The home is already the preimage. */
             }
+            if (index_image || (structural && !block->structure->file_name)) {
+                if (!*collation)
+                    *collation = NTFSLogImageOpenCollation(image);
+                if (!*collation || !IndexEditOrder(block, disk, *collation))
+                    return 0;
+            }
+            if (structural && block->structure->undone && original_lsn < block->structure->lsns[0])
+                continue; /* The home is already the preimage. */
             original_tag = NTFSGet16(disk + tag);
-            SetHomeProtection(disk, block->bytes, tag, NTFSGet16(block->data + tag), NTFSGet64(block->data + 8));
+            if (index_image) {
+                /* Compare with the raw home, including old trailers.
+                 * Redo and undo can replace the leaf again if a cut
+                 * leaves the original log pending. */
+                SetHomeProtection(block->data, block->bytes, tag, original_tag, home_lsn);
+            } else {
+                SetHomeProtection(disk, block->bytes, tag, NTFSGet16(block->data + tag), NTFSGet64(block->data + 8));
+            }
         }
         if (!memcmp(disk, block->data, block->bytes))
             continue;
@@ -779,7 +807,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
         if (block->kind == RAW) {
             if (!BitmapChangesFit(image, block, disk))
                 return 0;
-        } else {
+        } else if (!index_image) {
             /* Keeping the original LSN preserves the redo decisions.
              * Keeping the fixup tag lets either sector be read after a
              * cut. The overlay still has the same logical contents. */
