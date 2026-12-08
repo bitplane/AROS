@@ -33,7 +33,9 @@ struct NTFSLogWalk {
     uint64_t torn_last, torn_end;
     uint64_t record_end_home;
     uint32_t record_end_offset;
-    uint64_t cached_home;
+    uint64_t cached_home, cached_source;
+    uint64_t *page_lsns;
+    const struct NTFSLogTailRepair *repair;
     uint64_t cached_last;
     uint8_t *page;
     uint8_t *candidate;
@@ -44,8 +46,21 @@ struct NTFSLogWalk {
 
 static int ReadPage(struct NTFSLogWalk *walk, uint64_t offset, uint8_t *page)
 {
-    return walk->source.read(walk->source.context, offset, page, walk->restart.record_page) &&
-        NTFSDecodeLogPage(page, &walk->restart);
+    const struct NTFSLogTailRepair *repair = walk->repair;
+    unsigned i;
+
+    if (repair) {
+        if (repair->erase_authority && repair->authority == offset)
+            return 0;
+        for (i = 0; i < repair->erase_count; ++i)
+            if (repair->erase[i] == offset)
+                return 0;
+    }
+    if (!walk->source.read(walk->source.context, offset, page, walk->restart.record_page))
+        return 0;
+    if (repair && repair->authority == offset)
+        memcpy(page, repair->sector, sizeof(repair->sector));
+    return NTFSDecodeLogPage(page, &walk->restart);
 }
 
 static uint64_t TailLSN(const struct NTFSLogWalk *walk, const uint8_t *page)
@@ -56,7 +71,7 @@ static uint64_t TailLSN(const struct NTFSLogWalk *walk, const uint8_t *page)
 /* Select the newest checked copy that can hold the requested LSN. */
 static int ChoosePage(struct NTFSLogWalk *walk, uint64_t home, uint64_t lsn)
 {
-    uint64_t last = 0;
+    uint64_t last = 0, source = home;
     int at_home = 0, ambiguous = 0;
     unsigned i;
 
@@ -84,12 +99,14 @@ static int ChoosePage(struct NTFSLogWalk *walk, uint64_t home, uint64_t lsn)
         } else {
             memcpy(walk->page, walk->candidate, walk->restart.record_page);
             last = tail->last;
+            source = tail->source;
             at_home = ambiguous = 0;
         }
     }
     if (last < lsn || ambiguous)
         return 0;
     walk->cached_home = home;
+    walk->cached_source = source;
     walk->cached_last = last;
     return 1;
 }
@@ -117,6 +134,8 @@ static int IndexPages(struct NTFSLogWalk *walk)
         if (!walk->source.read(walk->source.context, at, walk->page, page_bytes))
             return 0;
         last = at < walk->first ? TailLSN(walk, walk->page) : NTFSGet64(walk->page + 8);
+        if (walk->page_lsns && !memcmp(walk->page, "RCRD", 4))
+            walk->page_lsns[at / page_bytes] = last;
         if (!NTFSDecodeLogPage(walk->page, restart)) {
             /* A newer torn record page can hide changes after the last
              * complete record we can read. Do not treat that as the end. */
@@ -189,9 +208,11 @@ struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *source, const st
             walk->first >= r->size || both + r->record_page > scratch_bytes)
             goto fail;
         walk->candidate = walk->page + both;
+        if (limits && inspect_torn_tail && r->size / r->record_page <= SIZE_MAX / sizeof(*walk->page_lsns))
+            walk->page_lsns = calloc(r->size / r->record_page, sizeof(*walk->page_lsns));
     }
     if (!IndexPages(walk) || walk->restart.checkpoint > walk->newest ||
-        (!inspect_torn_tail && walk->torn_last > walk->newest))
+        (!inspect_torn_tail && (walk->torn_last > walk->newest || walk->torn_end > walk->newest)))
         goto fail;
     if (walk->restart.replay_floor &&
         (walk->restart.replay_floor > walk->newest || NTFSLogHasIncompleteTail(walk)))
@@ -208,6 +229,7 @@ void NTFSCloseLogWalk(struct NTFSLogWalk *walk)
     if (!walk)
         return;
     free(walk->record);
+    free(walk->page_lsns);
     free(walk->page);
     free(walk);
 }
@@ -229,7 +251,13 @@ uint64_t NTFSLogNewest(const struct NTFSLogWalk *walk)
 
 int NTFSLogHasIncompleteTail(const struct NTFSLogWalk *walk)
 {
-    return walk->last_page_lsn > walk->newest || walk->torn_last > walk->newest;
+    return walk->last_page_lsn > walk->newest || walk->torn_last > walk->newest || walk->torn_end > walk->newest;
+}
+
+int NTFSLogCanReplayIncompleteTail(const struct NTFSLogWalk *walk)
+{
+    return walk->restart.lsn <= walk->newest && walk->torn_last <= walk->newest &&
+        walk->torn_end <= walk->newest;
 }
 
 int NTFSReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogRecord *record)
@@ -307,20 +335,74 @@ int NTFSReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogReco
     return record->next > lsn;
 }
 
+static uint64_t IncompleteLSN(const struct NTFSLogWalk *walk)
+{
+    return walk->torn_last > walk->last_page_lsn ? walk->torn_last : walk->last_page_lsn;
+}
+
+/* Erasing an isolated start's trailing sectors can tear it on retry.
+ * Its first sector still proves the unfinished record. Never take the
+ * complete prefix from such a page. */
+static int ReadIsolatedTailStart(struct NTFSLogWalk *walk, uint64_t home, uint64_t lsn, unsigned at)
+{
+    const struct NTFSLogRestart *r = &walk->restart;
+    unsigned copies = r->major == 2 ? NTFS_LOG2_TAIL_PAGES : 0;
+    uint64_t copy = 0;
+    unsigned i, fixup, count;
+
+    if (!walk->page_lsns || home == walk->record_end_home || at != r->page_data ||
+        at > NTFS_LOG_SECTOR_BYTES - 2 || r->record_header > NTFS_LOG_SECTOR_BYTES - 2 - at)
+        return 0;
+
+    for (i = 0; i <= copies; ++i) {
+        uint64_t source = i ? 2u * r->system_page + (i - 1) * r->record_page : home;
+
+        if (walk->page_lsns[source / r->record_page] != lsn)
+            continue;
+        if (!walk->source.read(walk->source.context, source, walk->candidate, NTFS_LOG_SECTOR_BYTES))
+            return 0;
+        if (memcmp(walk->candidate, "RCRD", 4) || NTFSGet64(walk->candidate + 8) != lsn ||
+            (source != home && NTFSGet32(walk->candidate + NTFS_LOG2_PAGE_FILE_OFFSET) != home))
+            continue;
+        fixup = NTFSGet16(walk->candidate + 4);
+        count = NTFSGet16(walk->candidate + 6);
+        if (fixup < 40 || (fixup & 1) || count != r->record_page / NTFS_LOG_SECTOR_BYTES + 1 ||
+            fixup + 2u * count > at ||
+            NTFSGet16(walk->candidate + fixup) != NTFSGet16(walk->candidate + NTFS_LOG_SECTOR_BYTES - 2) ||
+            (NTFSGet32(walk->candidate + 16) & LOG_PAGE_RECORD_END) || NTFSGet16(walk->candidate + 24) != at)
+            continue;
+        if (copy) {
+            if (memcmp(walk->page + at, walk->candidate + at, r->record_header))
+                return 0;
+        } else {
+            memcpy(walk->page, walk->candidate, NTFS_LOG_SECTOR_BYTES);
+            copy = source;
+        }
+    }
+    if (!copy)
+        return 0;
+    walk->cached_home = 0;
+    walk->cached_last = lsn;
+    walk->cached_source = copy;
+    return 1;
+}
+
 /* Find a single unfinished multi-page record immediately after the
  * complete prefix. Neither restart nor a page's end LSN may publish it. */
-static int UnpublishedTail(struct NTFSLogWalk *walk, uint64_t *start, uint64_t *end, uint8_t *prefix)
+static int UnpublishedTail(struct NTFSLogWalk *walk, uint64_t *start, uint64_t *end,
+                            uint8_t *prefix, int allow_isolated_torn)
 {
     const struct NTFSLogRestart *r = &walk->restart;
     struct NTFSLogRecord last;
     const uint8_t *header;
     uint64_t offset, remaining, pages, distance;
+    uint64_t incomplete = IncompleteLSN(walk);
     unsigned at;
 
-    if (walk->last_page_lsn <= walk->newest || r->clean || r->replay_floor ||
-        r->lsn > walk->newest || walk->torn_last > walk->last_page_lsn ||
+    if (incomplete <= walk->newest || r->clean || r->replay_floor ||
+        r->lsn > walk->newest || (!allow_isolated_torn && walk->torn_last > walk->last_page_lsn) ||
         walk->torn_end > walk->newest || !NTFSReadLogRecord(walk, walk->newest, &last) ||
-        last.next != walk->last_page_lsn || (r->lsn == walk->newest && r->last_record_bytes != last.bytes))
+        last.next != incomplete || (r->lsn == walk->newest && r->last_record_bytes != last.bytes))
         return 0;
 
     /* Preserve the page on which the last complete record ended. */
@@ -342,8 +424,12 @@ static int UnpublishedTail(struct NTFSLogWalk *walk, uint64_t *start, uint64_t *
     at = offset % r->record_page;
     *start = offset - at;
     if (*start < walk->first || *start >= r->size || at < r->page_data ||
-        at > r->record_page - r->record_header || !ChoosePage(walk, *start, last.next) ||
-        walk->cached_last != last.next || NTFSGet16(walk->page + 24) != at)
+        at > r->record_page - r->record_header)
+        return 0;
+    if (!ChoosePage(walk, *start, last.next) &&
+        (!allow_isolated_torn || !ReadIsolatedTailStart(walk, *start, last.next, at)))
+        return 0;
+    if (walk->cached_last != last.next || NTFSGet16(walk->page + 24) != at)
         return 0;
     header = walk->page + at;
     remaining = NTFSGet32(header + 24);
@@ -361,6 +447,119 @@ static int UnpublishedTail(struct NTFSLogWalk *walk, uint64_t *start, uint64_t *
     return 1;
 }
 
+/* Mount repair keeps the physical end page intact. A tail copy can
+ * prove the unfinished record only if its complete prefix is also in
+ * the canonical home, because the copy may be erased before closure. */
+static int CheckMountPrefix(struct NTFSLogWalk *walk, uint8_t *prefix)
+{
+    const struct NTFSLogRestart *r = &walk->restart;
+    uint8_t *home = walk->candidate;
+
+    return NTFSDecodeLogPage(prefix, r) && ReadPage(walk, walk->record_end_home, home) &&
+        (NTFSGet32(home + 16) & LOG_PAGE_RECORD_END) && NTFSGet64(home + 32) == walk->newest &&
+        NTFSGet16(home + 24) == walk->record_end_offset &&
+        walk->record_end_offset >= r->page_data &&
+        !memcmp(prefix + r->page_data, home + r->page_data, walk->record_end_offset - r->page_data);
+}
+
+/* Only sector zero of the authority changes. It stays readable even
+ * if recovery stops after any of the other pages has been erased. */
+static int BuildTailAuthority(struct NTFSLogWalk *walk, uint64_t start, struct NTFSLogTailRepair *repair)
+{
+    const struct NTFSLogRestart *r = &walk->restart;
+
+    if (!walk->source.read(walk->source.context, repair->authority, repair->sector, sizeof(repair->sector)) ||
+        memcmp(repair->sector, "RCRD", 4) || NTFSGet64(repair->sector + 8) != IncompleteLSN(walk))
+        return 0;
+    if (start == walk->record_end_home) {
+        if (!(NTFSGet32(repair->sector + 16) & LOG_PAGE_RECORD_END) ||
+            NTFSGet64(repair->sector + 32) != walk->newest ||
+            NTFSGet16(repair->sector + 24) != walk->record_end_offset)
+            return 0;
+        NTFSPut64(repair->sector + 8, walk->newest);
+    } else {
+        if ((NTFSGet32(repair->sector + 16) & LOG_PAGE_RECORD_END) ||
+            NTFSGet16(repair->sector + 24) != r->page_data)
+            return 0;
+        memset(repair->sector, 0xff, sizeof(repair->sector));
+        repair->erase_authority = 1;
+    }
+    return 1;
+}
+
+struct NTFSLogTailRepair *NTFSPlanLogTailRepair(struct NTFSLogWalk *walk)
+{
+    const struct NTFSLogRestart *r = &walk->restart;
+    struct NTFSLogTailRepair *repair = NULL;
+    uint32_t bytes = r->record_page;
+    uint8_t *prefix;
+    uint64_t start, end, at, incomplete = IncompleteLSN(walk);
+    unsigned count = 0, i, kept = 0;
+    int ok = 0;
+
+    if (!walk->page_lsns)
+        return NULL;
+    prefix = malloc(bytes);
+    if (!prefix || !UnpublishedTail(walk, &start, &end, prefix, 1) || !CheckMountPrefix(walk, prefix))
+        goto done;
+    for (at = 2u * r->system_page; at < r->size; at += bytes)
+        if (walk->page_lsns[at / bytes] > walk->newest)
+            ++count;
+    if (!count)
+        goto done;
+    repair = malloc(sizeof(*repair) + (count - 1) * sizeof(*repair->erase));
+    if (!repair)
+        goto done;
+    repair->authority = walk->cached_source;
+    repair->page_bytes = bytes;
+    repair->erase_count = 0;
+    repair->erase_authority = 0;
+    if (walk->page_lsns[repair->authority / bytes] != incomplete ||
+        !BuildTailAuthority(walk, start, repair))
+        goto done;
+
+    for (at = 2u * r->system_page; at < r->size; at += bytes) {
+        uint64_t home = at, last = walk->page_lsns[at / bytes];
+
+        if (last <= walk->newest || at == repair->authority)
+            continue;
+        if (at < walk->first) {
+            if (r->major == 1 || !walk->source.read(walk->source.context, at, walk->page, NTFS_LOG_SECTOR_BYTES) ||
+                memcmp(walk->page, "RCRD", 4) || NTFSGet64(walk->page + 8) != last)
+                goto done;
+            home = NTFSGet32(walk->page + NTFS_LOG2_PAGE_FILE_OFFSET);
+        }
+        if (last != incomplete || at == walk->record_end_home ||
+            home < walk->first || home >= r->size || home % bytes ||
+            (start <= end ? home < start || home > end : home < start && home > end))
+            goto done;
+        repair->erase[repair->erase_count++] = at;
+    }
+
+    /* Verify every redo and undo using the same log-page view a mount
+     * sees after publication. No earlier record may need an erased page. */
+    for (i = 0; i < walk->tail_count; ++i) {
+        struct TailPage tail = walk->tails[i];
+
+        if (tail.source == repair->authority)
+            tail.last = repair->erase_authority ? 0 : NTFSGet64(repair->sector + 8);
+        if (tail.last && tail.last <= walk->newest)
+            walk->tails[kept++] = tail;
+    }
+    walk->tail_count = kept;
+    walk->last_page_lsn = walk->torn_last = walk->newest;
+    walk->repair = repair;
+    ok = 1;
+done:
+    walk->cached_home = 0;
+    free(prefix);
+    if (!ok) {
+        free(repair);
+        repair = NULL;
+    }
+    return repair;
+}
+
 /* The caller owns a disposable copy. Keep the verified prefix, and
  * erase only newer fragments in the unfinished record's page range. */
 int NTFSDiscardUnpublishedLogTail(struct NTFSLogWalk *walk,
@@ -372,7 +571,7 @@ int NTFSDiscardUnpublishedLogTail(struct NTFSLogWalk *walk,
     uint64_t start, end, at;
     int ok = 0;
 
-    if (!prefix || !UnpublishedTail(walk, &start, &end, prefix))
+    if (!prefix || !UnpublishedTail(walk, &start, &end, prefix, 0))
         goto done;
 
     memset(walk->candidate, 0xff, bytes);

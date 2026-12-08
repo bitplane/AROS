@@ -1619,8 +1619,38 @@ static int RecoveryMirrorCurrent(const struct NTFSLogImage *image)
     return ok;
 }
 
+static int PublishLogTailRepair(const struct NTFSLogImage *image, const struct NTFSLogTailRepair *repair)
+{
+    uint8_t erased[NTFS_LOG_SECTOR_BYTES];
+    unsigned i, at;
+
+    if (repair->erase_count || repair->erase_authority) {
+        memset(erased, 0xff, sizeof(erased));
+        /* Until their first sectors are erased, interrupted fragments
+         * still have the same LSN and can be identified on retry. */
+        for (i = 0; i < repair->erase_count + repair->erase_authority; ++i) {
+            uint64_t page = i < repair->erase_count ? repair->erase[i] : repair->authority;
+
+            for (at = sizeof(erased); at < repair->page_bytes; at += sizeof(erased))
+                if (!WriteStream(image, &image->log, page + at, erased, sizeof(erased)))
+                    return 0;
+        }
+        if (!NTFSLogImageFlush(image))
+            return 0;
+        for (i = 0; i < repair->erase_count; ++i)
+            if (!WriteStream(image, &image->log, repair->erase[i], erased, sizeof(erased)))
+                return 0;
+        if (repair->erase_count && !NTFSLogImageFlush(image))
+            return 0;
+    }
+    /* The checked first fragment is retired last. When it shares a
+     * page with the prefix, its other sectors and fixups stay intact. */
+    return WriteStream(image, &image->log, repair->authority, repair->sector, sizeof(repair->sector)) &&
+        NTFSLogImageFlush(image);
+}
+
 int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t newest, uint32_t newest_bytes,
-                                  const struct NTFSLogHomeSector *homes, unsigned count)
+                                  const struct NTFSLogHomeSector *homes, unsigned count, const struct NTFSLogTailRepair *repair)
 {
     uint8_t sectors[2][NTFS_LOG_SECTOR_BYTES];
     uint32_t peer, authority, page_bytes;
@@ -1642,6 +1672,8 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
         if (!NTFSLogImageWrite(image, homes[i].at, homes[i].data, NTFS_LOG_SECTOR_BYTES))
             return -1;
     if (count && !NTFSLogImageFlush(image))
+        return -1;
+    if (repair && !PublishLogTailRepair(image, repair))
         return -1;
 
     /* Keep the pending authority until its peer is durably closed. */

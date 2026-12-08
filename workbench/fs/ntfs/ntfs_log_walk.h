@@ -27,7 +27,7 @@ struct NTFSLogRecord {
     const uint8_t *data;
 };
 
-/* Allow a torn suffix to be examined only when repairing a disposable image. */
+/* Allow callers to examine a torn suffix before proving it unpublished. */
 struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *, const struct NTFSLogLimits *, int);
 const struct NTFSLogLimits *NTFSLogWalkLimits(const struct NTFSLogWalk *);
 void NTFSCloseLogWalk(struct NTFSLogWalk *);
@@ -36,6 +36,20 @@ uint64_t NTFSLogNewest(const struct NTFSLogWalk *);
 int NTFSLogHasIncompleteTail(const struct NTFSLogWalk *);
 /* The record data stays available until the next call on this walk. */
 int NTFSReadLogRecord(struct NTFSLogWalk *, uint64_t, struct NTFSLogRecord *);
+
+struct NTFSLogTailRepair {
+    uint64_t authority;
+    uint32_t page_bytes;
+    unsigned erase_count;
+    int erase_authority;
+    uint8_t sector[NTFS_LOG_SECTOR_BYTES];
+    uint64_t erase[];
+};
+
+/* Returns a plan and uses its post-repair view for subsequent reads.
+ * Keep the plan alive until the walk is closed. */
+struct NTFSLogTailRepair *NTFSPlanLogTailRepair(struct NTFSLogWalk *);
+int NTFSLogCanReplayIncompleteTail(const struct NTFSLogWalk *);
 
 int NTFSDiscardUnpublishedLogTail(struct NTFSLogWalk *,
                                   int (*)(void *, uint64_t, const uint8_t *, unsigned), void *);

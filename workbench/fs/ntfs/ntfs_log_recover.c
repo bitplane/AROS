@@ -43,6 +43,7 @@ struct NTFSLogReplay {
     const struct NTFSLogImage *image;
     uint64_t newest;
     uint32_t newest_bytes;
+    struct NTFSLogTailRepair *tail;
     uint64_t applied[2];
 };
 
@@ -518,6 +519,7 @@ void NTFSFreeLogRecovery(struct NTFSLogReplay *replay)
         free(replay->blocks[i]);
     }
     free(replay->blocks);
+    free(replay->tail);
     free(replay);
 }
 
@@ -711,16 +713,22 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     replay->geometry = NTFSLogImageGeometry(image);
     replay->blocks_limit = block_limit;
     replay->try_in_place = limits && io->write && io->flush;
-    walk = NTFSOpenLogWalk(source, limits, repair_tail);
+    walk = NTFSOpenLogWalk(source, limits, repair_tail || limits != NULL);
     if (!walk)
         goto done;
-    if (!limits && NTFSLogHasIncompleteTail(walk)) {
-        if (!repair_tail || !NTFSLogImageDiscardTail(image, walk))
-            goto done;
-        NTFSCloseLogWalk(walk);
-        walk = NTFSOpenLogWalk(source, limits, 0);
-        if (!walk || NTFSLogHasIncompleteTail(walk))
-            goto done;
+    if (NTFSLogHasIncompleteTail(walk)) {
+        if (limits) {
+            replay->tail = NTFSPlanLogTailRepair(walk);
+            if (!replay->tail && !NTFSLogCanReplayIncompleteTail(walk))
+                goto done;
+        } else {
+            if (!repair_tail || !NTFSLogImageDiscardTail(image, walk))
+                goto done;
+            NTFSCloseLogWalk(walk);
+            walk = NTFSOpenLogWalk(source, limits, 0);
+            if (!walk || NTFSLogHasIncompleteTail(walk))
+                goto done;
+        }
     }
     replay->newest = NTFSLogNewest(walk);
     if (!NTFSVisitLogUpdates(walk, &analysis, Apply, replay) || !EncodeUpdates(replay, limits != NULL))
@@ -828,7 +836,7 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
         struct NTFSLogHomeSector *homes = NULL;
         unsigned count = 0;
         int closed = image && PrepareRecoveryHomes(image, replay, &overlay, &updated, &homes, &count) ?
-            NTFSLogImageCloseMountRecovery(image, replay->newest, replay->newest_bytes, homes, count) : 0;
+            NTFSLogImageCloseMountRecovery(image, replay->newest, replay->newest_bytes, homes, count, replay->tail) : 0;
 
         free(homes);
         NTFSCloseLogImage(updated);
@@ -845,6 +853,8 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
     if (replay) {
         unsigned i, kept = 0;
 
+        free(replay->tail);
+        replay->tail = NULL;
         for (i = 0; i < replay->blocks_count; ++i) {
             struct Block *block = replay->blocks[i];
 

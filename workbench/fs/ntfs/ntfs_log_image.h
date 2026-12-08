@@ -16,6 +16,7 @@ struct NTFSImageIO {
 struct NTFSLogImage;
 struct NTFSLogReplay;
 struct NTFSLogWalk;
+struct NTFSLogTailRepair;
 
 #define NTFS_MOUNT_LOG_BYTES (16u * 1024 * 1024)
 
@@ -69,7 +70,7 @@ struct NTFSLogHomeSector {
 /* Returns 1 after publishing, 0 when the format cannot be safely closed
  * in place, or -1 after a write or flush error. */
 int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *, uint64_t, uint32_t,
-                                  const struct NTFSLogHomeSector *, unsigned);
+                                  const struct NTFSLogHomeSector *, unsigned, const struct NTFSLogTailRepair *);
 
 /* Returns -1 for hibernation, 0 for invalid metadata, 1 for supported data. */
 int NTFSLogImageCheckRecovery(const struct NTFSLogImage *);
