@@ -1037,17 +1037,14 @@ static void IncludeLSN(struct LogLSNScan *scan, const uint8_t *record)
         scan->newest = lsn;
 }
 
-static int CheckIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan,
-                          const uint8_t *attr, unsigned bytes)
+static int CheckSplitIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan,
+                               const uint8_t *file, const uint8_t *attr, unsigned bytes);
+
+static int ReadIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan)
 {
     uint64_t at;
 
-    if (!attr[8] || NTFSGet64(attr + 16))
-        return 0;
-    if (!NTFSGet64(attr + 48) && !NTFSGet64(attr + 56))
-        return 1; /* no initialized index blocks */
-    if (!DecodeStream(attr, bytes, image, &scan->stream) ||
-        scan->stream.size % sizeof(scan->page))
+    if (scan->stream.size % sizeof(scan->page))
         return 0;
     for (at = 0; at < scan->stream.size; at += sizeof(scan->page)) {
         if (!ReadStream(image, &scan->stream, at, scan->page, sizeof(scan->page)))
@@ -1061,6 +1058,17 @@ static int CheckIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *s
     return 1;
 }
 
+static int CheckIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan,
+                          const uint8_t *file, const uint8_t *attr, unsigned bytes)
+{
+    if (!attr[8])
+        return 0;
+    if (!NTFSGet64(attr + 16) && !NTFSGet64(attr + 48) && !NTFSGet64(attr + 56))
+        return 1; /* no initialized index blocks */
+    if (DecodeStream(attr, bytes, image, &scan->stream))
+        return ReadIndexLSNs(image, scan);
+    return CheckSplitIndexLSNs(image, scan, file, attr, bytes);
+}
 
 static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buffer,
                                  struct LogLSNScan *scan)
@@ -1099,7 +1107,7 @@ static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buff
                 unsigned bytes, type = NTFSGet32(attr);
 
                 if (scan && type == ATTRIBUTE_INDEX_ALLOCATION &&
-                    !CheckIndexLSNs(image, scan, attr, size))
+                    !CheckIndexLSNs(image, scan, record, attr, size))
                     return 0;
                 if (scan && type == ATTRIBUTE_INDEX_ROOT) {
                     value = ResidentValue(attr, size, &bytes);
@@ -1274,6 +1282,71 @@ static int DecodeIndexExtent(const struct NTFSLogImage *image, const uint8_t *at
         return 0;
     layout->next_vcn = end;
     return 1;
+}
+
+/* The MFT scan sees each continuation record independently. Use the
+ * directory's first extent for its initialized length, then read only
+ * the part mapped by the current extent. */
+static int CheckSplitIndexLSNs(const struct NTFSLogImage *image, struct LogLSNScan *scan,
+                               const uint8_t *file, const uint8_t *attr, unsigned bytes)
+{
+    uint8_t owner[FILE_RECORD_BYTES];
+    struct IndexExtentLayout layout = {0};
+    const uint8_t *head = NULL;
+    uint64_t reference = NTFSGet64(file + 32), vcn = NTFSGet64(attr + 16), start, end;
+    uint32_t cluster = image->geometry.cluster_bytes;
+    unsigned first, used, pos, size, head_bytes = 0;
+    int listed = 0;
+
+    if (image->geometry.index_bytes != sizeof(scan->page) || !HasFilenameIndexName(attr, bytes))
+        return 0;
+    if (reference) {
+        if (!ReadFileRecord(image, reference, owner, &first, &used) || NTFSGet64(owner + 32))
+            return 0;
+        file = owner;
+    } else if (!FileBounds(file, &first, &used)) {
+        return 0;
+    }
+    if (!(NTFSGet16(file + 22) & NTFS_RECORD_DIRECTORY))
+        return 0;
+    for (pos = first; (size = AttributeSize(file + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *candidate = file + pos;
+        uint32_t type = NTFSGet32(candidate);
+
+        if (type == ATTRIBUTE_LIST) {
+            if (listed || candidate[9])
+                return 0;
+            listed = 1;
+        } else if (type == ATTRIBUTE_INDEX_ALLOCATION && candidate[8] &&
+                   !NTFSGet64(candidate + 16) && HasFilenameIndexName(candidate, size)) {
+            if (head)
+                return 0;
+            head = candidate;
+            head_bytes = size;
+        }
+    }
+    if (!listed || used - pos < 4 || NTFSGet32(file + pos) != UINT32_MAX)
+        return 0;
+    if (vcn) {
+        if (!head || !DecodeIndexExtent(image, head, head_bytes, &scan->stream, &layout) ||
+            vcn < layout.next_vcn)
+            return 0;
+        layout.next_vcn = vcn;
+    } else if (head && head != attr) {
+        return 0;
+    }
+    if (!DecodeIndexExtent(image, attr, bytes, &scan->stream, &layout))
+        return 0;
+    start = vcn * cluster;
+    end = layout.next_vcn * cluster;
+    if (end > layout.bytes)
+        end = layout.bytes;
+    if (start >= end)
+        return 1; /* this extent only reserves space beyond the initialized index */
+    if (start % sizeof(scan->page))
+        return 0;
+    scan->stream.size = end - start;
+    return ReadIndexLSNs(image, scan);
 }
 
 static const uint8_t *ResidentIndexBitmap(const uint8_t *attr, unsigned attr_bytes, unsigned *value_bytes)
