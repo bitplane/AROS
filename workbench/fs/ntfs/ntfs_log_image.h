@@ -47,6 +47,18 @@ int NTFSLogImageSameStream(const struct NTFSLogImage *, const struct NTFSLogImag
 int NTFSLogImageCanRecover(const struct NTFSLogImage *);
 int NTFSLogImageFinishRecovery(const struct NTFSLogImage *, uint64_t, uint32_t);
 
+struct NTFSEFSStream;
+struct NTFSEFSInput {
+    struct NTFSLogSource encrypted;
+    uint64_t size, valid;
+    const uint8_t *metadata;
+    unsigned metadata_bytes;
+};
+
+struct NTFSEFSStream *NTFSOpenEFSStream(const struct NTFSLogImage *, uint64_t);
+const struct NTFSEFSInput *NTFSGetEFSInput(const struct NTFSEFSStream *);
+void NTFSCloseEFSStream(struct NTFSEFSStream *);
+
 struct NTFSLogHomeSector {
     uint64_t at;
     const uint8_t *data; /* Sector in an overlay block, held through publication. */

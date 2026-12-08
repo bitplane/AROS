@@ -39,6 +39,12 @@
 #define ATTRIBUTE_LIST_ENTRY_BYTES 26u
 #define ATTRIBUTE_LIST_MAX_BYTES (256u * 1024u)
 
+#ifdef NTFS_EFS_TOOL
+#define MAX_IMAGE_CLUSTER_SECTORS 128u
+#else
+#define MAX_IMAGE_CLUSTER_SECTORS 8u
+#endif
+
 struct DataRun {
     uint64_t lcn;
     uint64_t clusters;
@@ -75,8 +81,8 @@ static uint64_t RunInteger(const uint8_t *p, unsigned bytes)
     return value;
 }
 
-static int DecodeRuns(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
-                      struct DataStream *stream)
+static int DecodeRunsWithFlags(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
+                               struct DataStream *stream, uint16_t flags)
 {
     uint64_t lcn = 0, first = NTFSGet64(attribute + 16), vcn = first;
     uint32_t offset = NTFSGet16(attribute + 32);
@@ -84,7 +90,7 @@ static int DecodeRuns(const uint8_t *attribute, uint32_t bytes, const struct NTF
     unsigned name_bytes = 2u * attribute[9];
     const uint8_t *p, *end = attribute + bytes;
 
-    if (offset < 64 || offset >= bytes || first >= image->geometry.clusters || NTFSGet16(attribute + 12) ||
+    if (offset < 64 || offset >= bytes || first >= image->geometry.clusters || NTFSGet16(attribute + 12) != flags ||
         (name_bytes && (name_at < 64 || name_at > offset || name_bytes > offset - name_at)))
         return 0;
     stream->count = 0;
@@ -119,6 +125,12 @@ static int DecodeRuns(const uint8_t *attribute, uint32_t bytes, const struct NTF
         p += lcn_bytes;
     }
     return p < end && vcn > first && NTFSGet64(attribute + 24) == vcn - 1;
+}
+
+static int DecodeRuns(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
+                      struct DataStream *stream)
+{
+    return DecodeRunsWithFlags(attribute, bytes, image, stream, 0);
 }
 
 /* System streams and the attribute list itself need a complete run list. */
@@ -218,7 +230,7 @@ struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *io)
     sectors = NTFSGet64(boot + 40);
     mft = NTFSGet64(boot + 48);
     sectors_per_cluster = boot[13];
-    if (!sectors_per_cluster || sectors_per_cluster > 8 || (sectors_per_cluster & (sectors_per_cluster - 1)) ||
+    if (!sectors_per_cluster || sectors_per_cluster > MAX_IMAGE_CLUSTER_SECTORS || (sectors_per_cluster & (sectors_per_cluster - 1)) ||
         !sectors || sectors > io->volume.size / BOOT_SECTOR_BYTES ||
         (boot[64] != 246 && (boot[64] > 2 || boot[64] * sectors_per_cluster != 2)))
         return NULL;
@@ -340,6 +352,135 @@ static const uint8_t *ResidentValue(const uint8_t *attr, unsigned bytes, unsigne
         return NULL;
     return attr + value;
 }
+
+#ifdef NTFS_EFS_TOOL
+#define EFS_ATTRIBUTE 0x100u
+#define EFS_ENCRYPTED_DATA 0x4000u
+#define EFS_METADATA_LIMIT (256u * 1024u)
+
+/* The utility reads immutable images. Its ciphertext source is kept
+ * separate from the ordinary data path used by the mounted handler. */
+struct NTFSEFSStream {
+    struct NTFSEFSInput input;
+    struct DataStream data;
+    const struct NTFSLogImage *image;
+    uint8_t *metadata;
+};
+
+static int ReadEFSData(void *context, uint64_t offset, void *out, uint32_t bytes)
+{
+    const struct NTFSEFSStream *stream = context;
+
+    return ReadStream(stream->image, &stream->data, offset, out, bytes);
+}
+
+static int LoadEFSMetadata(struct NTFSEFSStream *stream, const uint8_t *attr, unsigned bytes)
+{
+    const uint8_t *resident = NULL;
+    unsigned length;
+
+    if (NTFSGet16(attr + 12))
+        return 0;
+    if (attr[8]) {
+        /* Use the data member as scratch before loading encrypted data. */
+        if (!DecodeStream(attr, bytes, stream->image, &stream->data) || stream->data.size > EFS_METADATA_LIMIT)
+            return 0;
+        length = stream->data.size;
+    } else {
+        resident = ResidentValue(attr, bytes, &length);
+        if (!resident)
+            return 0;
+        if (NTFSGet16(attr + 20) < NTFSGet16(attr + 10) + 8u)
+            return 0;
+    }
+    if (length < 4 || !(stream->metadata = malloc(length)))
+        return 0;
+    if (resident)
+        memcpy(stream->metadata, resident, length);
+    else if (!ReadEFSData(stream, 0, stream->metadata, length))
+        return 0;
+    stream->input.metadata = stream->metadata;
+    stream->input.metadata_bytes = length;
+    return 1;
+}
+
+struct NTFSEFSStream *NTFSOpenEFSStream(const struct NTFSLogImage *image, uint64_t record_number)
+{
+    static const uint8_t efs_name[] = { '$', 0, 'E', 0, 'F', 0, 'S', 0 };
+    uint8_t record[FILE_RECORD_BYTES];
+    const uint8_t *data = NULL, *metadata = NULL;
+    unsigned first, used, pos, bytes, data_bytes = 0, metadata_bytes = 0;
+    uint64_t allocated, logical, valid, sector_end;
+    struct NTFSEFSStream *stream;
+
+    if (record_number < 24 || record_number > NTFS_REFERENCE_RECORD ||
+        !ReadStream(image, &image->mft, record_number * FILE_RECORD_BYTES, record, sizeof(record)) ||
+        NTFSDecodeRecord(record, sizeof(record), "FILE") != NTFS_RECORD_OK ||
+        !FileBounds(record, &first, &used) || NTFSGet16(record + 22) != NTFS_RECORD_IN_USE ||
+        NTFSGet64(record + 32) ||
+        (NTFSGet16(record + 4) != 42 && NTFSGet32(record + 44) != record_number))
+        return NULL;
+
+    for (pos = first; (bytes = AttributeSize(record + pos, used - pos)) != 0; pos += bytes) {
+        const uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr);
+        unsigned name = NTFSGet16(attr + 10);
+
+        if (type == ATTRIBUTE_LIST || type == 0xc0u)
+            return NULL;
+        if (type == ATTRIBUTE_DATA && !attr[9]) {
+            if (data || !attr[8] || NTFSGet16(attr + 12) != EFS_ENCRYPTED_DATA || NTFSGet64(attr + 16))
+                return NULL;
+            data = attr;
+            data_bytes = bytes;
+        } else if (type == EFS_ATTRIBUTE && attr[9] == 4 && name >= (attr[8] ? 64u : 24u) &&
+                   name <= bytes && bytes - name >= sizeof(efs_name) &&
+                   !memcmp(attr + name, efs_name, sizeof(efs_name))) {
+            if (metadata)
+                return NULL;
+            metadata = attr;
+            metadata_bytes = bytes;
+        }
+    }
+    if (!data || !metadata || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return NULL;
+    allocated = NTFSGet64(data + 40);
+    logical = NTFSGet64(data + 48);
+    valid = NTFSGet64(data + 56);
+    if (allocated > image->io.volume.size || logical > allocated || valid > logical || valid > UINT64_MAX - 511)
+        return NULL;
+    sector_end = (valid + 511) & ~(uint64_t)511;
+    if (sector_end > allocated || !(stream = calloc(1, sizeof(*stream))))
+        return NULL;
+
+    stream->image = image;
+    if (!LoadEFSMetadata(stream, metadata, metadata_bytes) ||
+        !DecodeRunsWithFlags(data, data_bytes, image, &stream->data, EFS_ENCRYPTED_DATA) ||
+        allocated != (NTFSGet64(data + 24) + 1) * image->geometry.cluster_bytes) {
+        NTFSCloseEFSStream(stream);
+        return NULL;
+    }
+    stream->data.size = sector_end;
+    stream->input.encrypted = (struct NTFSLogSource){ stream, sector_end, ReadEFSData };
+    stream->input.size = logical;
+    stream->input.valid = valid;
+    return stream;
+}
+
+const struct NTFSEFSInput *NTFSGetEFSInput(const struct NTFSEFSStream *stream)
+{
+    return &stream->input;
+}
+
+void NTFSCloseEFSStream(struct NTFSEFSStream *stream)
+{
+    if (stream) {
+        free(stream->metadata);
+        free(stream);
+    }
+}
+
+#endif
 
 static const uint8_t *ReadAttributeList(const struct NTFSLogImage *image, const uint8_t *attr,
                                         unsigned attr_bytes, struct DataStream *stream,
