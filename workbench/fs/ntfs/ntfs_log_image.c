@@ -3422,7 +3422,7 @@ int NTFSLogImageNativePlacement(const struct NTFSLogImage *image)
 }
 
 int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restart, uint8_t *pages,
-                         unsigned count, const uint8_t *previous, int reuse)
+                         unsigned count, const uint8_t *previous, unsigned preceding, int reuse)
 {
     uint64_t start = image->log.runs[0].lcn * image->geometry.cluster_bytes;
     uint32_t bytes = count * NTFS_WRITE_LOG_PAGE;
@@ -3431,10 +3431,12 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
     uint64_t lsn;
     int tails_written;
 
-    if (!count || count > NTFS_STAGE_MAX_WRITES + 1 || image->log.size < end + NTFS_WRITE_LOG_PAGE ||
+    if (!count || count > NTFS_STAGE_MAX_WRITES + 1 || !preceding || preceding > NTFS_NATIVE_RECORDS ||
+        image->log.size < end + preceding * NTFS_WRITE_LOG_PAGE ||
         !(image->io.flush ? NTFSLogImageNativePlacement(image) : LogPlacementDisjoint(image)) ||
         (reuse && !ClearInactiveLog(image, end)) ||
-        !NTFSLogImageWrite(image, start + image->log.size - NTFS_WRITE_LOG_PAGE, previous, NTFS_WRITE_LOG_PAGE))
+        !NTFSLogImageWrite(image, start + image->log.size - preceding * NTFS_WRITE_LOG_PAGE,
+                           previous, preceding * NTFS_WRITE_LOG_PAGE))
         return 0;
 
     /* The 1.1 tail copies carry the home offset where the home page

@@ -534,8 +534,8 @@ static int ReadNativeVolume(void *context, uint64_t at, void *data, uint32_t byt
         !TransferDisk(volume, FALSE, at >> SECTORSIZE_SHIFT, bytes >> SECTORSIZE_SHIFT, data);
 }
 
-/* Allow one full pass over the largest log plus its restart and tail probes. */
-#define NATIVE_LOG_READ_BYTES (NTFS_NATIVE_LOG_BYTES + 64u * 1024)
+/* Allow a full pass plus restart probes and checks of each log replica. */
+#define NATIVE_LOG_READ_BYTES (NTFS_NATIVE_LOG_BYTES + 96u * 1024)
 #define NATIVE_METADATA_READ_BYTES (32u * 1024 * 1024)
 
 struct NativeWrite {
