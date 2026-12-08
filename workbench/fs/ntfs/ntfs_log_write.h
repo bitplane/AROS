@@ -59,6 +59,7 @@ int NTFSLogImageResidentWrite(const struct NTFSLogImage *, struct NTFSResidentWr
 int NTFSLogImageWriteLSN(const struct NTFSLogImage *, uint64_t *);
 int NTFSLogImageWriteLog(const struct NTFSLogImage *, const uint8_t *, uint8_t *, unsigned, const uint8_t *, int);
 int NTFSLogImageNativePlacement(const struct NTFSLogImage *);
+int NTFSLogImageWriteLogSectors(const struct NTFSLogImage *, uint64_t, const uint8_t *, unsigned);
 int NTFSLogImagePublishRestart(const struct NTFSLogImage *, unsigned, const uint8_t *);
 int NTFSLogImagePublishRestarts(const struct NTFSLogImage *, const uint8_t *);
 int NTFSLogImageFlush(const struct NTFSLogImage *);

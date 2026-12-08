@@ -1408,6 +1408,13 @@ int NTFSLogImageFlush(const struct NTFSLogImage *image)
     return image->io.flush && image->io.flush(image->io.volume.context);
 }
 
+/* Callers order these writes with NTFSLogImageFlush. */
+int NTFSLogImageWriteLogSectors(const struct NTFSLogImage *image, uint64_t at,
+                                const uint8_t *data, unsigned bytes)
+{
+    return WriteStream(image, &image->log, at, data, bytes);
+}
+
 int NTFSLogImagePublishRestart(const struct NTFSLogImage *image, unsigned copy, const uint8_t *restart)
 {
     return WriteStream(image, &image->log, copy * NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE) &&
