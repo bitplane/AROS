@@ -126,6 +126,7 @@ int NTFSDecodeLogRestart(uint8_t *page, uint32_t bytes, uint64_t stream_bytes,
     restart->clean = (NTFSGet16(area + 14) & LOG_CLEAN_DISMOUNT) ||
         restart->client == LOG_NO_CLIENT;
     restart->sequence_bits = NTFSGet32(area + 16);
+    restart->last_record_bytes = NTFSGet32(area + 32);
     restart->record_header = NTFSGet16(area + 36);
     restart->page_data = NTFSGet16(area + 38);
     array = NTFSGet16(area + 22);
@@ -266,6 +267,38 @@ static int CheckpointClosesLog(const struct NTFSLogSource *source, const struct 
     return 1;
 }
 
+/* Closing the log can publish a clean copy at the pending copy's LSN.
+ * Require the exact closure and verify that no later log record exists. */
+static int MatchesClosedRestart(const struct NTFSLogSource *source, uint8_t *page,
+                                 uint32_t scratch_bytes, uint32_t pending_offset,
+                                 const struct NTFSLogRestart *closed)
+{
+    uint32_t bytes = closed->system_page, record_page = closed->record_page;
+    uint64_t at = 2u * bytes, first_record = at + (closed->major == 1 ? 2u : 32u) * record_page;
+
+    if (bytes > scratch_bytes / 2 || !source->read(source->context, pending_offset, page, bytes))
+        return 0;
+    if (!NTFSCloseLogRestartPage(page, page + bytes, bytes, source->size, closed->lsn, closed->last_record_bytes))
+        return -1;
+    if (!source->read(source->context, bytes - pending_offset, page, bytes))
+        return 0;
+    if (memcmp(page, page + bytes, bytes) || closed->size != source->size ||
+        first_record >= closed->size || at % record_page || closed->size % record_page)
+        return -1;
+    for (; at < closed->size; at += record_page) {
+        unsigned last_offset = at < first_record && closed->major == 1 ? 32 : 8;
+
+        if (!source->read(source->context, at, page, NTFS_LOG_SECTOR_BYTES))
+            return 0;
+        /* The first sector may report a newer LSN even if a later
+         * sector of that page did not make it to disk. */
+        if (!memcmp(page, "RCRD", 4) && (NTFSGet64(page + last_offset) > closed->lsn ||
+            ((NTFSGet32(page + 16) & LOG_PAGE_RECORD_END) && NTFSGet64(page + 32) > closed->lsn)))
+            return -1;
+    }
+    return 1;
+}
+
 static int SelectLogRestart(const struct NTFSLogSource *source, const uint8_t *header,
                             uint8_t *page, uint32_t scratch_bytes, struct NTFSLogRestart *latest,
                             int recover)
@@ -294,7 +327,18 @@ static int SelectLogRestart(const struct NTFSLogSource *source, const uint8_t *h
     }
     if (first != 1 || second != 1 || !LogGeometryMatches(&a, &b))
         return 0;
-    if (a.lsn == b.lsn && (a.clean != b.clean || a.client != b.client ||
+    if (a.lsn == b.lsn && a.clean != b.clean) {
+        const struct NTFSLogRestart *closed = a.clean ? &a : &b;
+        uint32_t pending_offset = a.clean ? bytes : 0;
+        int matched = MatchesClosedRestart(source, page, scratch_bytes, pending_offset, closed);
+
+        if (matched != 1)
+            return matched;
+        *latest = *closed;
+        latest->restart_page_offset = bytes - pending_offset;
+        return 1;
+    }
+    if (a.lsn == b.lsn && (a.client != b.client ||
                          a.client_sequence != b.client_sequence || a.checkpoint != b.checkpoint))
         return -1;
     *latest = a.lsn >= b.lsn ? a : b;

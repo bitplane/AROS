@@ -31,6 +31,7 @@ struct NTFSLogRestart {
     uint32_t restart_page_offset;
     uint32_t record_page;
     uint32_t sequence_bits;
+    uint32_t last_record_bytes;
     uint16_t record_header;
     uint16_t page_data;
     uint16_t client;
