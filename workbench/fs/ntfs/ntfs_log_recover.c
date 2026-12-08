@@ -933,17 +933,20 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     if (!walk)
         goto done;
     if (NTFSLogHasIncompleteTail(walk)) {
-        if (limits) {
+        if (limits || (repair_tail && io->flush))
             replay->tail = NTFSPlanLogTailRepair(walk);
-            if (!replay->tail && !NTFSLogCanReplayIncompleteTail(walk))
-                goto done;
-        } else {
-            if (!repair_tail || !NTFSLogImageDiscardTail(image, walk))
-                goto done;
-            NTFSCloseLogWalk(walk);
-            walk = NTFSOpenLogWalk(source, limits, 0);
-            if (!walk || NTFSLogHasIncompleteTail(walk))
-                goto done;
+        if (!replay->tail) {
+            if (limits) {
+                if (!NTFSLogCanReplayIncompleteTail(walk))
+                    goto done;
+            } else {
+                if (!repair_tail || !NTFSLogImageDiscardTail(image, walk))
+                    goto done;
+                NTFSCloseLogWalk(walk);
+                walk = NTFSOpenLogWalk(source, limits, 0);
+                if (!walk || NTFSLogHasIncompleteTail(walk))
+                    goto done;
+            }
         }
     }
     replay->newest = NTFSLogNewest(walk);
@@ -1124,6 +1127,14 @@ int NTFSRecoverLogImage(const struct NTFSImageIO *io, uint64_t applied[2], int *
 
     if (!io->write || !(replay = PrepareLogRecovery(io, 32768, NULL, hibernated, NULL, 1)))
         return 0;
+    if (replay->tail) {
+        struct NTFSLogImage *original = NTFSOpenLogImage(io);
+        int repaired = original && NTFSLogImageApplyTailRepair(original, replay->tail);
+
+        NTFSCloseLogImage(original);
+        if (!repaired)
+            goto done;
+    }
     for (i = 0; i < replay->blocks_count; ++i) {
         const struct Block *block = replay->blocks[i];
 

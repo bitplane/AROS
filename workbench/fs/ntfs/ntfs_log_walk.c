@@ -210,7 +210,9 @@ struct NTFSLogWalk *NTFSOpenLogWalk(const struct NTFSLogSource *source, const st
             walk->first >= r->size || both + r->record_page > scratch_bytes)
             goto fail;
         walk->candidate = walk->page + both;
-        if (limits && inspect_torn_tail && r->size / r->record_page <= SIZE_MAX / sizeof(*walk->page_lsns))
+        /* Windows tail offsets are 32-bit. Bound the optional index to
+         * 8 MiB even when the offline tool reads an oversized log. */
+        if (inspect_torn_tail && r->size <= UINT32_MAX)
             walk->page_lsns = calloc(r->size / r->record_page, sizeof(*walk->page_lsns));
     }
     if (!IndexPages(walk) || walk->restart.checkpoint > walk->newest ||

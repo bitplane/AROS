@@ -49,6 +49,7 @@ int NTFSLogImageRetiredIndex(const struct NTFSLogImage *, const struct NTFSLogIm
 int NTFSLogImageRange(const struct NTFSLogImage *, uint64_t, unsigned);
 int NTFSLogImageSameStream(const struct NTFSLogImage *, const struct NTFSLogImage *);
 int NTFSLogImageCanRecover(const struct NTFSLogImage *);
+int NTFSLogImageApplyTailRepair(const struct NTFSLogImage *, const struct NTFSLogTailRepair *);
 int NTFSLogImageDiscardTail(struct NTFSLogImage *, struct NTFSLogWalk *);
 int NTFSLogImageFinishRecovery(const struct NTFSLogImage *, uint64_t, uint32_t);
 

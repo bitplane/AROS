@@ -1769,6 +1769,13 @@ static int RecoveryLogPlacement(const struct NTFSLogImage *image)
     return 1;
 }
 
+/* The caller owns a private copy, so a fragmented log is acceptable
+ * once its runs have been checked for overlap. */
+int NTFSLogImageApplyTailRepair(const struct NTFSLogImage *image, const struct NTFSLogTailRepair *repair)
+{
+    return RecoveryLogPlacement(image) && PublishLogTailRepair(image, repair);
+}
+
 /* The caller must discard its private copy if any tail write fails. */
 int NTFSLogImageDiscardTail(struct NTFSLogImage *image, struct NTFSLogWalk *walk)
 {
