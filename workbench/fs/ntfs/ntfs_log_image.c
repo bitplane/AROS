@@ -1624,6 +1624,18 @@ static int PublishLogTailRepair(const struct NTFSLogImage *image, const struct N
     uint8_t erased[NTFS_LOG_SECTOR_BYTES];
     unsigned i, at;
 
+    if (repair->prefix) {
+        /* Keep the checked tail intact while installing the home.
+         * The new tag only becomes visible with the first sector. */
+        for (at = NTFS_LOG_SECTOR_BYTES; at < repair->page_bytes; at += NTFS_LOG_SECTOR_BYTES)
+            if (!WriteStream(image, &image->log, repair->prefix_home + at,
+                             repair->prefix + at, NTFS_LOG_SECTOR_BYTES))
+                return 0;
+        if (!NTFSLogImageFlush(image) ||
+            !WriteStream(image, &image->log, repair->prefix_home, repair->prefix, NTFS_LOG_SECTOR_BYTES) ||
+            !NTFSLogImageFlush(image))
+            return 0;
+    }
     if (repair->erase_count || repair->erase_authority) {
         memset(erased, 0xff, sizeof(erased));
         /* Until their first sectors are erased, interrupted fragments

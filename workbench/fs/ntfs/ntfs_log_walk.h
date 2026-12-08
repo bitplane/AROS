@@ -40,6 +40,8 @@ int NTFSReadLogRecord(struct NTFSLogWalk *, uint64_t, struct NTFSLogRecord *);
 
 struct NTFSLogTailRepair {
     uint64_t authority;
+    uint64_t prefix_home;
+    const uint8_t *prefix; /* Optional encoded home image after the erase list. */
     uint32_t page_bytes;
     unsigned erase_count;
     int erase_authority;
