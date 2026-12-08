@@ -39,7 +39,11 @@ struct NTFSLogReplay {
     uint64_t newest;
     uint32_t newest_bytes;
     uint64_t applied[2];
-    struct NTFSImageIO source;
+};
+
+struct RecoveryView {
+    const struct NTFSLogSource *source;
+    const struct NTFSLogReplay *replay;
 };
 
 static const char *BlockMagic(enum Kind kind)
@@ -86,8 +90,8 @@ static struct Block *LoadBlock(struct NTFSLogReplay *replay, uint64_t at, uint64
         return NULL;
     *block = (struct Block){
         .at = at, .vbo = vbo, .target = *target, .bytes = bytes, .kind = kind,
-        .fixed_replay = replay->try_in_place && kind == FILE_RECORD &&
-            vbo / RECOVERY_FILE_BYTES >= FIRST_USER_FILE_RECORD
+        .fixed_replay = replay->try_in_place && (kind == INDEX_RECORD ||
+            (kind == FILE_RECORD && vbo / RECOVERY_FILE_BYTES >= FIRST_USER_FILE_RECORD))
     };
     if (!NTFSLogImageRead(replay->image, at, block->data, bytes)) {
         free(block);
@@ -271,7 +275,8 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
      * original home LSN. Check every operation that can change it. */
     if (block->fixed_replay && (!block->valid || update->redo != patch.operation ||
         update->undo != patch.operation || update->redo_present != update->redo_bytes ||
-        !NTFSLogIsFixedFilePatch(block->data, size, &patch)))
+        !(kind == FILE_RECORD ? NTFSLogIsFixedFilePatch(block->data, size, &patch) :
+          NTFSLogIsFixedIndexPatch(block->data, size, &patch, target->file))))
         block->fixed_replay = 0;
     initialize = patch.bytes >= 4 &&
         (patch.operation == NTFS_LOG_INITIALIZE_FILE ||
@@ -378,12 +383,12 @@ void NTFSOverlayLogRecovery(const struct NTFSLogReplay *replay, uint64_t at, voi
 
 static int ReadOverlay(void *context, uint64_t at, void *data, uint32_t bytes)
 {
-    struct NTFSLogReplay *replay = context;
-    const struct NTFSLogSource *source = &replay->source.volume;
+    const struct RecoveryView *view = context;
+    const struct NTFSLogSource *source = view->source;
 
     if (!source->read(source->context, at, data, bytes))
         return 0;
-    NTFSOverlayLogRecovery(replay, at, data, bytes);
+    NTFSOverlayLogRecovery(view->replay, at, data, bytes);
     return 1;
 }
 
@@ -422,7 +427,20 @@ static int BitmapChangesFit(const struct NTFSLogImage *image, const struct Block
     return !memcmp(disk + end, block->data + end, block->bytes - end);
 }
 
+/* Only durable publication needs ownership in both views. Perform
+ * these optional reads after the ordinary overlay has been verified. */
+static int CheckIndexHome(const struct NTFSLogImage *image, const struct Block *block,
+                          const struct NTFSImageIO *overlay, struct NTFSLogImage **updated)
+{
+    if (!NTFSLogImageOwnsIndexBlock(image, block->target.file, block->vbo, block->at, block->bytes))
+        return 0;
+    if (!*updated)
+        *updated = NTFSOpenLogImage(overlay);
+    return *updated && NTFSLogImageOwnsIndexBlock(*updated, block->target.file, block->vbo, block->at, block->bytes);
+}
+
 static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct NTFSLogReplay *replay,
+                                 const struct NTFSImageIO *overlay, struct NTFSLogImage **updated,
                                  struct NTFSLogHomeSector **homes, unsigned *count)
 {
     uint8_t disk[4096];
@@ -450,7 +468,8 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
         }
         if (!memcmp(disk, block->data, block->bytes))
             continue;
-        if (!block->fixed_replay || block->bytes % NTFS_LOG_SECTOR_BYTES)
+        if (!block->fixed_replay || block->bytes % NTFS_LOG_SECTOR_BYTES ||
+            (block->kind == INDEX_RECORD && !CheckIndexHome(image, block, overlay, updated)))
             return 0;
         if (block->kind == RAW) {
             if (!BitmapChangesFit(image, block, disk))
@@ -493,6 +512,7 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     uint8_t header[NTFS_LOG_SECTOR_BYTES];
     const struct NTFSLogSource *source;
     struct NTFSImageIO overlay;
+    struct RecoveryView view;
     uint32_t scratch_bytes;
     void *scratch;
     enum NTFSLogState state;
@@ -535,7 +555,6 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     replay = calloc(1, sizeof(*replay));
     if (!replay)
         goto done;
-    replay->source = *io;
     replay->image = image;
     replay->geometry = NTFSLogImageGeometry(image);
     replay->blocks_limit = block_limit;
@@ -546,7 +565,8 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     replay->newest = NTFSLogNewest(walk);
     if (!NTFSVisitLogUpdates(walk, &analysis, Apply, replay) || !EncodeUpdates(replay, limits != NULL))
         goto done;
-    overlay = (struct NTFSImageIO){ .volume = { replay, io->volume.size, ReadOverlay } };
+    view = (struct RecoveryView){ &io->volume, replay };
+    overlay = (struct NTFSImageIO){ .volume = { &view, io->volume.size, ReadOverlay } };
     updated = NTFSOpenLogImage(&overlay);
     if (!updated || !NTFSLogImageSameStream(image, updated) ||
         !VerifyTargets(replay, updated))
@@ -568,7 +588,6 @@ done:
     /* Only the prepared sector contents are used after returning. */
     replay->image = NULL;
     replay->geometry = NULL;
-    replay->source = (struct NTFSImageIO){0};
     if (status)
         *status = NTFS_MOUNT_REPLAY_READY;
     return replay;
@@ -643,13 +662,16 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
         return NULL;
     }
     if (replay && replay->newest_bytes && replay->try_in_place) {
-        struct NTFSLogImage *image = NTFSOpenLogImage(&bounded);
+        struct RecoveryView view = { &bounded.volume, replay };
+        const struct NTFSImageIO overlay = { .volume = { &view, bounded.volume.size, ReadOverlay } };
+        struct NTFSLogImage *image = NTFSOpenLogImage(&bounded), *updated = NULL;
         struct NTFSLogHomeSector *homes = NULL;
         unsigned count = 0;
-        int closed = image && PrepareRecoveryHomes(image, replay, &homes, &count) ?
+        int closed = image && PrepareRecoveryHomes(image, replay, &overlay, &updated, &homes, &count) ?
             NTFSLogImageCloseMountRecovery(image, replay->newest, replay->newest_bytes, homes, count) : 0;
 
         free(homes);
+        NTFSCloseLogImage(updated);
         NTFSCloseLogImage(image);
         if (closed > 0) {
             NTFSFreeLogRecovery(replay);

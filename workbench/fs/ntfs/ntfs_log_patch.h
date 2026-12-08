@@ -17,6 +17,7 @@ struct NTFSLogPatch {
 };
 
 int NTFSLogIsFixedFilePatch(const uint8_t *, unsigned, const struct NTFSLogPatch *);
+int NTFSLogIsFixedIndexPatch(const uint8_t *, unsigned, const struct NTFSLogPatch *, uint64_t);
 int NTFSLogPatchFile(uint8_t *, unsigned, const struct NTFSLogPatch *);
 int NTFSLogPatchIndex(uint8_t *, unsigned, const struct NTFSLogPatch *);
 

@@ -142,7 +142,7 @@ static int ChangeEntry(uint8_t *block, unsigned pos, unsigned length, const stru
     }
 }
 
-static int IndexBlockEntries(uint8_t *block, unsigned size, struct IndexEntries *index)
+static int IndexBlockEntries(const uint8_t *block, unsigned size, struct IndexEntries *index)
 {
     return GetIndexEntries(block, size, INDEX_HEADER, index) &&
         index->first >= NTFSGet16(block + 4) + 2u * NTFSGet16(block + 6);
@@ -288,27 +288,47 @@ static int ChangesBasicFlags(const uint8_t *value, unsigned offset, const struct
     return 1;
 }
 
+static int FixedIndexName(const uint8_t *block, const struct IndexEntries *index, unsigned pos,
+                          const struct NTFSLogPatch *patch, uint64_t owner)
+{
+    const uint8_t *entry, *key;
+    unsigned bytes;
+
+    if (patch->bytes != FILE_NAME_DUPLICATE_BYTES || patch->replaced != patch->bytes ||
+        !FindIndexEntry(block, index, pos))
+        return 0;
+    entry = block + pos;
+    key = entry + INDEX_ENTRY_HEADER;
+    bytes = NTFSGet16(entry + 10);
+    /* ChangeEntry stores the duplicate fields at key byte 8.
+     * Preserve storage flags and the trailing EA or reparse field. */
+    return !(NTFSGet16(entry + 12) & INDEX_ENTRY_END) &&
+        bytes >= 66 && bytes == 66u + 2u * key[64] && (!owner || NTFSGet64(key) == owner) &&
+        ChangesBasicFlags(key, FILE_NAME_DUPLICATE_OFFSET, patch, FILE_NAME_FLAGS_OFFSET) &&
+        !memcmp(key + 60, patch->data + FILE_NAME_DUPLICATE_BYTES - 4, 4);
+}
+
 static int FixedRootName(const uint8_t *file, unsigned at, unsigned length, const struct NTFSLogPatch *patch)
 {
     static const uint8_t i30[] = { '$', 0, 'I', 0, '3', 0, '0', 0 };
-    const uint8_t *attr = file + at, *entry;
+    const uint8_t *attr = file + at;
     unsigned name = NTFSGet16(attr + 10), value = NTFSGet16(attr + 20);
-    unsigned pos = at + patch->attribute_offset, key;
     struct IndexEntries index;
 
-    if (!GetRootEntries(file, at, length, &index) || attr[9] != 4 || name < 24 ||
-        !Fits(name, sizeof(i30), value) || memcmp(attr + name, i30, sizeof(i30)) ||
-        NTFSGet32(attr + value) != ATTRIBUTE_FILE_NAME || NTFSGet32(attr + value + 4) != 1 ||
-        !FindIndexEntry(file, &index, pos))
-        return 0;
-    entry = file + pos;
-    key = NTFSGet16(entry + 10);
-    /* ChangeEntry writes the duplicated information at key byte 8.
-     * Preserve storage flags and the last four bytes (EA or reparse data). */
-    return !(NTFSGet16(entry + 12) & INDEX_ENTRY_END) &&
-        key >= 66 && key == 66u + 2u * entry[INDEX_ENTRY_HEADER + 64] &&
-        ChangesBasicFlags(entry + INDEX_ENTRY_HEADER, FILE_NAME_DUPLICATE_OFFSET, patch, FILE_NAME_FLAGS_OFFSET) &&
-        !memcmp(entry + INDEX_ENTRY_HEADER + 60, patch->data + FILE_NAME_DUPLICATE_BYTES - 4, 4);
+    return GetRootEntries(file, at, length, &index) && attr[9] == 4 && name >= 24 &&
+        Fits(name, sizeof(i30), value) && !memcmp(attr + name, i30, sizeof(i30)) &&
+        NTFSGet32(attr + value) == ATTRIBUTE_FILE_NAME && NTFSGet32(attr + value + 4) == 1 &&
+        FixedIndexName(file, &index, at + patch->attribute_offset, patch, 0);
+}
+
+int NTFSLogIsFixedIndexPatch(const uint8_t *block, unsigned size, const struct NTFSLogPatch *patch,
+                             uint64_t owner)
+{
+    struct IndexEntries index;
+
+    return patch->operation == NTFS_LOG_UPDATE_INDEX_NAME && owner >> 48 &&
+        IndexBlockEntries(block, size, &index) &&
+        FixedIndexName(block, &index, patch->record_offset + patch->attribute_offset, patch, owner);
 }
 
 /* A log record can include more of the value than it changes. Compare
@@ -350,7 +370,7 @@ int NTFSLogIsFixedFilePatch(const uint8_t *file, unsigned size, const struct NTF
         !FindAttribute(file, first, used, patch->record_offset, &length) || !length)
         return 0;
     if (patch->operation == NTFS_LOG_UPDATE_ROOT_NAME)
-        return flags == 3 && patch->bytes == FILE_NAME_DUPLICATE_BYTES && FixedRootName(file, patch->record_offset, length, patch);
+        return flags == 3 && FixedRootName(file, patch->record_offset, length, patch);
     if (patch->operation != NTFS_LOG_UPDATE_RESIDENT)
         return 0;
     attr = file + patch->record_offset;

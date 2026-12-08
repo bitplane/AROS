@@ -311,16 +311,24 @@ static int StreamPlacement(const struct NTFSLogImage *image, const struct DataSt
 {
     unsigned i;
 
-    for (i = 0; i < stream->count; ++i) {
+    for (i = 0; bytes && i < stream->count; ++i) {
         const struct DataRun *run = &stream->runs[i];
         uint64_t extent = run->clusters * image->geometry.cluster_bytes;
         uint64_t start = run->lcn * image->geometry.cluster_bytes;
+        unsigned part;
 
-        if (at < extent)
-            return physical == start + at && bytes <= extent - at;
-        at -= extent;
+        if (at >= extent) {
+            at -= extent;
+            continue;
+        }
+        if (physical != start + at)
+            return 0;
+        part = extent - at < bytes ? (unsigned)(extent - at) : bytes;
+        bytes -= part;
+        physical += part;
+        at = 0;
     }
-    return 0;
+    return !bytes;
 }
 
 static const uint8_t *ResidentValue(const uint8_t *attr, unsigned bytes, unsigned *size)
@@ -375,6 +383,27 @@ struct TargetRange {
     unsigned bytes;
 };
 
+/* A logged block can straddle extent boundaries, but its used portion
+ * in each extent must still map to consecutive physical bytes. */
+static int CoverStreamRange(const struct NTFSLogImage *image, const struct DataStream *stream,
+                            uint64_t first, uint64_t end, const struct TargetRange *target,
+                            unsigned *covered)
+{
+    uint64_t start = first > target->offset ? first : target->offset;
+    uint64_t skip = start - target->offset;
+    unsigned part;
+
+    if (start >= end || skip >= target->bytes)
+        return 1;
+    part = target->bytes - (unsigned)skip;
+    if (part > end - start)
+        part = (unsigned)(end - start);
+    if (!StreamPlacement(image, stream, start - first, target->physical + skip, part))
+        return 0;
+    *covered += part;
+    return 1;
+}
+
 static int ReadSystemRecord(const struct NTFSLogImage *image, unsigned id, uint8_t *record,
                             unsigned *first, unsigned *used)
 {
@@ -411,10 +440,11 @@ static const uint8_t *FindListExtent(const uint8_t *record, unsigned first, unsi
         const uint8_t *attr = record + pos;
         unsigned name_at = NTFSGet16(attr + 10);
 
-        if (NTFSGet32(attr) != NTFSGet32(entry) || !attr[8] || NTFSGet64(attr + 16) != vcn ||
+        if (NTFSGet32(attr) != NTFSGet32(entry) ||
+            (attr[8] ? NTFSGet64(attr + 16) != vcn : vcn != 0) ||
             (!vcn && NTFSGet16(attr + 14) != NTFSGet16(entry + 24)) || 2u * attr[9] != name_bytes)
             continue;
-        if (name_bytes && (name_at < 64 || name_at > size || name_bytes > size - name_at ||
+        if (name_bytes && (name_at < (attr[8] ? 64u : 24u) || name_at > size || name_bytes > size - name_at ||
                            memcmp(attr + name_at, entry + entry[7], name_bytes)))
             continue;
         *bytes = size;
@@ -430,8 +460,7 @@ static int TargetInListStream(const struct NTFSLogImage *image, uint64_t referen
     uint8_t record[FILE_RECORD_BYTES];
     uint64_t next_vcn = 0, allocated_clusters = 0;
     uint32_t cluster_bytes = image->geometry.cluster_bytes;
-    uint64_t target_vcn = target->offset / cluster_bytes;
-    int matched = 0;
+    unsigned covered = 0;
 
     for (; entry < end; entry += NTFSGet16(entry + 4)) {
         const uint8_t *attr;
@@ -442,7 +471,7 @@ static int TargetInListStream(const struct NTFSLogImage *image, uint64_t referen
             NTFSGet64(record + 32) != (extended_ref == reference ? 0 : reference))
             return 0;
         attr = FindListExtent(record, first, used, entry, &size);
-        if (!attr || !DecodeRuns(attr, size, image, stream))
+        if (!attr || !attr[8] || !DecodeRuns(attr, size, image, stream))
             return 0;
         if (!vcn) {
             uint64_t allocated = NTFSGet64(attr + 40);
@@ -456,13 +485,12 @@ static int TargetInListStream(const struct NTFSLogImage *image, uint64_t referen
         next_vcn = NTFSGet64(attr + 24) + 1;
         if (next_vcn > allocated_clusters)
             return 0;
-        if (vcn <= target_vcn && target_vcn < next_vcn)
-            matched = StreamPlacement(image, stream, target->offset - vcn * cluster_bytes,
-                                      target->physical, target->bytes);
+        if (!CoverStreamRange(image, stream, vcn * cluster_bytes, next_vcn * cluster_bytes, target, &covered))
+            return 0;
     }
     /* A matching address in one extent is insufficient if the stream
      * has a gap, overlap, or incomplete allocation elsewhere. */
-    return matched && next_vcn == allocated_clusters;
+    return covered == target->bytes && next_vcn == allocated_clusters;
 }
 
 static int TargetInList(const struct NTFSLogImage *image, uint64_t reference,
@@ -882,13 +910,168 @@ static int VisitRootKey(void *context, const uint8_t *key, unsigned bytes, const
     return 1;
 }
 
+static int IsFilenameIndexName(const uint8_t *name, unsigned units)
+{
+    static const uint8_t i30[] = { '$', 0, 'I', 0, '3', 0, '0', 0 };
+
+    return units == 4 && !memcmp(name, i30, sizeof(i30));
+}
+
 static int HasFilenameIndexName(const uint8_t *attr, unsigned bytes)
 {
-    static const uint8_t name[] = { '$', 0, 'I', 0, '3', 0, '0', 0 };
     unsigned at = NTFSGet16(attr + 10);
 
-    return attr[9] == 4 && at >= (attr[8] ? 64u : 24u) && at <= bytes &&
-        sizeof(name) <= bytes - at && !memcmp(attr + at, name, sizeof(name));
+    return at >= (attr[8] ? 64u : 24u) && at <= bytes && bytes - at >= 8 &&
+        IsFilenameIndexName(attr + at, attr[9]);
+}
+
+struct IndexExtentProof {
+    uint64_t next_vcn, clusters;
+    unsigned covered;
+    int found, resident;
+};
+
+/* Check the actual $I30 stream, including the slot's allocation bit.
+ * A free slot can still contain an INDX page from an earlier use. */
+static int CheckIndexExtent(const struct NTFSLogImage *image, const struct TargetRange *block,
+                             const uint8_t *attr, unsigned bytes, struct DataStream *runs,
+                             struct IndexExtentProof proof[2])
+{
+    const uint32_t cluster = image->geometry.cluster_bytes;
+    const int bitmap = NTFSGet32(attr) == ATTRIBUTE_BITMAP;
+    const uint64_t bit = block->offset / block->bytes;
+    const uint64_t offset = bitmap ? bit / 8 : block->offset;
+    struct IndexExtentProof *p = &proof[bitmap];
+    uint64_t vcn, end;
+
+    if (p->resident || NTFSGet16(attr + 12))
+        return 0;
+    if (!attr[8]) {
+        unsigned name = NTFSGet16(attr + 10), start = NTFSGet16(attr + 20);
+        const uint8_t *value = ResidentValue(attr, bytes, &bytes);
+
+        if (!bitmap || p->next_vcn || !value || offset >= bytes || name > start || start - name < 8)
+            return 0;
+        p->resident = 1;
+        p->found = (value[offset] >> (bit & 7)) & 1;
+        return 1;
+    }
+    vcn = NTFSGet64(attr + 16);
+    if (vcn != p->next_vcn || !DecodeRuns(attr, bytes, image, runs))
+        return 0;
+    if (!vcn) {
+        uint64_t allocated = NTFSGet64(attr + 40), size = NTFSGet64(attr + 48);
+        unsigned needed = bitmap ? 1 : block->bytes;
+
+        if (allocated % cluster || size > allocated || size != NTFSGet64(attr + 56) ||
+            offset > size || needed > size - offset)
+            return 0;
+        p->clusters = allocated / cluster;
+        if (p->clusters > image->geometry.clusters)
+            return 0;
+    }
+    end = NTFSGet64(attr + 24) + 1;
+    if (end > p->clusters || (bitmap && OverlapsStream(image, runs, block->physical, block->bytes)))
+        return 0;
+    p->next_vcn = end;
+    if (!bitmap)
+        return CoverStreamRange(image, runs, vcn * cluster, end * cluster, block, &p->covered);
+    if (offset / cluster >= vcn && offset / cluster < end) {
+        uint8_t sector[BOOT_SECTOR_BYTES];
+        unsigned within = offset % BOOT_SECTOR_BYTES;
+
+        runs->size = (end - vcn) * cluster;
+        if (!ReadStream(image, runs, offset - vcn * cluster - within, sector, sizeof(sector)))
+            return 0;
+        p->found = (sector[within] >> (bit & 7)) & 1;
+    }
+    return 1;
+}
+
+static int CheckIndexList(const struct NTFSLogImage *image, uint64_t reference,
+                          const struct TargetRange *block, const uint8_t *list_attr, unsigned list_bytes,
+                          struct DataStream *runs, struct IndexExtentProof proof[2])
+{
+    uint8_t record[FILE_RECORD_BYTES], *storage = NULL;
+    const uint8_t *list = ReadAttributeList(image, list_attr, list_bytes, runs, &storage, &list_bytes);
+    unsigned i, size;
+    int ok = 0;
+
+    if (!list)
+        goto done;
+    for (i = 0; i < list_bytes; i += size) {
+        const uint8_t *entry = list + i, *attr;
+        unsigned first, used, bytes;
+        uint64_t owner;
+        uint32_t type;
+
+        size = AttributeListEntrySize(entry, list_bytes - i);
+        if (!size)
+            goto done;
+        type = NTFSGet32(entry);
+        if ((type != ATTRIBUTE_INDEX_ALLOCATION && type != ATTRIBUTE_BITMAP) ||
+            entry[6] != 4 || !IsFilenameIndexName(entry + entry[7], entry[6]))
+            continue;
+        owner = NTFSGet64(entry + 16);
+        if (!ReadFileRecord(image, owner, record, &first, &used) ||
+            NTFSGet64(record + 32) != (owner == reference ? 0 : reference))
+            goto done;
+        attr = FindListExtent(record, first, used, entry, &bytes);
+        if (!attr || !CheckIndexExtent(image, block, attr, bytes, runs, proof))
+            goto done;
+    }
+    ok = 1;
+done:
+    free(storage);
+    return ok;
+}
+
+int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *image, uint64_t reference,
+                               uint64_t at, uint64_t physical, unsigned bytes)
+{
+    uint8_t record[FILE_RECORD_BYTES];
+    const uint8_t *attrs[2] = {NULL, NULL}, *list = NULL;
+    const struct TargetRange block = { .offset = at, .physical = physical, .bytes = bytes };
+    struct IndexExtentProof proof[2] = {0};
+    struct DataStream *runs;
+    unsigned first, used, pos, size, sizes[2], list_bytes = 0;
+    int ok;
+
+    if (!bytes || bytes != image->geometry.index_bytes || at % bytes ||
+        !NTFSLogImageRange(image, physical, bytes) || OverlapsStream(image, &image->mft, physical, bytes) ||
+        !ReadFileRecord(image, reference, record, &first, &used) || NTFSGet64(record + 32) ||
+        !(NTFSGet16(record + 22) & NTFS_RECORD_DIRECTORY))
+        return 0;
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr);
+        int bitmap = type == ATTRIBUTE_BITMAP;
+
+        if (type == ATTRIBUTE_LIST) {
+            if (list || attr[9])
+                return 0;
+            list = attr;
+            list_bytes = size;
+        } else if ((type == ATTRIBUTE_INDEX_ALLOCATION || bitmap) && HasFilenameIndexName(attr, size)) {
+            if (attrs[bitmap])
+                return 0;
+            attrs[bitmap] = attr;
+            sizes[bitmap] = size;
+        }
+    }
+    if (used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return 0;
+    runs = malloc(sizeof(*runs));
+    if (!runs)
+        return 0;
+    if (list)
+        ok = CheckIndexList(image, reference, &block, list, list_bytes, runs, proof);
+    else
+        ok = attrs[0] && attrs[1] && CheckIndexExtent(image, &block, attrs[0], sizes[0], runs, proof) &&
+            CheckIndexExtent(image, &block, attrs[1], sizes[1], runs, proof);
+    free(runs);
+    return ok && proof[0].covered == bytes && proof[1].found &&
+        proof[0].next_vcn == proof[0].clusters && proof[1].next_vcn == proof[1].clusters;
 }
 
 /* Resolve the original allocation bitmap independently of the verified
