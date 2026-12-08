@@ -32,7 +32,8 @@ typedef int (*NTFSLogIndexNameOrder)(void *, const uint8_t *, unsigned, const ui
 int NTFSLogMatchesIndexEdit(const uint8_t *, unsigned, const struct NTFSLogPatch *, const uint8_t *, uint64_t, int);
 int NTFSLogMatchesFileNameEdit(const uint8_t *, unsigned, const struct NTFSLogPatch *, const uint8_t *, int);
 int NTFSLogIndexNamesInOrder(const uint8_t *, unsigned, unsigned, int, NTFSLogIndexNameOrder, void *);
-int NTFSLogMatchesIndexImages(const uint8_t *, unsigned, const struct NTFSLogUpdate *, uint64_t);
+int NTFSLogMatchesIndexImages(const uint8_t *, unsigned, const struct NTFSLogUpdate *, uint64_t, int);
+int NTFSLogReparseLeafInOrder(const uint8_t *, unsigned);
 int NTFSLogIsFixedIndexPatch(const uint8_t *, unsigned, const struct NTFSLogPatch *, uint64_t);
 int NTFSLogPatchFile(uint8_t *, unsigned, const struct NTFSLogPatch *);
 int NTFSLogPatchIndex(uint8_t *, unsigned, const struct NTFSLogPatch *);

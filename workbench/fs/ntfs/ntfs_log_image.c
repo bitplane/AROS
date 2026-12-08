@@ -1411,6 +1411,7 @@ static int VisitRootKey(void *context, const uint8_t *key, unsigned bytes, const
 }
 
 static const uint8_t FilenameIndexName[] = { '$', 0, 'I', 0, '3', 0, '0', 0 };
+static const uint8_t ReparseIndexName[] = { '$', 0, 'R', 0 };
 
 static const uint8_t *IndexAttributeName(const uint8_t *attr, unsigned bytes)
 {
@@ -1436,7 +1437,7 @@ static const uint8_t *ResidentIndexBitmap(const uint8_t *attr, unsigned attr_byt
 {
     unsigned name = NTFSGet16(attr + 10), start = NTFSGet16(attr + 20);
 
-    if (NTFSGet16(attr + 12) || name > start || start - name < 8)
+    if (NTFSGet16(attr + 12) || name > start || start - name < 2u * attr[9])
         return NULL;
     return ResidentValue(attr, attr_bytes, value_bytes);
 }
@@ -1665,37 +1666,58 @@ static int CheckSplitIndexLSNs(const struct NTFSLogImage *image, struct LogLSNSc
         split.layout.next_vcn && split.layout.next_vcn == split.layout.clusters && !split.filled;
 }
 
+static int ReparseIndexOwner(const struct NTFSLogImage *image, uint64_t reference, const uint8_t *record);
+
+static int AllocatedReparseRoot(const uint8_t *attr, unsigned bytes, unsigned index_bytes)
+{
+    const uint8_t *root;
+    unsigned size, name_at = NTFSGet16(attr + 10), value_at = NTFSGet16(attr + 20);
+
+    return !attr[8] && !NTFSGet16(attr + 12) && value_at >= name_at + sizeof(ReparseIndexName) &&
+        (root = ResidentValue(attr, bytes, &size)) && size >= 32 && !NTFSGet32(root) &&
+        NTFSGet32(root + 4) == 0x13 && NTFSGet32(root + 8) == index_bytes && root[28] == 1;
+}
+
 struct IndexBlockProof {
     const struct NTFSLogImage *image;
     const struct TargetRange *range;
     struct IndexExtentProof *extents;
+    int root;
 };
 
 static int CheckListedIndexExtent(void *context, const uint8_t *attr, unsigned bytes, struct DataStream *runs,
                                   uint64_t owner, unsigned offset)
 {
-    const struct IndexBlockProof *proof = context;
+    struct IndexBlockProof *proof = context;
 
     (void)owner;
     (void)offset;
+    if (NTFSGet32(attr) == ATTRIBUTE_INDEX_ROOT) {
+        if (proof->root || !AllocatedReparseRoot(attr, bytes, proof->range->bytes))
+            return 0;
+        proof->root = 1;
+        return 1;
+    }
     return CheckIndexExtent(proof->image, proof->range, attr, bytes, runs, proof->extents);
 }
 
-int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *image, uint64_t reference,
-                               uint64_t at, uint64_t physical, unsigned bytes)
+static int OwnsIndexBlock(const struct NTFSLogImage *image, uint64_t reference,
+                          uint64_t at, uint64_t physical, unsigned bytes, int reparse)
 {
     uint8_t record[FILE_RECORD_BYTES];
     const uint8_t *attrs[2] = {NULL, NULL}, *list = NULL;
+    const uint8_t *name = reparse ? ReparseIndexName : FilenameIndexName;
+    unsigned units = (reparse ? sizeof(ReparseIndexName) : sizeof(FilenameIndexName)) / 2;
     const struct TargetRange block = { .offset = at, .physical = physical, .bytes = bytes };
     struct IndexExtentProof proof[2] = {0};
     struct DataStream *runs;
     unsigned first, used, pos, size, sizes[2], list_bytes = 0;
-    int ok;
+    int ok, root = 0;
 
     if (!bytes || bytes != image->geometry.index_bytes || at % bytes ||
         !NTFSLogImageRange(image, physical, bytes) || OverlapsStream(image, &image->mft, physical, bytes) ||
         !ReadFileRecord(image, reference, record, &first, &used) || NTFSGet64(record + 32) ||
-        !(NTFSGet16(record + 22) & NTFS_RECORD_DIRECTORY))
+        (reparse ? !ReparseIndexOwner(image, reference, record) : !(NTFSGet16(record + 22) & NTFS_RECORD_DIRECTORY)))
         return 0;
     for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
         const uint8_t *attr = record + pos;
@@ -1707,11 +1729,17 @@ int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *image, uint64_t refere
                 return 0;
             list = attr;
             list_bytes = size;
-        } else if ((type == ATTRIBUTE_INDEX_ALLOCATION || bitmap) && HasFilenameIndexName(attr, size)) {
-            if (attrs[bitmap])
-                return 0;
-            attrs[bitmap] = attr;
-            sizes[bitmap] = size;
+        } else if (IndexNameMatches(attr, size, name, units)) {
+            if (type == ATTRIBUTE_INDEX_ALLOCATION || bitmap) {
+                if (attrs[bitmap])
+                    return 0;
+                attrs[bitmap] = attr;
+                sizes[bitmap] = size;
+            } else if (reparse && type == ATTRIBUTE_INDEX_ROOT) {
+                if (root || !AllocatedReparseRoot(attr, size, bytes))
+                    return 0;
+                root = 1;
+            }
         }
     }
     if (used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
@@ -1720,20 +1748,33 @@ int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *image, uint64_t refere
     if (!runs)
         return 0;
     if (list) {
-        struct IndexBlockProof context = { image, &block, proof };
+        struct IndexBlockProof context = { .image = image, .range = &block, .extents = proof };
         const struct IndexListSource source = {
-            .reference = reference, .base = record, .list = list, .name = FilenameIndexName,
-            .first = first, .used = used, .list_bytes = list_bytes, .name_units = sizeof(FilenameIndexName) / 2
+            .reference = reference, .base = record, .list = list, .name = name,
+            .first = first, .used = used, .list_bytes = list_bytes, .name_units = units
         };
 
-        ok = VisitIndexList(image, &source, runs, 0, 1, CheckListedIndexExtent, &context);
+        ok = VisitIndexList(image, &source, runs, reparse, 1, CheckListedIndexExtent, &context);
+        root = context.root;
     } else
         ok = attrs[0] && attrs[1] && CheckIndexExtent(image, &block, attrs[0], sizes[0], runs, proof) &&
             CheckIndexExtent(image, &block, attrs[1], sizes[1], runs, proof);
     free(runs);
-    return ok && proof[0].covered == bytes && proof[1].found &&
+    return ok && (!reparse || root) && proof[0].covered == bytes && proof[1].found &&
         proof[0].layout.next_vcn == proof[0].layout.clusters &&
         proof[1].layout.next_vcn == proof[1].layout.clusters;
+}
+
+int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *image, uint64_t reference,
+                               uint64_t at, uint64_t physical, unsigned bytes)
+{
+    return OwnsIndexBlock(image, reference, at, physical, bytes, 0);
+}
+
+int NTFSLogImageOwnsReparseIndexBlock(const struct NTFSLogImage *image, uint64_t reference,
+                                      uint64_t at, uint64_t physical, unsigned bytes)
+{
+    return OwnsIndexBlock(image, reference, at, physical, bytes, 1);
 }
 
 /* Resolve the original allocation bitmap independently of the verified
@@ -3987,19 +4028,33 @@ static int FindReparseFile(const struct NTFSLogImage *image, struct ReparseFileL
                                          1, FindReparseFileKey, lookup) && lookup->reference;
 }
 
+static int ReparseFileRecordMatches(const uint8_t *record, uint64_t reference)
+{
+    return FileRecordNumberMatches(record, reference & NTFS_REFERENCE_RECORD) &&
+        NTFSGet16(record + 16) == (reference >> 48) &&
+        (NTFSGet16(record + 22) & (NTFS_RECORD_IN_USE | NTFS_RECORD_DIRECTORY)) == NTFS_RECORD_IN_USE &&
+        !NTFSGet64(record + 32);
+}
+
+static int ReparseIndexOwner(const struct NTFSLogImage *image, uint64_t reference, const uint8_t *record)
+{
+    struct ReparseFileLookup lookup;
+
+    /* The $Extend entry identifies the base record even when its
+     * own $FILE_NAME lives in a listed extension record. */
+    return ReparseFileRecordMatches(record, reference) && FindReparseFile(image, &lookup) &&
+        lookup.reference == reference;
+}
+
 static uint8_t *ResidentReparseIndex(uint8_t *record, const struct ReparseFileLookup *lookup)
 {
-    static const uint8_t index_name[] = { '$', 0, 'R', 0 };
     const uint8_t *name;
     unsigned first, used, pos, size, name_bytes;
     uint8_t *index = NULL;
 
-    if (!FileBounds(record, &first, &used) ||
-        !FileRecordNumberMatches(record, lookup->reference & NTFS_REFERENCE_RECORD) ||
-        NTFSGet16(record + 16) != (lookup->reference >> 48) ||
-        (NTFSGet16(record + 22) & (NTFS_RECORD_IN_USE | NTFS_RECORD_DIRECTORY)) != NTFS_RECORD_IN_USE ||
-        NTFSGet64(record + 32) || !(name = SingleFileName(record, &name_bytes, NULL)) ||
-        !IsReparseFileName(name, name_bytes) || NTFSGet64(name) != lookup->parent)
+    if (!FileBounds(record, &first, &used) || !ReparseFileRecordMatches(record, lookup->reference) ||
+        !(name = SingleFileName(record, &name_bytes, NULL)) || !IsReparseFileName(name, name_bytes) ||
+        NTFSGet64(name) != lookup->parent)
         return NULL;
     for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
         uint8_t *attr = record + pos;
@@ -4011,8 +4066,8 @@ static uint8_t *ResidentReparseIndex(uint8_t *record, const struct ReparseFileLo
             return NULL;
         if (type != ATTRIBUTE_INDEX_ROOT)
             continue;
-        if (index || attr[9] != 2 || at < 24 || value_at < at + sizeof(index_name) || value_at > size ||
-            memcmp(attr + at, index_name, sizeof(index_name)) || NTFSGet16(attr + 12) ||
+        if (index || attr[9] != 2 || at < 24 || value_at < at + sizeof(ReparseIndexName) || value_at > size ||
+            memcmp(attr + at, ReparseIndexName, sizeof(ReparseIndexName)) || NTFSGet16(attr + 12) ||
             !(root = ResidentValue(attr, size, &root_bytes)) || root_bytes < 32 ||
             NTFSGet32(root) || NTFSGet32(root + 4) != 0x13 || root[28])
             return NULL;

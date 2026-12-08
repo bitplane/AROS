@@ -43,6 +43,7 @@ struct Block {
     int valid;
     int changed;
     int restored_create; /* data holds the protected inactive slot, or zeroes */
+    int reparse_index_image;
     enum NTFSLogPatchShape replay_shape;
     unsigned highest_attribute_offset;
     unsigned moving_attribute_offset;
@@ -458,13 +459,21 @@ static int PlanStructuralEdit(struct NTFSLogReplay *replay, struct Block *block,
 static int PlanIndexImage(const struct NTFSLogImage *image, struct Block *block, const struct NTFSLogRecord *record,
                           const struct NTFSLogUpdate *update, const struct NTFSLogPatch *patch)
 {
+    int reparse = 0;
+
     if (block->kind != INDEX_RECORD || block->observed_lsn != record->lsn ||
         NTFSGet64(block->data + 8) > record->lsn || update->redo != NTFS_LOG_UPDATE_NONRESIDENT ||
         update->undo != NTFS_LOG_UPDATE_NONRESIDENT || update->redo_present != update->redo_bytes ||
-        patch->record_offset || patch->attribute_offset || !update->undo_data ||
-        !NTFSLogMatchesIndexImages(block->data, block->bytes, update, block->target.file) ||
-        !NTFSLogImageOwnsIndexBlock(image, block->target.file, block->vbo, block->at, block->bytes))
+        patch->record_offset || patch->attribute_offset || !update->undo_data)
         return 0;
+    if (!NTFSLogMatchesIndexImages(block->data, block->bytes, update, block->target.file, 0) ||
+        !NTFSLogImageOwnsIndexBlock(image, block->target.file, block->vbo, block->at, block->bytes)) {
+        if (!NTFSLogMatchesIndexImages(block->data, block->bytes, update, block->target.file, 1) ||
+            !NTFSLogImageOwnsReparseIndexBlock(image, block->target.file, block->vbo, block->at, block->bytes))
+            return 0;
+        reparse = 1;
+    }
+    block->reparse_index_image = reparse;
     block->replay_shape = NTFS_LOG_PATCH_INDEX_IMAGE;
     return 1;
 }
@@ -706,11 +715,16 @@ static int EncodeUpdates(const struct NTFSLogReplay *replay, int mount)
             }
             /* A mixed home cannot establish the index order. Check
              * the reconstructed leaf before making it visible. */
-            if (!collation)
-                collation = NTFSLogImageOpenCollation(replay->image);
-            if (!collation || !NTFSLogIndexNamesInOrder(block->data, block->bytes, offset, root,
-                                                        NTFSLogCompareIndexNames, collation))
-                goto done;
+            if (!root && block->reparse_index_image) {
+                if (!NTFSLogReparseLeafInOrder(block->data, block->bytes))
+                    goto done;
+            } else {
+                if (!collation)
+                    collation = NTFSLogImageOpenCollation(replay->image);
+                if (!collation || !NTFSLogIndexNamesInOrder(block->data, block->bytes, offset, root,
+                                                            NTFSLogCompareIndexNames, collation))
+                    goto done;
+            }
         }
         if (NTFSEncodeRecord(block->data, storage, block->bytes, BlockMagic(block->kind)) != NTFS_RECORD_OK)
             goto done;
@@ -850,7 +864,9 @@ static int CheckIndexHome(const struct NTFSLogImage *image, const struct Block *
         return 0;
     if (!*updated)
         *updated = NTFSOpenLogImage(overlay);
-    return *updated && NTFSLogImageOwnsIndexBlock(*updated, block->target.file, block->vbo, block->at, block->bytes);
+    return *updated && (block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE && block->reparse_index_image ?
+        NTFSLogImageOwnsReparseIndexBlock(*updated, block->target.file, block->vbo, block->at, block->bytes) :
+        NTFSLogImageOwnsIndexBlock(*updated, block->target.file, block->vbo, block->at, block->bytes));
 }
 
 static int BitmapRangeLogged(const void *context, uint64_t physical, unsigned bit, unsigned count)

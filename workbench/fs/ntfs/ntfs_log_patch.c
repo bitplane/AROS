@@ -496,9 +496,25 @@ int NTFSLogIndexNamesInOrder(const uint8_t *block, unsigned size, unsigned at, i
     return 0;
 }
 
-static int CompleteIndexLeaf(const uint8_t *image, unsigned bytes, unsigned size, uint64_t owner)
+/* $R uses unsigned 32-bit words in order: tag, then the two
+ * words of the file reference. View entries have no data value. */
+static int ReparseKeyPrecedes(const uint8_t *previous, const uint8_t *key)
+{
+    unsigned at;
+
+    for (at = 0; at < 12; at += 4) {
+        uint32_t a = NTFSGet32(previous + at), b = NTFSGet32(key + at);
+
+        if (a != b)
+            return a < b;
+    }
+    return 0;
+}
+
+static int CompleteIndexLeaf(const uint8_t *image, unsigned bytes, unsigned size, uint64_t owner, int reparse)
 {
     struct IndexEntries index;
+    const uint8_t *previous = NULL;
     unsigned at, length;
 
     /* Validate the header against the allocated block size. Only walk
@@ -514,10 +530,24 @@ static int CompleteIndexLeaf(const uint8_t *image, unsigned bytes, unsigned size
             return 0;
         if (NTFSGet16(entry + 12) == INDEX_ENTRY_END)
             return !NTFSGet16(entry + 10) && at + length == index.end;
-        if (!FilenameLeafKey(entry, length, owner))
+        if (reparse) {
+            const uint8_t *key = entry + INDEX_ENTRY_HEADER;
+
+            if (NTFSGet16(entry + 12) || NTFSGet16(entry + 10) != 12 ||
+                NTFSGet16(entry) != INDEX_ENTRY_HEADER + 12 || NTFSGet16(entry + 2) ||
+                !NTFSGet32(key) || !NTFSGet16(key + 10) || (previous && !ReparseKeyPrecedes(previous, key)))
+                return 0;
+            previous = key;
+        } else if (!FilenameLeafKey(entry, length, owner)) {
             return 0;
+        }
     }
     return 0;
+}
+
+int NTFSLogReparseLeafInOrder(const uint8_t *block, unsigned size)
+{
+    return CompleteIndexLeaf(block, size, size, 0, 1);
 }
 
 static int IndexImageSectorMatches(const uint8_t *block, const uint8_t *image,
@@ -536,7 +566,7 @@ static int IndexImageSectorMatches(const uint8_t *block, const uint8_t *image,
 /* An absolute replacement of the used leaf can be repeated from a
  * mixture of the logged versions, even if the current home is torn. */
 int NTFSLogMatchesIndexImages(const uint8_t *block, unsigned size, const struct NTFSLogUpdate *update,
-                              uint64_t owner)
+                              uint64_t owner, int reparse)
 {
     const uint8_t *image = update->redo_data, *reverse = update->undo_data;
     const unsigned fixup_offset = INDEX_HEADER + 16;
@@ -545,8 +575,8 @@ int NTFSLogMatchesIndexImages(const uint8_t *block, unsigned size, const struct 
 
     if (size < NTFS_LOG_SECTOR_BYTES || size % NTFS_LOG_SECTOR_BYTES || fixup_end > NTFS_LOG_SECTOR_BYTES - 2 ||
         !(owner >> 48) || update->redo_bytes < fixup_end || update->undo_bytes < fixup_end ||
-        !CompleteIndexLeaf(image, update->redo_bytes, size, owner) ||
-        !CompleteIndexLeaf(reverse, update->undo_bytes, size, owner) ||
+        !CompleteIndexLeaf(image, update->redo_bytes, size, owner, reparse) ||
+        !CompleteIndexLeaf(reverse, update->undo_bytes, size, owner, reparse) ||
         memcmp(block, "INDX", 4) || memcmp(image, block, 8) || memcmp(reverse, block, 8) ||
         NTFSGet32(block + 4) != fixup ||
         NTFSGet64(image + 16) != NTFSGet64(block + 16) || NTFSGet64(reverse + 16) != NTFSGet64(block + 16))

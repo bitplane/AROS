@@ -43,6 +43,7 @@ int NTFSLogImageRead(const struct NTFSLogImage *, uint64_t, void *, uint32_t);
 int NTFSLogImageWrite(const struct NTFSLogImage *, uint64_t, const void *, uint32_t);
 int NTFSLogImageTarget(const struct NTFSLogImage *, uint64_t, uint32_t, uint64_t, uint64_t, unsigned);
 int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *, uint64_t, uint64_t, uint64_t, unsigned);
+int NTFSLogImageOwnsReparseIndexBlock(const struct NTFSLogImage *, uint64_t, uint64_t, uint64_t, unsigned);
 unsigned NTFSLogImageBitmapBits(const struct NTFSLogImage *, uint64_t, uint32_t, uint64_t, uint64_t, unsigned);
 int NTFSLogImageRecordBitmapClear(const struct NTFSLogImage *, uint64_t, uint64_t);
 unsigned NTFSLogResidentDirectoryIndexOffset(uint8_t *, uint64_t);
