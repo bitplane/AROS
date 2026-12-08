@@ -349,6 +349,26 @@ static int ChangesOnly(const uint8_t *value, unsigned offset, const struct NTFSL
     return 1;
 }
 
+static int FixedDataSizes(const uint8_t *attr, unsigned at, unsigned length,
+                          const struct NTFSLogPatch *patch)
+{
+    unsigned mapping = NTFSGet16(attr + 32);
+    unsigned within = (at + 40) % NTFS_LOG_SECTOR_BYTES;
+    uint64_t allocated = NTFSGet64(attr + 40);
+    uint64_t initialized, size;
+
+    if (patch->attribute_offset || patch->bytes != 24)
+        return 0;
+    initialized = NTFSGet64(patch->data + 8);
+    size = NTFSGet64(patch->data + 16);
+    /* An EOF change within the existing allocation has no mapping to
+     * restore. Keep all three lengths in one sector, away from the
+     * trailer words that are stored in the record's fixup array. */
+    return mapping >= 64 && mapping < length && !NTFSGet64(attr + 16) && NTFSGet64(patch->data) == allocated &&
+        initialized <= size && size <= allocated &&
+        within + 24 <= NTFS_LOG_SECTOR_BYTES - 2;
+}
+
 /* Keep the record and index layout stable across a partially applied
  * replay. These ranges preserve attribute boundaries, file references
  * and the ordering of directory keys. */
@@ -371,10 +391,13 @@ int NTFSLogIsFixedFilePatch(const uint8_t *file, unsigned size, const struct NTF
         return 0;
     if (patch->operation == NTFS_LOG_UPDATE_ROOT_NAME)
         return flags == 3 && FixedRootName(file, patch->record_offset, length, patch);
-    if (patch->operation != NTFS_LOG_UPDATE_RESIDENT)
-        return 0;
     attr = file + patch->record_offset;
-    if (attr[8] || attr[9] || NTFSGet16(attr + 12))
+    if (attr[9] || NTFSGet16(attr + 12))
+        return 0;
+    if (patch->operation == NTFS_LOG_UPDATE_SIZES)
+        return flags == 1 && attr[8] && NTFSGet32(attr) == ATTRIBUTE_DATA &&
+            FixedDataSizes(attr, patch->record_offset, length, patch);
+    if (patch->operation != NTFS_LOG_UPDATE_RESIDENT || attr[8])
         return 0;
     value = NTFSGet16(attr + 20);
     bytes = NTFSGet32(attr + 16);
