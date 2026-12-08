@@ -17,6 +17,7 @@ struct NTFSLogImage;
 struct NTFSLogReplay;
 struct NTFSLogWalk;
 struct NTFSLogTailRepair;
+struct NTFSLogNameCollation;
 
 #define NTFS_MOUNT_LOG_BYTES (16u * 1024 * 1024)
 
@@ -77,6 +78,8 @@ int NTFSLogImageCheckRecovery(const struct NTFSLogImage *);
 int NTFSLogImageCheckMount(const struct NTFSLogImage *);
 int NTFSLogImageCheckWritableMount(const struct NTFSLogImage *, const uint8_t *);
 int NTFSLogImageCheckMountRecord(const uint8_t *, uint64_t);
+struct NTFSLogNameCollation *NTFSLogImageOpenCollation(const struct NTFSLogImage *);
+int NTFSLogCompareIndexNames(void *, const uint8_t *, unsigned, const uint8_t *, unsigned, int *);
 typedef int (*NTFSLogBitmapProof)(const void *, uint64_t, unsigned, unsigned);
 int NTFSLogImageCheckAllocationReplay(const struct NTFSLogImage *, uint64_t, const uint8_t *,
                                       NTFSLogBitmapProof, const void *);

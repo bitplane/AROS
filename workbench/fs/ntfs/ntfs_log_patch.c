@@ -308,17 +308,124 @@ static int FixedIndexName(const uint8_t *block, const struct IndexEntries *index
         !memcmp(key + 60, patch->data + FILE_NAME_DUPLICATE_BYTES - 4, 4);
 }
 
-static int FixedRootName(const uint8_t *file, unsigned at, unsigned length, const struct NTFSLogPatch *patch)
+static int FilenameRootEntries(const uint8_t *file, unsigned at, unsigned length,
+                                struct IndexEntries *index)
 {
     static const uint8_t i30[] = { '$', 0, 'I', 0, '3', 0, '0', 0 };
     const uint8_t *attr = file + at;
     unsigned name = NTFSGet16(attr + 10), value = NTFSGet16(attr + 20);
+
+    return GetRootEntries(file, at, length, index) && attr[9] == 4 && name >= 24 &&
+        Fits(name, sizeof(i30), value) && !memcmp(attr + name, i30, sizeof(i30)) &&
+        NTFSGet32(attr + value) == ATTRIBUTE_FILE_NAME && NTFSGet32(attr + value + 4) == 1;
+}
+
+static int FixedRootName(const uint8_t *file, unsigned at, unsigned length, const struct NTFSLogPatch *patch)
+{
     struct IndexEntries index;
 
-    return GetRootEntries(file, at, length, &index) && attr[9] == 4 && name >= 24 &&
-        Fits(name, sizeof(i30), value) && !memcmp(attr + name, i30, sizeof(i30)) &&
-        NTFSGet32(attr + value) == ATTRIBUTE_FILE_NAME && NTFSGet32(attr + value + 4) == 1 &&
+    return FilenameRootEntries(file, at, length, &index) &&
         FixedIndexName(file, &index, at + patch->attribute_offset, patch, 0);
+}
+
+static int FilenameLeafKey(const uint8_t *entry, unsigned bytes, uint64_t owner)
+{
+    const uint8_t *key = entry + INDEX_ENTRY_HEADER;
+    unsigned key_bytes = NTFSGet16(entry + 10);
+
+    return !NTFSGet16(entry + 12) && key_bytes >= 66 && key_bytes <= bytes - INDEX_ENTRY_HEADER &&
+        key[64] && key_bytes == 66u + 2u * key[64] && key[65] <= 3 &&
+        NTFSGet64(key) == owner && NTFSGet64(entry) >> 48;
+}
+
+static int FilenameLeaf(const uint8_t *block, unsigned size, int root, unsigned at,
+                         struct IndexEntries *index)
+{
+    unsigned first, used, length;
+
+    if (!root)
+        return IndexBlockEntries(block, size, index) && !block[index->header + 12];
+    if (size < FILE_HEADER || NTFSGet16(block + 22) != 3 || NTFSGet64(block + 32))
+        return 0;
+    first = NTFSGet16(block + 20);
+    used = NTFSGet32(block + 24);
+    return first >= FILE_HEADER && first >= NTFSGet16(block + 4) + 2u * NTFSGet16(block + 6) &&
+        first <= used && used <= size && FindAttribute(block, first, used, at, &length) && length &&
+        FilenameRootEntries(block, at, length, index) && !block[index->header + 12];
+}
+
+/* A removal must find the exact entry recorded by its inverse. An
+ * insertion must find its position, and the name must still be absent. */
+int NTFSLogMatchesIndexEdit(const uint8_t *block, unsigned size, const struct NTFSLogPatch *patch,
+                            const uint8_t *inverse, uint64_t owner, int already_applied)
+{
+    unsigned pos = patch->record_offset + patch->attribute_offset, off, length, name, entry_bytes;
+    int root = patch->operation == NTFS_LOG_INSERT_ROOT_ENTRY || patch->operation == NTFS_LOG_DELETE_ROOT_ENTRY;
+    int insert = patch->operation == NTFS_LOG_INSERT_ROOT_ENTRY || patch->operation == NTFS_LOG_INSERT_INDEX_ENTRY;
+    int present = insert == already_applied, found = 0;
+    const uint8_t *entry = insert ? patch->data : inverse;
+    struct IndexEntries index;
+
+    entry_bytes = insert ? patch->bytes : patch->replaced;
+    if (!owner || !(owner >> 48) || !entry_bytes || (insert ? patch->replaced : patch->bytes) ||
+        IndexEntrySize(entry, entry_bytes) != entry_bytes || !FilenameLeafKey(entry, entry_bytes, owner))
+        return 0;
+    if (!FilenameLeaf(block, size, root, patch->record_offset, &index))
+        return 0;
+    name = entry[INDEX_ENTRY_HEADER + 64];
+    for (off = index.first; off < index.end; off += length) {
+        const uint8_t *current = block + off;
+        int same_name;
+        unsigned current_name;
+
+        length = IndexEntrySize(current, index.end - off);
+        if (!length)
+            return 0;
+        if (NTFSGet16(current + 12) == INDEX_ENTRY_END)
+            return !NTFSGet16(current + 10) && off + length == index.end &&
+                (found || (!present && pos == off));
+        if (!FilenameLeafKey(current, length, owner))
+            return 0;
+        current_name = current[INDEX_ENTRY_HEADER + 64];
+        same_name = name == current_name &&
+            !memcmp(current + INDEX_ENTRY_HEADER + 66, entry + INDEX_ENTRY_HEADER + 66, 2u * name);
+        if (same_name != (present && off == pos) ||
+            (same_name && (length != entry_bytes || memcmp(current, entry, INDEX_ENTRY_HEADER + 66 + 2u * name))))
+            return 0;
+        if (off == pos)
+            found = 1;
+    }
+    return 0;
+}
+
+/* Check the whole leaf before publication. The normal read-only
+ * replay does not need to read $UpCase or make a collation decision. */
+int NTFSLogIndexNamesInOrder(const uint8_t *block, unsigned size, unsigned at, int root,
+                             NTFSLogIndexNameOrder compare, void *context)
+{
+    struct IndexEntries index;
+    const uint8_t *previous = NULL;
+    unsigned off, length;
+
+    if (!FilenameLeaf(block, size, root, at, &index))
+        return 0;
+    for (off = index.first; off < index.end; off += length) {
+        const uint8_t *entry = block + off, *key = entry + INDEX_ENTRY_HEADER;
+        unsigned bytes;
+        int order;
+
+        length = IndexEntrySize(entry, index.end - off);
+        if (!length)
+            return 0;
+        bytes = NTFSGet16(entry + 10);
+        if (NTFSGet16(entry + 12) == INDEX_ENTRY_END)
+            return !bytes && off + length == index.end;
+        if (bytes < 66 || bytes != 66u + 2u * key[64] ||
+            (previous && (!compare(context, previous + 66, previous[64], key + 66, key[64], &order) || order >= 0)))
+            return 0;
+        previous = key;
+    }
+    return 0;
 }
 
 int NTFSLogIsFixedIndexPatch(const uint8_t *block, unsigned size, const struct NTFSLogPatch *patch,

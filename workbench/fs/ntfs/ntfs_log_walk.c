@@ -281,6 +281,7 @@ int NTFSReadLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSLogReco
         NTFSGet16(header + 30) != r->client)
         return 0;
     record->lsn = lsn;
+    record->prior_redo = 0;
     record->previous = NTFSGet64(header + 8);
     record->undo_next = NTFSGet64(header + 16);
     record->bytes = NTFSGet32(header + 24);

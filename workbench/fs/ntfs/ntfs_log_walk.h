@@ -20,6 +20,7 @@ struct NTFSLogRecord {
     uint64_t previous;
     uint64_t undo_next;
     uint64_t next;
+    uint64_t prior_redo; /* previous record in the verified redo walk, if known */
     uint32_t type;
     uint32_t transaction;
     uint32_t bytes;

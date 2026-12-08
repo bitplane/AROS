@@ -573,7 +573,7 @@ int NTFSVisitLogUpdates(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analys
         .dirty_limit = limits ? limits->dirty_clusters : 1048576,
         .undo_limit = limits ? limits->undo_records : 1048576
     };
-    uint64_t lsn;
+    uint64_t lsn, prior = 0;
     size_t i;
     int ok = 0;
 
@@ -584,10 +584,14 @@ int NTFSVisitLogUpdates(struct NTFSLogWalk *walk, struct NTFSLogAnalysis *analys
     for (;;) {
         struct NTFSLogRecord record;
 
-        if (!NTFSReadLogRecord(walk, lsn, &record) || !VisitUpdate(&tables, &record, 0, visit, context))
+        if (!NTFSReadLogRecord(walk, lsn, &record))
+            goto done;
+        record.prior_redo = prior;
+        if (!VisitUpdate(&tables, &record, 0, visit, context))
             goto done;
         if (lsn == analysis->newest)
             break;
+        prior = lsn;
         lsn = record.next;
     }
     if (tables.undo_count > 1)

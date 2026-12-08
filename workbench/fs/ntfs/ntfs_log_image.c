@@ -2142,28 +2142,75 @@ int NTFSLogImageLoadRenameParent(const struct NTFSLogImage *image, struct NTFSNa
     return 1;
 }
 
-struct RenameIndexScan {
+struct NTFSLogNameCollation {
     const struct NTFSLogImage *image;
-    const struct NTFSNativeName *name;
-    uint64_t reference;
     struct DataStream upcase;
     uint8_t sector[BOOT_SECTOR_BYTES];
     uint32_t offset;
+};
+
+struct RenameIndexScan {
+    struct NTFSLogNameCollation collation;
+    const struct NTFSNativeName *name;
+    uint64_t reference;
     const uint8_t *insert;
     unsigned ordinal;
     int conflict;
 };
 
-static int ReadRenameUpcase(struct RenameIndexScan *scan, uint16_t *unit)
+static int InitLogCollation(struct NTFSLogNameCollation *collation, const struct NTFSLogImage *image)
+{
+    uint8_t record[FILE_RECORD_BYTES];
+
+    collation->image = image;
+    collation->offset = UINT32_MAX;
+    return ReadStream(image, &image->mft, UPCASE_FILE_RECORD * FILE_RECORD_BYTES, record, sizeof(record)) &&
+        FindData(record, image, &collation->upcase) && collation->upcase.size == 2u * 65536;
+}
+
+struct NTFSLogNameCollation *NTFSLogImageOpenCollation(const struct NTFSLogImage *image)
+{
+    struct NTFSLogNameCollation *collation = malloc(sizeof(*collation));
+
+    if (collation && !InitLogCollation(collation, image)) {
+        free(collation);
+        collation = NULL;
+    }
+    return collation;
+}
+
+static int ReadLogUpcase(struct NTFSLogNameCollation *collation, uint16_t *unit)
 {
     uint32_t at = 2u * *unit, aligned = at & ~(BOOT_SECTOR_BYTES - 1);
 
-    if (aligned != scan->offset) {
-        if (!ReadStream(scan->image, &scan->upcase, aligned, scan->sector, sizeof(scan->sector)))
+    if (aligned != collation->offset) {
+        if (!ReadStream(collation->image, &collation->upcase, aligned, collation->sector, sizeof(collation->sector)))
             return 0;
-        scan->offset = aligned;
+        collation->offset = aligned;
     }
-    *unit = NTFSGet16(scan->sector + at - aligned);
+    *unit = NTFSGet16(collation->sector + at - aligned);
+    return 1;
+}
+
+int NTFSLogCompareIndexNames(void *context, const uint8_t *a, unsigned left,
+                              const uint8_t *b, unsigned right, int *order)
+{
+    struct NTFSLogNameCollation *collation = context;
+    unsigned i;
+
+    *order = (int)left - (int)right;
+    for (i = 0; i < left && i < right; ++i) {
+        uint16_t first = NTFSGet16(a + 2 * i), second = NTFSGet16(b + 2 * i);
+
+        if (first == second)
+            continue;
+        if (!ReadLogUpcase(collation, &first) || !ReadLogUpcase(collation, &second))
+            return 0;
+        if (first != second) {
+            *order = (int)first - second;
+            break;
+        }
+    }
     return 1;
 }
 
@@ -2171,7 +2218,6 @@ static int FindRenamePosition(void *context, const uint8_t *key, unsigned bytes,
 {
     struct RenameIndexScan *scan = context;
     int order;
-    unsigned i;
 
     if (child)
         return 0;
@@ -2183,19 +2229,9 @@ static int FindRenamePosition(void *context, const uint8_t *key, unsigned bytes,
     if (bytes < FILE_NAME_BYTES || bytes != FILE_NAME_BYTES + 2u * key[64] || !key[64] || key[65] > 3 ||
         NTFSGet64(key) != scan->name->parent || NTFSGet64(key - 16) == scan->reference)
         return 0;
-    order = (int)scan->name->units - key[64];
-    for (i = 0; i < scan->name->units && i < key[64]; ++i) {
-        uint16_t a = NTFSGet16(scan->name->text + 2 * i), b = NTFSGet16(key + FILE_NAME_BYTES + 2 * i);
-
-        if (a != b) {
-            if (!ReadRenameUpcase(scan, &a) || !ReadRenameUpcase(scan, &b))
-                return 0;
-            if (a != b) {
-                order = (int)a - b;
-                break;
-            }
-        }
-    }
+    if (!NTFSLogCompareIndexNames(&scan->collation, scan->name->text, scan->name->units,
+                                  key + FILE_NAME_BYTES, key[64], &order))
+        return 0;
     if (!order) {
         scan->conflict = 1;
         return 0;
@@ -3502,7 +3538,6 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     uint8_t *file = edit->after[0], *parent = edit->after[1], *destination;
     uint8_t *source_index, *target_index, *old_key, *fname;
     uint8_t entry[16 + ((FILE_NAME_BYTES + 2 * 255 + 7) & ~7u)] = {0};
-    uint8_t upcase[FILE_RECORD_BYTES];
     const uint8_t *old;
     uint64_t old_parent, reference;
     unsigned bytes, name_at, value, entry_bytes, to, i;
@@ -3551,12 +3586,9 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     scan = calloc(1, sizeof(*scan));
     if (!scan)
         goto done;
-    scan->image = image;
     scan->name = name;
     scan->reference = reference;
-    scan->offset = UINT32_MAX;
-    if (!ReadStream(image, &image->mft, UPCASE_FILE_RECORD * FILE_RECORD_BYTES, upcase, sizeof(upcase)) ||
-        !FindData(upcase, image, &scan->upcase) || scan->upcase.size != 2u * 65536 ||
+    if (!InitLogCollation(&scan->collation, image) ||
         !NTFSLogVisitIndexKeys(target_index + NTFSGet16(target_index + 20), NTFSGet32(target_index + 16), 1,
                               FindRenamePosition, scan)) {
         if (scan->conflict)
@@ -3772,7 +3804,6 @@ enum NTFSNativeCreate NTFSLogImagePlanCreate(const struct NTFSLogImage *image, s
 {
     uint8_t *parent = edit->after[1], *index, *key;
     uint8_t entry[16 + ((FILE_NAME_BYTES + 2 * 255 + 7) & ~7u)] = {0};
-    uint8_t upcase[FILE_RECORD_BYTES];
     uint64_t parent_id = file->name.parent & NTFS_REFERENCE_RECORD;
     uint16_t sequence = NTFSGet16(edit->before[0] + 16) + 1;
     unsigned key_bytes;
@@ -3793,12 +3824,9 @@ enum NTFSNativeCreate NTFSLogImagePlanCreate(const struct NTFSLogImage *image, s
     scan = calloc(1, sizeof(*scan));
     if (!scan)
         return result;
-    scan->image = image;
     scan->name = &file->name;
     scan->reference = id | (uint64_t)sequence << 48;
-    scan->offset = UINT32_MAX;
-    if (!ReadStream(image, &image->mft, UPCASE_FILE_RECORD * FILE_RECORD_BYTES, upcase, sizeof(upcase)) ||
-        !FindData(upcase, image, &scan->upcase) || scan->upcase.size != 2u * 65536 ||
+    if (!InitLogCollation(&scan->collation, image) ||
         !NTFSLogVisitIndexKeys(index + NTFSGet16(index + 20), NTFSGet32(index + 16), 1,
                               FindRenamePosition, scan)) {
         if (scan->conflict)
