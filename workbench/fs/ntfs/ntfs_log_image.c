@@ -3819,15 +3819,26 @@ static int AllocationBits(const struct NTFSLogImage *image, const struct DataStr
                            uint64_t lcn, uint64_t clusters, int allocated)
 {
     uint8_t page[LOG_INDEX_BYTES];
-    unsigned cluster = image->geometry.cluster_bytes, first = lcn % (cluster * 8), i;
+    const unsigned cluster = image->geometry.cluster_bytes, bits = cluster * 8;
+    const unsigned bytes = cluster < sizeof(page) ? cluster : sizeof(page);
+    const uint64_t base = lcn / bits * cluster;
+    unsigned first = lcn % bits, end;
 
-    if (!clusters)
-        return 1;
-    if (!ReadStream(image, bitmap, lcn / (cluster * 8) * cluster, page, cluster))
+    if (clusters > bits - first)
         return -1;
-    for (i = first; i < first + clusters; ++i)
-        if (!!(page[i / 8] & (1u << (i % 8))) != allocated)
-            return 0;
+    end = first + clusters;
+    while (first < end) {
+        unsigned offset = first / (bytes * 8) * bytes;
+        unsigned stop = (offset + bytes) * 8;
+
+        if (!ReadStream(image, bitmap, base + offset, page, bytes))
+            return -1;
+        if (stop > end)
+            stop = end;
+        for (; first < stop; ++first)
+            if (!!(page[first / 8 - offset] & (1u << (first % 8))) != allocated)
+                return 0;
+    }
     return 1;
 }
 
