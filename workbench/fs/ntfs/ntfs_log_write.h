@@ -157,6 +157,8 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *, uint64
 int NTFSLogImageLoadFileAndParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t);
 int NTFSLogImageLoadParentLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                struct NTFSNativeIndexEdit **, const uint8_t *, unsigned);
+int NTFSLogImageLoadResizeIndex(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                uint64_t, struct NTFSNativeIndexEdit **);
 int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, unsigned,
                            struct NTFSNativeIndexEdit *);
 int NTFSLogImageAllocationEdit(const uint8_t *, const uint8_t *);

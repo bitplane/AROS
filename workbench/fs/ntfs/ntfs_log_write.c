@@ -1402,7 +1402,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
     home = malloc(NTFS_RESIZE_RECORDS * NTFS_NATIVE_FILE_BYTES);
     if (!resize || !home || !NTFSLogImageLoadFileAndParent(image, resize, id) ||
         NTFSGet16(resize->before[0] + 16) != sequence ||
-        !NTFSLogImageLoadParentLeaf(image, resize, &index, NULL, 0))
+        !NTFSLogImageLoadResizeIndex(image, resize, id, &index))
         goto done;
     resident = size <= NTFS_NATIVE_FILE_BYTES && NTFSLogImagePlanResize(image, resize, size, index);
     if (resident) {

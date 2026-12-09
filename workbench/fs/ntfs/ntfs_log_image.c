@@ -2710,6 +2710,7 @@ struct ResidentIndexKey {
     const uint8_t *name;
     uint64_t reference;
     unsigned name_bytes;
+    int allow_children;
     uint8_t *key;
 };
 
@@ -2717,7 +2718,7 @@ static int FindResidentKey(void *context, const uint8_t *key, unsigned bytes, co
 {
     struct ResidentIndexKey *match = context;
 
-    if (child)
+    if (child && !match->allow_children)
         return 0;
     if (!bytes || NTFSGet64(key - 16) != match->reference)
         return 1;
@@ -2745,10 +2746,11 @@ static int DirectoryRecordMatches(const uint8_t *record, uint64_t reference, uns
         NTFSGet16(record + 16) == (reference >> 48) && !NTFSGet64(record + 32);
 }
 
-static uint8_t *ResidentDirectoryIndex(uint8_t *parent, uint64_t reference)
+static uint8_t *DirectoryIndexRoot(uint8_t *parent, uint64_t reference, int allow_children)
 {
     unsigned first, used, pos, size;
     uint8_t *index = NULL;
+    int allocation = 0, children = 0;
 
     if (!DirectoryRecordMatches(parent, reference, &first, &used))
         return NULL;
@@ -2757,17 +2759,29 @@ static uint8_t *ResidentDirectoryIndex(uint8_t *parent, uint64_t reference)
         uint32_t type = NTFSGet32(attr), root_bytes;
         const uint8_t *root;
 
-        if (type == ATTRIBUTE_LIST || type == ATTRIBUTE_INDEX_ALLOCATION)
+        if (type == ATTRIBUTE_LIST)
             return NULL;
+        if (type == ATTRIBUTE_INDEX_ALLOCATION) {
+            if (!allow_children || allocation || !attr[8] || NTFSGet16(attr + 12) ||
+                !HasFilenameIndexName(attr, size))
+                return NULL;
+            allocation = 1;
+        }
         if (type != ATTRIBUTE_INDEX_ROOT || !HasFilenameIndexName(attr, size))
             continue;
         if (index || NTFSGet16(attr + 12) ||
             !(root = ResidentValue(attr, size, &root_bytes)) || root_bytes < 32 ||
-            NTFSGet32(root) != ATTRIBUTE_NAME || NTFSGet32(root + 4) != 1 || root[28])
+            NTFSGet32(root) != ATTRIBUTE_NAME || NTFSGet32(root + 4) != 1 || root[28] > allow_children)
             return NULL;
         index = attr;
+        children = root[28];
     }
-    return used - pos >= 4 && NTFSGet32(parent + pos) == UINT32_MAX ? index : NULL;
+    return allocation == children && used - pos >= 4 && NTFSGet32(parent + pos) == UINT32_MAX ? index : NULL;
+}
+
+static uint8_t *ResidentDirectoryIndex(uint8_t *parent, uint64_t reference)
+{
+    return DirectoryIndexRoot(parent, reference, 0);
 }
 
 unsigned NTFSLogResidentDirectoryIndexOffset(uint8_t *record, uint64_t reference)
@@ -2817,9 +2831,10 @@ int NTFSLogImageDirectoryOmitsRecord(const struct NTFSLogImage *image, uint64_t 
 }
 
 static uint8_t *FindDirectoryKey(uint8_t *index, const uint8_t *name, unsigned bytes,
-                                 uint64_t reference)
+                                 uint64_t reference, int allow_children)
 {
-    struct ResidentIndexKey match = { .name = name, .reference = reference, .name_bytes = bytes };
+    struct ResidentIndexKey match = { .name = name, .reference = reference, .name_bytes = bytes,
+        .allow_children = allow_children };
 
     if (!NTFSLogVisitIndexKeys(index + NTFSGet16(index + 20), NTFSGet32(index + 16), 1,
                               FindResidentKey, &match))
@@ -2837,15 +2852,20 @@ static uint8_t *FindAllocatedKey(struct NTFSNativeIndexEdit *index, const uint8_
     return match.key;
 }
 
+/* The duplicated sizes can change without moving a separator or
+ * touching the index allocation. Its key stays in the parent's FILE. */
+static uint8_t *FindRootSizeKey(uint8_t *parent, const uint8_t *name, unsigned bytes, uint64_t reference)
+{
+    uint8_t *root = DirectoryIndexRoot(parent, NTFSGet64(name), 1);
+
+    return root ? FindDirectoryKey(root, name, bytes, reference, 1) : NULL;
+}
+
 static uint8_t *FindEditDirectoryKey(struct NTFSNativeFileEdit *edit, struct NTFSNativeIndexEdit *leaf,
                                    const uint8_t *name, unsigned bytes, uint64_t reference)
 {
-    uint8_t *index;
-
-    if (leaf)
-        return FindAllocatedKey(leaf, name, bytes, reference);
-    index = ResidentDirectoryIndex(edit->after[1], NTFSGet64(name));
-    return index ? FindDirectoryKey(index, name, bytes, reference) : NULL;
+    return leaf ? FindAllocatedKey(leaf, name, bytes, reference) :
+        FindRootSizeKey(edit->after[1], name, bytes, reference);
 }
 
 static int PatchDirectoryEntry(uint8_t *parent, uint8_t *index, int allocated,
@@ -4548,7 +4568,7 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
     }
     index = leaf ? leaf->after : ResidentDirectoryIndex(parent, parent_ref);
     key = index ? (leaf ? FindAllocatedKey(leaf, name, bytes, reference) :
-                   FindDirectoryKey(index, name, bytes, reference)) : NULL;
+                   FindDirectoryKey(index, name, bytes, reference, 0)) : NULL;
     if (!key ||
         (attrs.reparse && (!ReparseNameMatches(name, key) ||
                            !PlanReparseDelete(image, edit, reference, NTFSGet32(name + FILE_NAME_REPARSE_OFFSET), replay))))
@@ -4665,7 +4685,7 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     source_index = source_leaf ? source_leaf->after : ResidentDirectoryIndex(parent, old_parent);
     target_index = target_leaf ? target_leaf->after : ResidentDirectoryIndex(destination, name->parent);
     old_key = source_index ? (source_leaf ? FindAllocatedKey(source_leaf, old, bytes, reference) :
-                              FindDirectoryKey(source_index, old, bytes, reference)) : NULL;
+                              FindDirectoryKey(source_index, old, bytes, reference, 0)) : NULL;
     if (!old_key || !target_index)
         return result;
     if ((NTFSGet32(old + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT) && !ReparseNameMatches(old, old_key))
@@ -5320,6 +5340,18 @@ int NTFSLogImageLoadParentLeaf(const struct NTFSLogImage *image, struct NTFSNati
     if (saved && !ReadFileRecord(image, target.parent, edit->before[1], &first, &used))
         return 0;
     return PrepareParentLeaf(image, edit->before[1], &target, index, saved, saved_bytes);
+}
+
+int NTFSLogImageLoadResizeIndex(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                uint64_t id, struct NTFSNativeIndexEdit **index)
+{
+    unsigned bytes;
+    const uint8_t *name = SingleFileName(edit->before[0], &bytes, NULL);
+    uint64_t reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
+
+    if (name && FindRootSizeKey(edit->before[1], name, bytes, reference))
+        return 1;
+    return NTFSLogImageLoadParentLeaf(image, edit, index, NULL, 0);
 }
 
 int NTFSLogImageLoadRenameLeaves(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
