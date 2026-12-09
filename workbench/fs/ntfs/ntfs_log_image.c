@@ -2659,7 +2659,7 @@ static int DescribeLogFileRecord(const struct NTFSLogImage *image, struct NTFSRe
 int NTFSLogImageDescribeResident(const struct NTFSLogImage *image, struct NTFSResidentWrite *change,
                                  const uint8_t *record, uint64_t id)
 {
-    unsigned first, used, pos, length, list_bytes = 0, resident_bytes = 0;
+    unsigned first, used, pos, length, list_bytes = 0, resident_bytes = 0, attribute_offset = 0;
     uint16_t instance = 0;
     const uint8_t *resident = NULL, *list = NULL;
     int have_info = 0;
@@ -2697,6 +2697,7 @@ int NTFSLogImageDescribeResident(const struct NTFSLogImage *image, struct NTFSRe
             return 0;
         resident = value;
         resident_bytes = value_bytes;
+        attribute_offset = pos;
         instance = NTFSGet16(attr + 14);
     }
     if (!have_info || !resident || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX ||
@@ -2706,6 +2707,7 @@ int NTFSLogImageDescribeResident(const struct NTFSLogImage *image, struct NTFSRe
 
     if (!DescribeLogFileRecord(image, change, record, id))
         return 0;
+    change->attribute_offset = attribute_offset;
     change->value_offset = resident - record;
     change->bytes = resident_bytes;
     return 1;

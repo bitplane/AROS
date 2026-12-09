@@ -40,7 +40,7 @@ struct NTFSStagedWrite {
 
 struct NTFSResidentWrite {
     uint64_t reference, vcn, lcn;
-    uint16_t sector_in_cluster, sectors_per_cluster, value_offset, bytes;
+    uint16_t sector_in_cluster, sectors_per_cluster, attribute_offset, value_offset, bytes;
     const uint8_t *before_record, *after, *after_record;
     int raw_file;
     int mft_mirror;

@@ -58,7 +58,7 @@ struct LogPage {
 struct LogWriter {
     struct LogPage page;
     unsigned count, capacity;
-    int raw_files, decoded_files, legacy_padding, legacy_named_open;
+    int raw_files, decoded_files, resident_edits, legacy_padding, legacy_named_open;
     uint64_t bootstrap_lsn;
     uint64_t undo_head;
     uint64_t clean_lsn;
@@ -389,6 +389,38 @@ static int AppendResidentUpdate(struct LogWriter *writer, const struct NTFSResid
     return 1;
 }
 
+/* The image tool replaces bytes in an existing value without changing
+ * its length. Keep both payload offsets and the client record aligned. */
+static int AppendResidentValue(struct LogWriter *writer, const struct NTFSResidentWrite *change)
+{
+    unsigned i, clusters = (change->sector_in_cluster + LOG_FILE_SECTORS +
+        change->sectors_per_cluster - 1) / change->sectors_per_cluster;
+    unsigned redo = LOG_OPERATION_HEADER_BYTES + clusters * 8u;
+    unsigned undo = redo + ALIGNED(change->bytes);
+    uint8_t *body = AppendOperation(writer, NTFS_LOG_UPDATE_RESIDENT, NTFS_LOG_UPDATE_RESIDENT,
+                                    undo + ALIGNED(change->bytes), 0);
+
+    if (!body)
+        return 0;
+    NTFSPut64(body - LOG_HEADER + 16, writer->undo_head);
+    writer->undo_head = writer->page.last;
+    NTFSPut16(body + 4, redo);
+    NTFSPut16(body + 6, change->bytes);
+    NTFSPut16(body + 8, undo);
+    NTFSPut16(body + 10, change->bytes);
+    NTFSPut16(body + 14, clusters);
+    NTFSPut16(body + 16, change->attribute_offset);
+    NTFSPut16(body + 18, change->value_offset - change->attribute_offset);
+    NTFSPut16(body + 20, change->sector_in_cluster);
+    NTFSPut16(body + 22, LOG_FILE_SECTORS);
+    NTFSPut64(body + 24, change->vcn);
+    for (i = 0; i < clusters; ++i)
+        NTFSPut64(body + LOG_OPERATION_HEADER_BYTES + i * 8u, change->lcn + i);
+    memcpy(body + redo, change->after, change->bytes);
+    memcpy(body + undo, change->before_record + change->value_offset, change->bytes);
+    return 1;
+}
+
 static void BuildLogRestart(uint8_t *restart, uint64_t size, uint64_t last,
                             unsigned last_bytes, uint64_t checkpoint, unsigned major)
 {
@@ -599,7 +631,8 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
              !AppendOpenAttribute(writer, LOG_INDEX_SLOT, 0x80, changes[i].reference,
                                   changes[i].sectors_per_cluster, checkpoint, NULL)))
             return 0;
-        if (!AppendResidentUpdate(writer, &changes[i], home))
+        if (writer->resident_edits ? !AppendResidentValue(writer, &changes[i]) :
+            !AppendResidentUpdate(writer, &changes[i], home))
             return 0;
     }
 
@@ -800,7 +833,7 @@ int NTFSStageResidentWrites(const struct NTFSImageIO *io, const struct NTFSStage
     struct NTFSResidentWrite *changes = NULL;
     struct LogWriter writer = {
         .page = { .next = LOG_DATA, .major = 1, .update_tag = 1 },
-        .count = 1
+        .count = 1, .resident_edits = 1
     };
     uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL, *pages = NULL, *originals = NULL;
     const uint32_t work_bytes = 2 * NTFS_WRITE_LOG_PAGE;
