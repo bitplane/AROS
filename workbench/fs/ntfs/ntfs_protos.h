@@ -100,9 +100,9 @@ LONG CreateNativeEntry(struct ExtFileLock *, UBYTE *, ULONG, BOOL, struct ExtFil
 struct NTFSNativeIndexPositions;
 LONG CreateNativeFileRecord(struct FSData *, UQUAD, const UBYTE *, ULONG, const char *, BOOL,
                             struct ExtFileLock **, unsigned *, BOOL *, unsigned *, struct NTFSNativeIndexPositions **);
-LONG DeleteNativeFileRecord(struct NTFSMFTEntry *, unsigned *, unsigned *);
+LONG DeleteNativeFileRecord(struct NTFSMFTEntry *, unsigned *, unsigned *, struct NTFSNativeIndexPositions **);
 LONG RenameNativeFileRecord(struct NTFSMFTEntry *, UQUAD, const UBYTE *, ULONG, unsigned *, BOOL *,
-                            unsigned *, unsigned *);
+                            unsigned *, unsigned *, struct NTFSNativeIndexPositions **);
 LONG RenameNativeEntry(struct ExtFileLock *, struct ExtFileLock *, const UBYTE *, ULONG);
 LONG RenameJournalEntry(struct ExtFileLock *, struct ExtFileLock *, const UBYTE *, ULONG);
 LONG LinkJournalEntry(struct ExtFileLock *, const UBYTE *, ULONG, struct ExtFileLock *);

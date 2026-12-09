@@ -1214,6 +1214,32 @@ static int DisjointIndexEdit(const struct NTFSNativeIndexEdit *index, const uint
     return 1;
 }
 
+/* A staged replacement must neither occupy nor free a leaf which
+ * the same transaction updates at its original address. */
+static int IndexOutsideChangedClusters(const struct NTFSLogImage *image, const struct NTFSNativeIndexEdit *index,
+                                       const struct NTFSNativeBitmaps *bitmaps)
+{
+    const uint64_t cluster = NTFSLogImageGeometry(image)->cluster_bytes;
+    uint64_t first, last;
+    unsigned i;
+
+    if (!index || !bitmaps)
+        return 1;
+    first = index->physical / cluster;
+    last = (index->physical + NTFS_NATIVE_INDEX_BYTES - 1) / cluster;
+    for (i = 0; i < bitmaps->count; ++i) {
+        const struct NTFSNativeBitmap *map = &bitmaps->maps[i];
+        uint64_t changed;
+
+        if ((map->reference & UINT64_C(0xffffffffffff)) != 6)
+            continue;
+        changed = map->vcn * map->sectors_per_cluster * NTFS_LOG_SECTOR_BYTES * 8 + map->bit;
+        if (last >= changed && (first < changed || first - changed < map->count))
+            return 0;
+    }
+    return 1;
+}
+
 static int WriteIndexHome(const struct NTFSLogImage *image, const struct NTFSNativeIndexEdit *index)
 {
     unsigned at;
@@ -1265,7 +1291,8 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
             goto done;
     }
     if ((index && !DisjointIndexEdit(index, sectors, count, bitmap_writes, bitmap_count)) ||
-        (second_index && !DisjointIndexEdit(second_index, sectors, count, bitmap_writes, bitmap_count)))
+        (second_index && !DisjointIndexEdit(second_index, sectors, count, bitmap_writes, bitmap_count)) ||
+        !IndexOutsideChangedClusters(image, index, bitmaps) || !IndexOutsideChangedClusters(image, second_index, bitmaps))
         goto done;
     preceding = PrecedingLogPages(source->size, log_count, 1);
     if (second_index && preceding != log_count)
@@ -1447,7 +1474,8 @@ done:
 
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
                                        uint64_t parent, const uint8_t *text, unsigned units, unsigned *ordinal,
-                                       uint64_t *vcn, unsigned *old_pivot, unsigned *new_pivot, int64_t *cluster_delta)
+                                       uint64_t *vcn, unsigned *old_pivot, unsigned *new_pivot, int64_t *cluster_delta,
+                                       struct NTFSNativeIndexPositions **positions)
 {
     struct NTFSLogImage *image = NULL;
     struct NTFSNativeFileEdit *edit = NULL;
@@ -1479,16 +1507,21 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
             (source || destination))
             result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, source, destination,
                                             NULL, NULL, NULL);
-        if (result == NTFS_NATIVE_RENAME_UNSUPPORTED)
-            result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, NULL, NULL,
-                                            &bitmaps, &rewrite, NULL);
+        if (result == NTFS_NATIVE_RENAME_UNSUPPORTED) {
+            if (destination != source)
+                free(destination);
+            free(source);
+            source = destination = NULL;
+            if (NTFSLogImageLoadRenameTarget(image, edit, &target, &destination))
+                result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, NULL, destination,
+                                                &bitmaps, &rewrite, NULL);
+        }
     }
     if (result == NTFS_NATIVE_RENAME_COMPLETE) {
         struct NTFSNativeIndexEdit *first = source ? source : destination;
         struct NTFSNativeIndexEdit *second = source && source != destination ? destination : NULL;
 
         if (rewrite) {
-            first = second = NULL;
             allocation.plan = &rewrite->allocation;
             allocation.data = rewrite->blocks;
         }
@@ -1497,20 +1530,26 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
             result = NTFS_NATIVE_RENAME_UNSUPPORTED;
         } else {
             if (vcn)
-                *vcn = rewrite ? (count == 2 ? rewrite->vcn : UINT64_MAX) :
-                    destination ? destination->vcn : UINT64_MAX;
+                *vcn = destination ? destination->vcn :
+                    rewrite && count == 2 ? rewrite->vcn : UINT64_MAX;
             if (old_pivot)
                 *old_pivot = rewrite ? rewrite->old_pivot : UINT32_MAX;
             if (new_pivot)
                 *new_pivot = rewrite ? rewrite->pivot_ordinal : UINT32_MAX;
             if (cluster_delta)
                 *cluster_delta = rewrite ? (int64_t)rewrite->allocation.clusters - rewrite->replaced : 0;
+            if (positions && rewrite) {
+                *positions = rewrite->positions;
+                rewrite->positions = NULL;
+            }
         }
     }
 done:
     if (destination != source)
         free(destination);
     free(source);
+    if (rewrite)
+        free(rewrite->positions);
     free(rewrite);
     free(home);
     free(edit);
@@ -1518,8 +1557,8 @@ done:
     return result;
 }
 
-enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence, uint64_t *released,
-                                       unsigned *old_pivot, unsigned *new_pivot)
+enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence, int64_t *cluster_delta,
+                                       unsigned *old_pivot, unsigned *new_pivot, struct NTFSNativeIndexPositions **positions)
 {
     struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
     struct NTFSNativeFileEdit *edit = NULL;
@@ -1566,23 +1605,29 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
                                    rewrite ? &allocation : NULL, index, NULL)) {
             result = NTFS_NATIVE_DELETE_UNSUPPORTED;
         } else {
-            if (released) {
+            if (cluster_delta) {
                 unsigned i;
 
-                *released = 0;
-                for (i = 1; i < bitmaps.count; ++i)
-                    if (!bitmaps.maps[i].allocate)
-                        *released += bitmaps.maps[i].count;
-                if (rewrite)
-                    *released -= rewrite->allocation.clusters;
+                *cluster_delta = 0;
+                for (i = 1; i < bitmaps.count; ++i) {
+                    const struct NTFSNativeBitmap *map = &bitmaps.maps[i];
+
+                    *cluster_delta += map->allocate ? map->count : -(int64_t)map->count;
+                }
             }
             if (old_pivot)
                 *old_pivot = rewrite ? rewrite->old_pivot : UINT32_MAX;
             if (new_pivot)
                 *new_pivot = rewrite ? rewrite->pivot_ordinal : UINT32_MAX;
+            if (positions && rewrite) {
+                *positions = rewrite->positions;
+                rewrite->positions = NULL;
+            }
         }
     }
 done:
+    if (rewrite)
+        free(rewrite->positions);
     free(rewrite);
     free(index);
     free(home);
@@ -2178,7 +2223,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                 goto done;
         } else if (rename) {
             if (NTFSLogImagePlanRename(image, edit, id, &target, &planned, &ordinal, from, to,
-                                        &work->bitmaps, saved_parent && !work->index ? &promotion : NULL,
+                                        &work->bitmaps, saved_parent ? &promotion : NULL,
                                         saved_parent) != NTFS_NATIVE_RENAME_COMPLETE || planned != expected)
                 goto done;
         } else if (NTFSLogImageAllocationEdit(edit->before[0], work->scratch)) {
@@ -2508,7 +2553,9 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
             change_bitmap |= bitmap_writes[i].end != 0;
     }
     if ((work->index && !DisjointIndexEdit(work->index, work->sectors, count, bitmap_writes, bitmap_count)) ||
-        (work->second_index && !DisjointIndexEdit(work->second_index, work->sectors, count, bitmap_writes, bitmap_count)))
+        (work->second_index && !DisjointIndexEdit(work->second_index, work->sectors, count, bitmap_writes, bitmap_count)) ||
+        !IndexOutsideChangedClusters(image, work->index, &work->bitmaps) ||
+        !IndexOutsideChangedClusters(image, work->second_index, &work->bitmaps))
         goto done;
     for (i = 0; i < count; ++i) {
         if (!NTFSLogImageRead(image, work->sectors[i], work->home[i], NTFS_NATIVE_FILE_BYTES))

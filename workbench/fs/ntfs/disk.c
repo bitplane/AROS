@@ -774,7 +774,7 @@ LONG ResizeNativeData(struct NTFSMFTEntry *mft, UQUAD size)
 }
 
 LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE *name, ULONG units,
-                           unsigned *ordinal, BOOL *changed, unsigned *old_pivot, unsigned *new_pivot)
+                           unsigned *ordinal, BOOL *changed, unsigned *old_pivot, unsigned *new_pivot, struct NTFSNativeIndexPositions **positions)
 {
     struct FSData *volume = mft->data;
     struct NativeWrite write;
@@ -788,7 +788,7 @@ LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE 
     if (!CheckWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
     result = NTFSCommitRename(&io, mft->mftrec_no, mft->indexed_sequence, parent, name, units, ordinal, &vcn,
-                              old_pivot, new_pivot, &cluster_delta);
+                              old_pivot, new_pivot, &cluster_delta, positions);
     if ((result == NTFS_NATIVE_RENAME_COMPLETE || result == NTFS_NATIVE_RENAME_UNCHANGED) &&
         CheckWriteMedia(volume)) {
         *changed = result == NTFS_NATIVE_RENAME_COMPLETE;
@@ -798,6 +798,8 @@ LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE 
         }
         return 0;
     }
+    free(*positions);
+    *positions = NULL;
     if (result == NTFS_NATIVE_RENAME_EXISTS)
         return ERROR_OBJECT_EXISTS;
     if (result == NTFS_NATIVE_RENAME_NO_SPACE)
@@ -898,23 +900,26 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
     return NativeWriteError(&write);
 }
 
-LONG DeleteNativeFileRecord(struct NTFSMFTEntry *mft, unsigned *old_pivot, unsigned *new_pivot)
+LONG DeleteNativeFileRecord(struct NTFSMFTEntry *mft, unsigned *old_pivot, unsigned *new_pivot,
+                           struct NTFSNativeIndexPositions **positions)
 {
     struct FSData *volume = mft->data;
     struct NativeWrite write;
     const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
     enum NTFSNativeDelete result;
-    uint64_t released = 0;
+    int64_t cluster_delta = 0;
 
     if (volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
         return ERROR_NOT_IMPLEMENTED;
     if (!CheckWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
-    result = NTFSCommitDelete(&io, mft->mftrec_no, mft->indexed_sequence, &released, old_pivot, new_pivot);
+    result = NTFSCommitDelete(&io, mft->mftrec_no, mft->indexed_sequence, &cluster_delta, old_pivot, new_pivot, positions);
     if (result == NTFS_NATIVE_DELETE_COMPLETE && CheckWriteMedia(volume)) {
-        AccountNativeClusters(volume, -(int64_t)released);
+        AccountNativeClusters(volume, cluster_delta);
         return 0;
     }
+    free(*positions);
+    *positions = NULL;
     if (result == NTFS_NATIVE_DELETE_NOT_EMPTY)
         return ERROR_DIRECTORY_NOT_EMPTY;
     if (result == NTFS_NATIVE_DELETE_STALE)

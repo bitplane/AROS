@@ -186,14 +186,15 @@ int NTFSLogImageAllocationEdit(const uint8_t *, const uint8_t *);
 enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                                 uint64_t, uint64_t, const uint8_t *, struct NTFSNativeAllocation *,
                                                 struct NTFSNativeBitmaps *, struct NTFSNativeIndexEdit *);
-enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t *,
-                                       unsigned *, unsigned *);
+enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *, uint64_t, uint16_t, int64_t *,
+                                       unsigned *, unsigned *, struct NTFSNativeIndexPositions **);
 unsigned NTFSLogImageDeleteRecordCount(const uint8_t *);
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                              uint64_t, struct NTFSNativeBitmaps *, int, struct NTFSNativeIndexEdit *,
                                              struct NTFSNativeIndexReplacement **, const uint8_t *);
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t,
-                                       const uint8_t *, unsigned, unsigned *, uint64_t *, unsigned *, unsigned *, int64_t *);
+                                       const uint8_t *, unsigned, unsigned *, uint64_t *, unsigned *, unsigned *, int64_t *,
+                                       struct NTFSNativeIndexPositions **);
 enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                              uint64_t, const struct NTFSNativeName *, unsigned *, unsigned *,
                                              struct NTFSNativeIndexEdit *, struct NTFSNativeIndexEdit *, struct NTFSNativeBitmaps *,
@@ -201,6 +202,8 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *, struct
 int NTFSLogImageLoadRenameLeaves(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                  const struct NTFSNativeName *, struct NTFSNativeIndexEdit **,
                                  struct NTFSNativeIndexEdit **);
+int NTFSLogImageLoadRenameTarget(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                 const struct NTFSNativeName *, struct NTFSNativeIndexEdit **);
 int NTFSLogImageRecoverRenameLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                   const struct NTFSNativeName *, struct NTFSNativeIndexEdit **,
                                   uint64_t, const uint8_t *, unsigned, int, int);
