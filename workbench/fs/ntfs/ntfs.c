@@ -24,6 +24,8 @@
 #include <clib/macros.h>
 
 #include <stddef.h>
+#include <stdlib.h>
+#include "ntfs_log_memory.h"
 #include <string.h>
 #include <ctype.h>
 
@@ -3711,6 +3713,38 @@ static void PublishNativeRepackedIndex(struct FSData *volume, struct GlobalLock 
     }
 }
 
+static void PublishNativeTreeCreate(struct FSData *volume, struct GlobalLock *created, ULONG ordinal,
+                                      const struct NTFSNativeIndexPositions *positions)
+{
+    UQUAD parent = created->dir_cluster;
+    struct GlobalLock *global_lock;
+    struct MinNode *node;
+
+    ForeachNode(&volume->info->root_lock.locks, node)
+        RestartIndexListing(LOCKFROMNODE(node)->dir, parent);
+    ForeachNode(&volume->info->locks, global_lock) {
+        BOOL sibling = global_lock->dir_cluster == parent;
+        const struct NTFSNativeIndexPosition *position = NULL;
+
+        if (global_lock == created) {
+            global_lock->dir_entry = ordinal;
+        } else if (sibling && global_lock->dir_entry < positions->count) {
+            position = &positions->entries[global_lock->dir_entry];
+            global_lock->dir_entry = position->ordinal;
+        }
+        ForeachNode(&global_lock->locks, node) {
+            struct ExtFileLock *peer = LOCKFROMNODE(node);
+
+            if ((position || global_lock == created) && peer->entry) {
+                peer->entry->no = global_lock->dir_entry;
+                if (position && peer->entry->entry)
+                    peer->entry->entry->index_vcn = position->vcn;
+            }
+            RestartIndexListing(peer->dir, parent);
+        }
+    }
+}
+
 static const struct IndexLocation *RepackedLocation(const struct DirectoryGrowth *growth,
                                                     const struct GlobalLock *lock)
 {
@@ -4999,6 +5033,7 @@ LONG CreateNativeEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     UQUAD parent = MFT_REC_ROOT, reference;
     unsigned ordinal, units, pivot_ordinal;
     BOOL promoted;
+    struct NTFSNativeIndexPositions *positions = NULL;
     LONG err;
 
     if (relative) {
@@ -5023,10 +5058,13 @@ LONG CreateNativeEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     memcpy(filename, name, length);
     filename[length] = 0;
     err = CreateNativeFileRecord(volume, reference, encoded, units, (const char *)filename,
-                                 is_directory, &created, &ordinal, &promoted, &pivot_ordinal);
+                                 is_directory, &created, &ordinal, &promoted, &pivot_ordinal, &positions);
     if (err)
         return err;
-    if (pivot_ordinal != UINT32_MAX)
+    if (positions) {
+        PublishNativeTreeCreate(volume, created->gl, ordinal, positions);
+        free(positions);
+    } else if (pivot_ordinal != UINT32_MAX)
         PublishNativeRepackedIndex(volume, created->gl, ordinal, UINT32_MAX, pivot_ordinal);
     else
         PublishIndexEdit(volume, created->gl->dir_cluster, created->gl, ordinal, TRUE, promoted);

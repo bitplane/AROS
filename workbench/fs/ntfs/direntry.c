@@ -24,6 +24,7 @@
 #include "journal.h"
 #include "ntfs_protos.h"
 #include "ntfs_record.h"
+#include "ntfs_log_write.h"
 
 #include "debug.h"
 
@@ -495,24 +496,14 @@ static LONG TrackListedName(struct DirHandle *dir, const struct DirEntry *entry,
     return 0;
 }
 
-/* Only the compact native indexes can change enumeration order.
- * Avoid a bitmap sized to the whole MFT for these small listings. */
+/* Remember names while a native index can be repacked. The sparse
+ * table avoids allocating a bitmap sized to the volume's MFT. */
 static BOOL TracksNativeIndexOrder(const struct DirHandle *dir)
 {
     const struct FSData *volume = dir->ioh.data;
-    UQUAD i;
 
-    if (!volume->native_logging || !volume->overwrite)
-        return FALSE;
-    if (!dir->ioh.bitmap || dir->listing_reordered)
-        return TRUE;
-    if (!dir->ioh.bitmap_len || dir->ioh.bitmap_len > 8 ||
-        (dir->ioh.bitmap[0] != 1 && dir->ioh.bitmap[0] != 3))
-        return FALSE;
-    for (i = 1; i < dir->ioh.bitmap_len; ++i)
-        if (dir->ioh.bitmap[i])
-            return FALSE;
-    return TRUE;
+    return volume->native_logging &&
+        (dir->listing_reordered || (volume->overwrite && dir->ioh.bitmap_len <= NTFS_NATIVE_INDEX_MAX_BLOCKS / 8));
 }
 
 LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)

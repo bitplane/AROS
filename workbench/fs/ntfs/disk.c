@@ -25,6 +25,8 @@
 #include <proto/dos.h>
 #include <proto/alib.h>
 
+#include <stdlib.h>
+#include "ntfs_log_memory.h"
 #include <string.h>     /* for memset() */
 
 #include "ntfs_fs.h"
@@ -851,7 +853,8 @@ static int ReserveNativeCreateLock(void *context, uint64_t id, unsigned ordinal,
 }
 
 LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *encoded, ULONG units,
-                            const char *name, BOOL directory, struct ExtFileLock **lock, unsigned *ordinal, BOOL *promoted, unsigned *pivot_ordinal)
+                            const char *name, BOOL directory, struct ExtFileLock **lock, unsigned *ordinal, BOOL *promoted,
+                            unsigned *pivot_ordinal, struct NTFSNativeIndexPositions **positions)
 {
     struct NativeWrite write;
     const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
@@ -862,7 +865,7 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
     struct DateStamp date;
     UQUAD now;
     enum NTFSNativeCreate result;
-    unsigned index_clusters = 0;
+    int64_t index_clusters = 0;
 
     if (volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
         return ERROR_NOT_IMPLEMENTED;
@@ -872,7 +875,7 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
     if (!DateStampToNTFS(&date, &now))
         return ERROR_BAD_NUMBER;
     file.time = AROS_LE2QUAD(now);
-    result = NTFSCommitCreate(&io, &file, ReserveNativeCreateLock, &create, committed, &index_clusters, pivot_ordinal);
+    result = NTFSCommitCreate(&io, &file, ReserveNativeCreateLock, &create, committed, &index_clusters, pivot_ordinal, positions);
     if (result == NTFS_NATIVE_CREATE_COMPLETE && CheckWriteMedia(volume) &&
         NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") == NTFS_RECORD_OK) {
         memcpy(create.lock->entry->entry->buf, committed, NTFS_NATIVE_FILE_BYTES);
@@ -882,6 +885,8 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
         AccountNativeClusters(volume, index_clusters);
         return 0;
     }
+    free(*positions);
+    *positions = NULL;
     if (create.lock)
         FreeLock(create.lock);
     if (result == NTFS_NATIVE_CREATE_EXISTS)

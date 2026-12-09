@@ -1402,7 +1402,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
     home = malloc(NTFS_RESIZE_RECORDS * NTFS_NATIVE_FILE_BYTES);
     if (!resize || !home || !NTFSLogImageLoadFileAndParent(image, resize, id) ||
         NTFSGet16(resize->before[0] + 16) != sequence ||
-        !NTFSLogImageLoadResizeIndex(image, resize, id, &index))
+        !NTFSLogImageLoadResizeIndex(image, resize, id, &index, NULL, 0))
         goto done;
     resident = size <= NTFS_NATIVE_FILE_BYTES && NTFSLogImagePlanResize(image, resize, size, index);
     if (resident) {
@@ -1592,8 +1592,8 @@ done:
 }
 
 enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *io, const struct NTFSNativeNewFile *file,
-                                      NTFSReserveCreated reserve, void *context, uint8_t *committed, unsigned *index_clusters,
-                                      unsigned *pivot_ordinal)
+                                      NTFSReserveCreated reserve, void *context, uint8_t *committed, int64_t *index_clusters,
+                                      unsigned *pivot_ordinal, struct NTFSNativeIndexPositions **positions)
 {
     struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
     struct NTFSNativeFileEdit *edit = NULL;
@@ -1650,11 +1650,17 @@ enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *io, const stru
         result = NTFS_NATIVE_CREATE_UNSUPPORTED;
     else {
         if (index_clusters)
-            *index_clusters = promotion ? promotion->allocation.clusters - promotion->replaced : 0;
+            *index_clusters = promotion ? (int64_t)promotion->allocation.clusters - promotion->replaced : 0;
         if (pivot_ordinal)
             *pivot_ordinal = promotion ? promotion->pivot_ordinal : UINT32_MAX;
+        if (positions && promotion) {
+            *positions = promotion->positions;
+            promotion->positions = NULL;
+        }
     }
 done:
+    if (promotion)
+        free(promotion->positions);
     free(promotion);
     free(index);
     free(edit);
@@ -2143,7 +2149,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                     to = owner == target.parent ? work->index : NULL;
                 }
             } else if (i != 1 ||
-                       !NTFSLogImageLoadParentLeaf(image, edit, &work->index, update.undo_data, update.undo_bytes)) {
+                       !(deleting ? NTFSLogImageLoadParentLeaf(image, edit, &work->index, update.undo_data, update.undo_bytes) :
+                         NTFSLogImageLoadResizeIndex(image, edit, id, &work->index, update.undo_data, update.undo_bytes))) {
                 goto done;
             }
             writer->index = work->index;
