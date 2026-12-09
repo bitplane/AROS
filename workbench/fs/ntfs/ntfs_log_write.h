@@ -203,11 +203,13 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct
                                              const struct NTFSNativeIndexPreimage *);
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t,
                                        const uint8_t *, unsigned, unsigned *, uint64_t *, unsigned *, unsigned *, int64_t *,
-                                       struct NTFSNativeIndexPositions **);
+                                       struct NTFSNativeIndexPositions **, struct NTFSNativeIndexPositions **);
 enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                              uint64_t, const struct NTFSNativeName *, unsigned *, unsigned *,
                                              struct NTFSNativeIndexEdit *, struct NTFSNativeIndexEdit *, struct NTFSNativeBitmaps *,
+                                             struct NTFSNativeIndexReplacement **, const uint8_t *,
                                              struct NTFSNativeIndexReplacement **, const uint8_t *);
+int NTFSLogImageRenameTargetRepacked(const struct NTFSLogImage *, const uint8_t *, const uint8_t *, uint64_t);
 int NTFSLogImageLoadRenameLeaves(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                  const struct NTFSNativeName *, struct NTFSNativeIndexEdit **,
                                  struct NTFSNativeIndexEdit **);

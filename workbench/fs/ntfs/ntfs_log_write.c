@@ -1147,6 +1147,7 @@ struct AllocationWrite {
     const struct NTFSNativeAllocation *plan;
     const uint8_t *before, *data;
     uint64_t offset;
+    const struct AllocationWrite *next;
 };
 
 static int WriteAllocationData(const struct NTFSLogImage *image, const struct AllocationWrite *write)
@@ -1382,8 +1383,12 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
     NTFSPut16(scratch + NTFSGet16(scratch + 4), old_tag);
     if (NTFSEncodeRecord(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK ||
         !NTFSLogImageNativePlacement(image) ||
-        (repaired.page && !PublishClosedRestartPair(image, &repaired)) ||
-        (allocation && !WriteAllocationData(image, allocation)) || !PublishLogSectors(image, header) ||
+        (repaired.page && !PublishClosedRestartPair(image, &repaired)))
+        goto done;
+    for (; allocation; allocation = allocation->next)
+        if (!WriteAllocationData(image, allocation))
+            goto done;
+    if (!PublishLogSectors(image, header) ||
         !NTFSLogImageWriteLog(image, scratch + NTFS_WRITE_LOG_PAGE, page, writer.count, previous, preceding, 0))
         goto done;
 
@@ -1432,7 +1437,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
     struct NTFSNativeIndexEdit *index = NULL;
     struct NTFSNativeAllocation plan;
     struct NTFSNativeBitmaps bitmaps = {0};
-    struct AllocationWrite allocation = { &plan, NULL, data, offset };
+    struct AllocationWrite allocation = { .plan = &plan, .data = data, .offset = offset };
     uint8_t *home = NULL;
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
     int resident;
@@ -1490,17 +1495,24 @@ done:
     return result;
 }
 
+static void FreeRenameIndex(struct NTFSNativeIndexReplacement *rewrite)
+{
+    if (rewrite)
+        free(rewrite->positions);
+    free(rewrite);
+}
+
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
                                        uint64_t parent, const uint8_t *text, unsigned units, unsigned *ordinal,
                                        uint64_t *vcn, unsigned *old_pivot, unsigned *new_pivot, int64_t *cluster_delta,
-                                       struct NTFSNativeIndexPositions **positions)
+                                       struct NTFSNativeIndexPositions **positions, struct NTFSNativeIndexPositions **target_positions)
 {
     struct NTFSLogImage *image = NULL;
     struct NTFSNativeFileEdit *edit = NULL;
     struct NTFSNativeIndexEdit *source = NULL, *destination = NULL;
-    struct NTFSNativeIndexReplacement *rewrite = NULL;
+    struct NTFSNativeIndexReplacement *rewrite = NULL, *target_rewrite = NULL;
     struct NTFSNativeBitmaps bitmaps = {0};
-    struct AllocationWrite allocation = {0};
+    struct AllocationWrite allocation = {0}, target_allocation = {0};
     struct NTFSNativeName target = { .text = text, .units = units };
     uint8_t *home = NULL;
     unsigned count;
@@ -1519,12 +1531,12 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
         result = NTFS_NATIVE_RENAME_STALE;
         goto done;
     }
-    result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, NULL, NULL, NULL, NULL, NULL);
+    result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     if (result == NTFS_NATIVE_RENAME_UNSUPPORTED) {
         if (NTFSLogImageLoadRenameLeaves(image, edit, &target, &source, &destination) &&
             (source || destination))
             result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, source, destination,
-                                            NULL, NULL, NULL);
+                                            NULL, NULL, NULL, NULL, NULL);
         if (result == NTFS_NATIVE_RENAME_UNSUPPORTED) {
             if (destination != source)
                 free(destination);
@@ -1532,30 +1544,58 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
             source = destination = NULL;
             if (NTFSLogImageLoadRenameTarget(image, edit, &target, &destination))
                 result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, NULL, destination,
-                                                &bitmaps, &rewrite, NULL);
+                                                &bitmaps, &rewrite, NULL, NULL, NULL);
         }
+    }
+    if (result == NTFS_NATIVE_RENAME_UNSUPPORTED || result == NTFS_NATIVE_RENAME_NO_SPACE) {
+        enum NTFSNativeRename previous = result;
+
+        if (destination != source)
+            free(destination);
+        free(source);
+        source = destination = NULL;
+        FreeRenameIndex(rewrite);
+        rewrite = NULL;
+        bitmaps.count = 0;
+        result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, NULL, NULL,
+                                        &bitmaps, &rewrite, NULL, &target_rewrite, NULL);
+        if (result == NTFS_NATIVE_RENAME_UNSUPPORTED)
+            result = previous;
     }
     if (result == NTFS_NATIVE_RENAME_COMPLETE) {
         struct NTFSNativeIndexEdit *first = source ? source : destination;
         struct NTFSNativeIndexEdit *second = source && source != destination ? destination : NULL;
 
-        if (rewrite) {
+        if (target_rewrite) {
+            target_allocation.plan = &target_rewrite->allocation;
+            target_allocation.data = target_rewrite->blocks;
+        }
+        if (rewrite && rewrite->allocation.clusters) {
             allocation.plan = &rewrite->allocation;
             allocation.data = rewrite->blocks;
+            allocation.next = target_rewrite ? &target_allocation : NULL;
         }
         if (!CommitResidentRecords(image, edit->changes, count, home, &bitmaps,
-                                   rewrite ? &allocation : NULL, first, second)) {
+                                   allocation.plan ? &allocation : target_rewrite ? &target_allocation : NULL,
+                                   first, second)) {
             result = NTFS_NATIVE_RENAME_UNSUPPORTED;
         } else {
             if (vcn)
-                *vcn = destination ? destination->vcn :
+                *vcn = target_rewrite ? target_rewrite->vcn : destination ? destination->vcn :
                     rewrite && count == 2 ? rewrite->vcn : UINT64_MAX;
             if (old_pivot)
                 *old_pivot = rewrite ? rewrite->old_pivot : UINT32_MAX;
             if (new_pivot)
                 *new_pivot = rewrite ? rewrite->pivot_ordinal : UINT32_MAX;
-            if (cluster_delta)
+            if (cluster_delta) {
                 *cluster_delta = rewrite ? (int64_t)rewrite->allocation.clusters - rewrite->replaced : 0;
+                if (target_rewrite)
+                    *cluster_delta += (int64_t)target_rewrite->allocation.clusters - target_rewrite->replaced;
+            }
+            if (target_positions && target_rewrite) {
+                *target_positions = target_rewrite->positions;
+                target_rewrite->positions = NULL;
+            }
             if (positions && rewrite) {
                 *positions = rewrite->positions;
                 rewrite->positions = NULL;
@@ -1566,9 +1606,8 @@ done:
     if (destination != source)
         free(destination);
     free(source);
-    if (rewrite)
-        free(rewrite->positions);
-    free(rewrite);
+    FreeRenameIndex(rewrite);
+    FreeRenameIndex(target_rewrite);
     free(home);
     free(edit);
     NTFSCloseLogImage(image);
@@ -2119,8 +2158,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
     struct NTFSLogUpdate update;
     struct NTFSResidentWrite change;
     struct NTFSNativeFileEdit *edit = NULL;
-    struct NTFSNativeIndexReplacement *promotion = NULL;
-    const uint8_t *saved_parent = NULL;
+    struct NTFSNativeIndexReplacement *promotion = NULL, *target_rewrite = NULL;
+    const uint8_t *saved_parent = NULL, *saved_target = NULL;
     struct NTFSNativeIndexPreimage retained = {0};
     const struct NTFSResidentWrite *changes = &change;
     unsigned next, operation, count = 1, ok = 0;
@@ -2226,6 +2265,15 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                             goto done;
                     }
                 }
+                if (rename && i == 2 && raw_parent) {
+                    uint8_t *target_after = work->clean + NTFS_NATIVE_FILE_BYTES;
+
+                    memcpy(target_after, update.redo_data, NTFS_NATIVE_FILE_BYTES);
+                    if (NTFSDecodeRecord(target_after, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
+                        goto done;
+                    if (NTFSLogImageRenameTargetRepacked(image, edit->before[i], target_after, target.parent))
+                        saved_target = target_after;
+                }
                 continue;
             }
             if (!ReadIndexPreimage(work->logged, *checkpoint, &update, &has_next) ||
@@ -2311,7 +2359,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         } else if (rename) {
             if (NTFSLogImagePlanRename(image, edit, id, &target, &planned, &ordinal, from, to,
                                         &work->bitmaps, saved_parent ? &promotion : NULL,
-                                        saved_parent) != NTFS_NATIVE_RENAME_COMPLETE || planned != expected)
+                                        saved_parent, saved_target ? &target_rewrite : NULL,
+                                        saved_target) != NTFS_NATIVE_RENAME_COMPLETE || planned != expected)
                 goto done;
         } else if (NTFSLogImageAllocationEdit(edit->before[0], work->scratch)) {
             struct NTFSNativeAllocation plan;
@@ -2344,6 +2393,7 @@ done:
     if (promotion)
         free(promotion->in_place);
     free(promotion);
+    FreeRenameIndex(target_rewrite);
     free(edit);
     return ok;
 }

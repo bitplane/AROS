@@ -5165,7 +5165,7 @@ LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, c
     UQUAD old_parent, parent;
     UWORD parent_sequence = 0;
     unsigned ordinal, old_pivot, new_pivot;
-    struct NTFSNativeIndexPositions *positions = NULL;
+    struct NTFSNativeIndexPositions *positions = NULL, *target_positions = NULL;
     BOOL repacked;
     BOOL changed, directory = (lock->gl->attr & ATTR_DIRECTORY) != 0;
     LONG err;
@@ -5194,7 +5194,8 @@ LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, c
         if (!parent_sequence)
             return ERROR_DEVICE_NOT_MOUNTED;
     }
-    err = RenameNativeFileRecord(entry, parent | ((UQUAD)parent_sequence << 48), encoded, units, &ordinal, &changed, &old_pivot, &new_pivot, &positions);
+    err = RenameNativeFileRecord(entry, parent | ((UQUAD)parent_sequence << 48), encoded, units, &ordinal,
+                                 &changed, &old_pivot, &new_pivot, &positions, &target_positions);
     if (err || !changed)
         return err;
 
@@ -5209,8 +5210,12 @@ LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, c
         PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE, FALSE);
     }
     lock->gl->dir_cluster = parent * volume->mft_size;
-    if (!repacked || old_parent != parent)
+    if (target_positions) {
+        PublishNativeTreeEdit(volume, lock->gl, ordinal, target_positions);
+        free(target_positions);
+    } else if (!repacked || old_parent != parent) {
         PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, ordinal, TRUE, FALSE);
+    }
     lock->entry->cluster = lock->gl->dir_cluster;
     lock->entry->no = ordinal;
     visible = NTFSNamePrefix(volume, (const char *)name, length, sizeof(lock->gl->name) - 1);
