@@ -4567,7 +4567,8 @@ static int ResolveNativeLeaf(const struct NTFSLogImage *, const uint8_t *, const
 
 enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                              uint64_t id, const struct NTFSNativeName *name, unsigned *count,
-                                             unsigned *ordinal, struct NTFSNativeIndexEdit *leaf)
+                                             unsigned *ordinal, struct NTFSNativeIndexEdit *source_leaf,
+                                             struct NTFSNativeIndexEdit *target_leaf)
 {
     uint8_t *file = edit->after[0], *parent = edit->after[1], *destination;
     uint8_t *source_index, *target_index, *old_key, *fname;
@@ -4575,7 +4576,6 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     const uint8_t *old;
     uint64_t old_parent, reference;
     unsigned bytes, name_at, value, entry_bytes, to;
-    int source_leaf, target_leaf;
     struct RenameIndexScan *scan = NULL;
     struct NTFSLogPatch patch;
     enum NTFSNativeRename result = NTFS_NATIVE_RENAME_UNSUPPORTED;
@@ -4586,12 +4586,11 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
         return result;
     old_parent = NTFSGet64(old);
     to = old_parent == name->parent ? 1 : 2;
-    source_leaf = leaf && leaf->reference == old_parent;
-    target_leaf = leaf && leaf->reference == name->parent;
     if (to == 1 && bytes == FILE_NAME_BYTES + 2u * name->units &&
         !memcmp(old + FILE_NAME_BYTES, name->text, 2 * name->units))
         return NTFS_NATIVE_RENAME_UNCHANGED;
-    if ((leaf && !source_leaf && !target_leaf) || !UserDirectoryNumber(old_parent & NTFS_REFERENCE_RECORD) ||
+    if ((source_leaf && source_leaf->reference != old_parent) ||
+        (target_leaf && target_leaf->reference != name->parent) || !UserDirectoryNumber(old_parent & NTFS_REFERENCE_RECORD) ||
         !UserDirectoryNumber(name->parent & NTFS_REFERENCE_RECORD) ||
         (old_parent & NTFS_REFERENCE_RECORD) == id)
         return result;
@@ -4601,29 +4600,22 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
         if (checked != NTFS_NATIVE_RENAME_COMPLETE)
             return checked;
     }
-    if (source_leaf && target_leaf) {
-        uint64_t physical, vcn;
-
-        if (!ResolveNativeLeaf(image, edit->before[1], name, &physical, &vcn, NULL) ||
-            vcn != leaf->vcn || physical != leaf->physical)
-            return result;
-    }
     reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
     destination = edit->after[to];
     memcpy(file, edit->before[0], FILE_RECORD_BYTES);
     memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
     if (to == 2)
         memcpy(destination, edit->before[2], FILE_RECORD_BYTES);
-    source_index = source_leaf ? leaf->after : ResidentDirectoryIndex(parent, old_parent);
-    target_index = target_leaf ? leaf->after : ResidentDirectoryIndex(destination, name->parent);
-    old_key = source_index ? (source_leaf ? FindAllocatedKey(leaf, old, bytes, reference) :
+    source_index = source_leaf ? source_leaf->after : ResidentDirectoryIndex(parent, old_parent);
+    target_index = target_leaf ? target_leaf->after : ResidentDirectoryIndex(destination, name->parent);
+    old_key = source_index ? (source_leaf ? FindAllocatedKey(source_leaf, old, bytes, reference) :
                               FindDirectoryKey(source_index, old, bytes, reference)) : NULL;
     if (!old_key || !target_index)
         return result;
     if ((NTFSGet32(old + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT) && !ReparseNameMatches(old, old_key))
         return result;
 
-    if (!PatchDirectoryEntry(parent, source_index, source_leaf, old_key - 16, NULL, 0))
+    if (!PatchDirectoryEntry(parent, source_index, source_leaf != NULL, old_key - 16, NULL, 0))
         return result;
     scan = calloc(1, sizeof(*scan));
     if (!scan)
@@ -4631,7 +4623,7 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     scan->name = name;
     scan->reference = reference;
     if (!InitLogCollation(&scan->collation, image) ||
-        !(target_leaf ? NTFSLogVisitIndexKeys(target_index, sizeof(leaf->after), 0, FindRenamePosition, scan) :
+        !(target_leaf ? NTFSLogVisitIndexKeys(target_index, sizeof(target_leaf->after), 0, FindRenamePosition, scan) :
           NTFSLogVisitIndexKeys(target_index + NTFSGet16(target_index + 20), NTFSGet32(target_index + 16), 1,
                                 FindRenamePosition, scan))) {
         if (scan->conflict)
@@ -4659,17 +4651,17 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
         goto done;
     }
     memset(file + name_at + value + entry_bytes, 0, (8u - ((value + entry_bytes) & 7u)) & 7u);
-    if (!PatchDirectoryEntry(destination, target_index, target_leaf, scan->insert, entry, NTFSGet16(entry + 8))) {
+    if (!PatchDirectoryEntry(destination, target_index, target_leaf != NULL, scan->insert, entry, NTFSGet16(entry + 8))) {
         result = NTFS_NATIVE_RENAME_NO_SPACE;
         goto done;
     }
     if (target_leaf) {
-        unsigned used = 24 + NTFSGet32(leaf->after + 28);
+        unsigned used = 24 + NTFSGet32(target_leaf->after + 28);
 
         if (used > NTFS_NATIVE_INDEX_PREFIX)
             goto done;
-        if (used > leaf->bytes)
-            leaf->bytes = used;
+        if (used > target_leaf->bytes)
+            target_leaf->bytes = used;
     }
     if (!DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id))
         goto done;
@@ -4685,7 +4677,12 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
             goto done;
         edit->changes[(*count)++].after_record = destination;
     }
-    *ordinal = (target_leaf ? leaf->ordinal_base : 0) + scan->ordinal;
+    *ordinal = (target_leaf ? target_leaf->ordinal_base : 0) + scan->ordinal;
+    /* DOS lists allocated blocks in VCN order. The caller removes the
+     * old ordinal before inserting the new one, shifting later blocks. */
+    if (to == 1 && source_leaf && target_leaf && source_leaf->vcn < target_leaf->vcn &&
+        target_leaf->ordinal_base)
+        --*ordinal;
     result = NTFS_NATIVE_RENAME_COMPLETE;
 done:
     free(scan);
@@ -5055,7 +5052,9 @@ static int LoadNativeLeaf(const struct NTFSLogImage *image, const uint8_t *paren
                           struct NTFSNativeIndexEdit *index, const uint8_t *saved, unsigned saved_bytes)
 {
     index->reference = name->parent;
-    if (!ResolveNativeLeaf(image, parent, name, &index->physical, &index->vcn, &index->ordinal_base) ||
+    index->ordinal_base = 0;
+    if (!ResolveNativeLeaf(image, parent, name, &index->physical, &index->vcn,
+                           saved ? NULL : &index->ordinal_base) ||
         !NTFSLogImageRead(image, index->physical, index->before, sizeof(index->before)) ||
         NTFSDecodeRecord(index->before, sizeof(index->before), "INDX") != NTFS_RECORD_OK)
         return 0;
@@ -5103,9 +5102,38 @@ int NTFSLogImageLoadParentLeaf(const struct NTFSLogImage *image, struct NTFSNati
     return PrepareParentLeaf(image, edit->before[1], &target, index, saved, saved_bytes);
 }
 
-int NTFSLogImageLoadRenameLeaf(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
-                                const struct NTFSNativeName *target, struct NTFSNativeIndexEdit **index, uint64_t owner,
-                                const uint8_t *saved, unsigned saved_bytes)
+int NTFSLogImageLoadRenameLeaves(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                const struct NTFSNativeName *target, struct NTFSNativeIndexEdit **source_leaf,
+                                struct NTFSNativeIndexEdit **target_leaf)
+{
+    const uint8_t *name;
+    unsigned bytes;
+    struct NTFSNativeName source;
+    uint8_t *parent;
+
+    name = SingleFileName(edit->before[0], &bytes, NULL);
+    if (!name)
+        return 0;
+    source = (struct NTFSNativeName){ NTFSGet64(name), name + FILE_NAME_BYTES, name[64] };
+    parent = edit->before[source.parent == target->parent ? 1 : 2];
+    if (!PrepareParentLeaf(image, edit->before[1], &source, source_leaf, NULL, 0) ||
+        !PrepareParentLeaf(image, parent, target, target_leaf, NULL, 0))
+        return 0;
+    if (*source_leaf && *target_leaf && (*source_leaf)->physical == (*target_leaf)->physical) {
+        if (source.parent != target->parent || (*source_leaf)->vcn != (*target_leaf)->vcn)
+            return 0;
+        free(*target_leaf);
+        *target_leaf = *source_leaf;
+    }
+    return 1;
+}
+
+/* For a mixed rename the other parent's FILE preimage is in the log.
+ * For a two-leaf move both parent FILE records remain untouched. */
+int NTFSLogImageRecoverRenameLeaf(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                   const struct NTFSNativeName *target, struct NTFSNativeIndexEdit **index,
+                                   uint64_t owner, const uint8_t *saved, unsigned saved_bytes, int two_leaves,
+                                   int destination)
 {
     const uint8_t *name;
     unsigned first, used, bytes;
@@ -5117,30 +5145,26 @@ int NTFSLogImageLoadRenameLeaf(const struct NTFSLogImage *image, struct NTFSNati
     if (!name)
         return 0;
     source = (struct NTFSNativeName){ NTFSGet64(name), name + FILE_NAME_BYTES, name[64] };
-    if (!saved) {
-        if (!PrepareParentLeaf(image, edit->before[1], &source, index, NULL, 0))
-            return 0;
-        if (source.parent == target->parent)
-            return 1;
-        if (*index)
-            return ResidentDirectoryIndex(edit->before[2], target->parent) != NULL;
-        return PrepareParentLeaf(image, edit->before[2], target, index, NULL, 0);
-    }
-    if (owner == source.parent) {
-        parent = edit->before[1];
-        lookup = &source;
-        if (source.parent != target->parent)
-            memcpy(edit->before[2], parent, FILE_RECORD_BYTES);
-    } else if (owner == target->parent) {
-        parent = edit->before[2];
+    if (destination) {
         lookup = target;
+        parent = edit->before[source.parent == target->parent ? 1 : 2];
     } else {
-        return 0;
+        lookup = &source;
+        parent = edit->before[1];
+        if (!two_leaves && source.parent != target->parent)
+            memcpy(edit->before[2], parent, FILE_RECORD_BYTES);
     }
-    return ReadFileRecord(image, owner, parent, &first, &used) &&
-        PrepareParentLeaf(image, parent, lookup, index, saved, saved_bytes);
-}
+    if (owner != lookup->parent || !ReadFileRecord(image, owner, parent, &first, &used) ||
+        !PrepareParentLeaf(image, parent, lookup, index, saved, saved_bytes))
+        return 0;
+    if (!two_leaves && source.parent == target->parent) {
+        uint64_t physical, vcn;
 
+        return ResolveNativeLeaf(image, parent, target, &physical, &vcn, NULL) &&
+            physical == (*index)->physical && vcn == (*index)->vcn;
+    }
+    return 1;
+}
 
 enum NTFSNativeCreate NTFSLogImagePlanIndexCreate(const struct NTFSLogImage *image,
                                                   struct NTFSNativeFileEdit *edit, uint64_t id,
@@ -5210,29 +5234,34 @@ done:
 
 struct IndexMountView {
     const struct NTFSLogSource *source;
-    const struct NTFSNativeIndexEdit *index;
+    const struct NTFSNativeIndexEdit *indexes[2];
 };
 
 static int ReadIndexMount(void *context, uint64_t at, void *data, uint32_t bytes)
 {
     const struct IndexMountView *view = context;
-    uint64_t start = view->index->physical, end = start + sizeof(view->index->original);
-    uint64_t first = at > start ? at : start;
-    uint64_t last = at + bytes < end ? at + bytes : end;
+    unsigned i;
 
     if (!ReadAt(view->source, at, data, bytes))
         return 0;
-    if (first < last)
-        memcpy((uint8_t *)data + first - at, view->index->original + first - start, last - first);
+    for (i = 0; i < 2 && view->indexes[i]; ++i) {
+        const struct NTFSNativeIndexEdit *index = view->indexes[i];
+        uint64_t start = index->physical, end = start + sizeof(index->original);
+        uint64_t first = at > start ? at : start;
+        uint64_t last = at + bytes < end ? at + bytes : end;
+
+        if (first < last)
+            memcpy((uint8_t *)data + first - at, index->original + first - start, last - first);
+    }
     return 1;
 }
 
-/* A partly installed leaf need not be readable as a tree until redo. */
+/* Partly installed leaves need not be readable as a tree until redo. */
 int NTFSLogImageCheckIndexMount(const struct NTFSLogImage *image, const struct NTFSNativeIndexEdit *index,
-                                 const uint8_t *saved_root)
+                                 const struct NTFSNativeIndexEdit *second, const uint8_t *saved_root)
 {
     struct NTFSLogImage *copy = malloc(sizeof(*copy));
-    struct IndexMountView view = { &image->io.volume, index };
+    struct IndexMountView view = { &image->io.volume, { index, second } };
     int result = 0;
 
     if (copy) {
