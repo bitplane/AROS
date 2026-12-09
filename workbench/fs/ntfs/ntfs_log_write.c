@@ -282,6 +282,23 @@ static void RetagPage(uint8_t *page, unsigned bytes, uint16_t tag)
         NTFSPut16(page + end - 2, tag);
 }
 
+/* A one-sector restart write is possible only when the old tails
+ * already match. Keep the original tag for a full-page replacement. */
+static int RetainRestartTail(uint8_t *restart, const uint8_t *previous)
+{
+    unsigned usa = NTFSGet16(restart + 4);
+    uint16_t tag = NTFSGet16(restart + usa);
+
+    if (NTFSGet32(restart + 4) != NTFSGet32(previous + 4))
+        return 0;
+    RetagPage(restart, NTFS_WRITE_LOG_PAGE, NTFSGet16(previous + usa));
+    if (!memcmp(restart + NTFS_LOG_SECTOR_BYTES, previous + NTFS_LOG_SECTOR_BYTES,
+                NTFS_WRITE_LOG_PAGE - NTFS_LOG_SECTOR_BYTES))
+        return 1;
+    RetagPage(restart, NTFS_WRITE_LOG_PAGE, tag);
+    return 0;
+}
+
 /* The new slot can be inactive or uninitialized. A raw update
  * replaces the protected bytes directly, without opening the old FILE. */
 static int EncodeFilePreimage(const uint8_t *before, uint8_t *decoded, uint8_t *original)
@@ -1543,16 +1560,27 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
 
     /* The complete log and both pending restarts are durable before the
      * FILE writes. If anything fails now, the pending log can replay them. */
-    memcpy(header, scratch + NTFS_WRITE_LOG_PAGE, sizeof(header));
+    memcpy(previous, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE);
+    memcpy(header, previous, sizeof(header));
     restart_bytes = NTFSBuildCleanLogRestart(source, header, scratch, scratch_bytes,
                                              writer.clean_lsn, LOG_CHECKPOINT_BYTES);
     if (restart_bytes != NTFS_WRITE_LOG_PAGE)
         goto done;
+    /* The same pending page is already durable in both copies. */
+    if (RetainRestartTail(scratch, previous))
+        restart_bytes = NTFS_LOG_SECTOR_BYTES;
     ok = WriteResidentHomes(image, sectors, committed, count, (1u << count) - 1, NULL, 0) &&
         (!index || WriteIndexHome(image, index)) &&
         (!second_index || WriteIndexHome(image, second_index)) &&
         (!bitmap_count || WriteBitmaps(image, bitmap_writes, bitmap_count)) &&
-        NTFSLogImageFlush(image) && NTFSLogImagePublishRestarts(image, scratch);
+        NTFSLogImageFlush(image);
+    if (ok) {
+        if (restart_bytes == NTFS_LOG_SECTOR_BYTES)
+            ok = WriteLogSector(image, 1, scratch) && NTFSLogImageFlush(image) &&
+                WriteLogSector(image, 0, scratch) && NTFSLogImageFlush(image);
+        else
+            ok = NTFSLogImagePublishRestarts(image, scratch);
+    }
     if (ok && state) {
         state->closed_lsn = writer.clean_lsn;
         state->log_size = source->size;
