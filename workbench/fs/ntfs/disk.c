@@ -413,8 +413,10 @@ static BOOL SameWriteMedia(struct FSData *volume)
 
 BOOL CheckWriteMedia(struct FSData *volume)
 {
-    if (volume->overwrite && !SameWriteMedia(volume))
+    if (volume->overwrite && !SameWriteMedia(volume)) {
+        volume->native_write_state.log_size = 0;
         volume->overwrite = FALSE;
+    }
     return volume->overwrite;
 }
 
@@ -543,7 +545,7 @@ static int ReadNativeVolume(void *context, uint64_t at, void *data, uint32_t byt
 struct NativeWrite {
     struct FSData *volume;
     ULONG metadata_left, log_left, calls_left;
-    BOOL attempted;
+    BOOL attempted, scanning_floor;
 };
 
 static int ReadNativePreflight(struct NativeWrite *write, ULONG *budget,
@@ -563,6 +565,8 @@ static int ReadForNativeWrite(void *context, uint64_t at, void *data, uint32_t b
 {
     struct NativeWrite *write = context;
 
+    if (write->scanning_floor)
+        return ReadNativeVolume(write->volume, at, data, bytes);
     return ReadNativePreflight(write, &write->metadata_left, at, data, bytes);
 }
 
@@ -599,6 +603,19 @@ static int FlushForNativeWrite(void *context)
     return FlushJournalDevice(write->volume);
 }
 
+static int ScanNativeWriteFloor(void *context, const struct NTFSLogImage *image, uint64_t *floor)
+{
+    struct NativeWrite *write = context;
+    int ok;
+
+    /* The first metadata write sees every initialized record once.
+     * Keep its batched scan outside the per-packet planning budget. */
+    write->scanning_floor = TRUE;
+    ok = NTFSLogImageWriteLSN(image, floor);
+    write->scanning_floor = FALSE;
+    return ok;
+}
+
 static struct NTFSNativeIO NativeWriteIO(struct FSData *volume, struct NativeWrite *write)
 {
     *write = (struct NativeWrite){
@@ -611,7 +628,9 @@ static struct NTFSNativeIO NativeWriteIO(struct FSData *volume, struct NativeWri
             .write = WriteForNativeWrite,
             .flush = FlushForNativeWrite
         },
-        .read_log = ReadForNativeLog
+        .read_log = ReadForNativeLog,
+        .scan_floor = ScanNativeWriteFloor,
+        .state = &volume->native_write_state
     };
 }
 

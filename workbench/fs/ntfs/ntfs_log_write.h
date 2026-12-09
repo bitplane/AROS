@@ -125,9 +125,17 @@ struct NTFSNativeIndexEdit {
     uint8_t original[NTFS_NATIVE_INDEX_BYTES], home[NTFS_NATIVE_INDEX_BYTES];
 };
 
+/* A mounted handler recognizes the clean log it last published. */
+struct NTFSNativeWriteState {
+    uint64_t closed_lsn, log_size;
+    uint16_t restart_tag;
+};
+
 struct NTFSNativeIO {
     struct NTFSImageIO image;
     int (*read_log)(void *, uint64_t, void *, uint32_t);
+    int (*scan_floor)(void *, const struct NTFSLogImage *, uint64_t *);
+    struct NTFSNativeWriteState *state;
 };
 
 enum NTFSNativeRename {

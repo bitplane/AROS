@@ -30,6 +30,7 @@
 #include "ntfs_struct.h"
 #include "ntfs_constants.h"
 #include "ntfs_journal_disk.h"
+#include "ntfs_log_write.h"
 #include "cache.h"
 
 /* General metadata writes are still disabled. */
@@ -273,6 +274,7 @@ struct FSData {
     BOOL                        timestamps;
     BOOL                        utf8_names;
     BOOL                        native_logging;
+    struct NTFSNativeWriteState native_write_state;
     BOOL                        journal_failed;
 
     ULONG			sectorsize;

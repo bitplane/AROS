@@ -689,10 +689,18 @@ static int IsClosedNativeRestart(const struct NTFSLogRestart *restart, uint64_t 
         restart->page_data == LOG_DATA && restart->sequence_bits == 64 - LogOffsetBits(size);
 }
 
+static int KnownClosedLog(const struct NTFSNativeWriteState *state, const struct NTFSLogSource *source,
+                          uint64_t lsn, const uint8_t *header)
+{
+    return state && state->log_size == source->size &&
+        state->closed_lsn == lsn && state->restart_tag == NTFSGet16(header + NTFSGet16(header + 4));
+}
+
 /* A clean restart can still coexist with a newer log page. Do
  * not discard that history when starting a new sequence on the copy. */
 static int CleanWriteLogFloor(const struct NTFSLogSource *source, const uint8_t *header,
-                              uint8_t *scratch, uint32_t scratch_bytes, uint64_t *floor, int durable)
+                              uint8_t *scratch, uint32_t scratch_bytes, uint64_t *floor, int durable,
+                              const struct NTFSNativeWriteState *state)
 {
     struct NTFSLogRestart restart;
 
@@ -701,7 +709,7 @@ static int CleanWriteLogFloor(const struct NTFSLogSource *source, const uint8_t 
         restart.system_page != NTFS_WRITE_LOG_PAGE || restart.record_page != NTFS_WRITE_LOG_PAGE ||
         (durable && !IsClosedNativeRestart(&restart, source->size)))
         return 0;
-    if (!CheckLogBody(source, &restart, restart.lsn, 0, 0))
+    if (!KnownClosedLog(state, source, restart.lsn, header) && !CheckLogBody(source, &restart, restart.lsn, 0, 0))
         return 0;
     *floor = restart.lsn;
     return 1;
@@ -760,7 +768,7 @@ int NTFSStageResidentWrites(const struct NTFSImageIO *io, const struct NTFSStage
     if (!scratch || NTFSInspectLog(source, header, scratch, scratch_bytes) != NTFS_LOG_CLEAN)
         goto done;
     reuse = !memcmp(header, "RSTR", 4);
-    if (reuse && !CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 0))
+    if (reuse && !CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 0, NULL))
         goto done;
 
     if (reuse)
@@ -1305,12 +1313,14 @@ static int WriteIndexHome(const struct NTFSLogImage *image, const struct NTFSNat
         NTFSLogImageWrite(image, index->physical, index->home, NTFS_LOG_SECTOR_BYTES);
 }
 
-static int CommitResidentRecords(const struct NTFSLogImage *image, const struct NTFSResidentWrite *changes,
+static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTFSLogImage *image,
+                                 const struct NTFSResidentWrite *changes,
                                  unsigned count, uint8_t *committed, const struct NTFSNativeBitmaps *bitmaps,
                                  const struct AllocationWrite *allocation, struct NTFSNativeIndexEdit *index,
                                  struct NTFSNativeIndexEdit *second_index)
 {
     const struct NTFSLogSource *source = NTFSLogImageSource(image);
+    struct NTFSNativeWriteState *state = io->state;
     const unsigned log_count = count + (index != NULL) + (second_index != NULL);
     struct LogWriter writer = {
         .page = { .next = LOG_DATA },
@@ -1323,7 +1333,7 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
     uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL, *restart_copy = NULL, *previous, *page;
     uint64_t floor, log_lsn, empty, step, sectors[NTFS_NATIVE_RECORDS];
     unsigned i, old_tag, restart_bytes, bitmap_count = 0, preceding;
-    int ok = 0;
+    int erased = 0, ok = 0;
 
     if (!count || log_count > NTFS_NATIVE_RECORDS ||
         source->size < NTFS_WRITE_LOG_HOME + (log_count + 1) * NTFS_WRITE_LOG_PAGE ||
@@ -1367,7 +1377,7 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
     if (memcmp(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE)) {
         if (!NTFSLogImageNativePlacement(image) ||
             !PlanClosedRestartPair(source, scratch, scratch + NTFS_WRITE_LOG_PAGE, previous, page, &repaired) ||
-            NTFSLogImageCheckWritableMount(image, NULL) != 1 || !NTFSLogImageWriteLSN(image, &floor))
+            NTFSLogImageCheckWritableMount(image, NULL) != 1)
             goto done;
         log_lsn = repaired.lsn;
         restart_copy = malloc(NTFS_WRITE_LOG_PAGE);
@@ -1382,15 +1392,25 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
         uint8_t *clean = scratch + NTFS_WRITE_LOG_PAGE;
 
         if (!NTFSLogImageNativePlacement(image) || NTFSLogImageCheckWritableMount(image, NULL) != 1 ||
-            !CheckLogBody(source, NULL, 0, 0, 0) || !NTFSLogImageWriteLSN(image, &floor) ||
-            !BuildEmptyRestart(scratch, clean, source->size) || !NTFSLogImagePublishRestarts(image, clean))
+            !CheckLogBody(source, NULL, 0, 0, 0) || !BuildEmptyRestart(scratch, clean, source->size))
             goto done;
         log_lsn = 0;
+        erased = 1;
         memcpy(header, clean, sizeof(header));
-    } else if (!CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 1) ||
-               !NTFSLogImageWriteLSN(image, &floor)) {
+    } else if (!CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 1, state)) {
         goto done;
     }
+    if (!erased && !repaired.page && KnownClosedLog(state, source, log_lsn, header))
+        floor = state->closed_lsn;
+    else if (io->scan_floor ? !io->scan_floor(io->image.volume.context, image, &floor) :
+             !NTFSLogImageWriteLSN(image, &floor))
+        goto done;
+    /* A failed transaction can leave a new log body or a newer home.
+     * Recognize the cached epoch only after both clean copies return. */
+    if (state)
+        state->log_size = 0;
+    if (erased && !NTFSLogImagePublishRestarts(image, scratch + NTFS_WRITE_LOG_PAGE))
+        goto done;
     old_tag = NTFSGet16(header + NTFSGet16(header + 4));
     writer.page.major = NTFSGet16(header + 28);
     writer.page.home = NTFSNativeLogHome(writer.page.major);
@@ -1418,8 +1438,9 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
             goto done;
     NTFSPut16(scratch + NTFSGet16(scratch + 4), old_tag);
     if (NTFSEncodeRecord(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK ||
-        !NTFSLogImageNativePlacement(image) ||
-        (repaired.page && !PublishClosedRestartPair(image, &repaired)))
+        !NTFSLogImageNativePlacement(image))
+        goto done;
+    if (repaired.page && !PublishClosedRestartPair(image, &repaired))
         goto done;
     for (; allocation; allocation = allocation->next)
         if (allocation->mft_growth ? !NTFSLogImageInitMFTGrowth(image, allocation->mft_growth, 0) :
@@ -1441,6 +1462,11 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
         (!second_index || WriteIndexHome(image, second_index)) &&
         (!bitmap_count || WriteBitmaps(image, bitmap_writes, bitmap_count)) &&
         NTFSLogImageFlush(image) && NTFSLogImagePublishRestarts(image, scratch);
+    if (ok && state) {
+        state->closed_lsn = writer.clean_lsn;
+        state->log_size = source->size;
+        state->restart_tag = NTFSGet16(scratch + NTFSGet16(scratch + 4));
+    }
 done:
     free(restart_copy);
     free(bitmap_writes);
@@ -1460,7 +1486,7 @@ int NTFSCommitResidentWrite(const struct NTFSNativeIO *io, uint64_t id, uint16_t
         NTFSLogImageCanRecover(image) &&
         NTFSLogImageResidentWrite(image, &change, before, id, offset, data, bytes) &&
         NTFSGet16(before + 16) == sequence)
-        ok = CommitResidentRecords(image, &change, 1, committed, NULL, NULL, NULL, NULL);
+        ok = CommitResidentRecords(io, image, &change, 1, committed, NULL, NULL, NULL, NULL);
     NTFSCloseLogImage(image);
     return ok;
 }
@@ -1517,7 +1543,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         goto done;
     }
     count = index ? 1 : NTFS_RESIZE_RECORDS;
-    if (!CommitResidentRecords(image, resize->changes, count, home, &bitmaps,
+    if (!CommitResidentRecords(io, image, resize->changes, count, home, &bitmaps,
                                resident ? NULL : &allocation, index, NULL))
         goto done;
     memcpy(committed, home, NTFS_NATIVE_FILE_BYTES);
@@ -1613,7 +1639,7 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
             allocation.data = rewrite->blocks;
             allocation.next = target_rewrite ? &target_allocation : NULL;
         }
-        if (!CommitResidentRecords(image, edit->changes, count, home, &bitmaps,
+        if (!CommitResidentRecords(io, image, edit->changes, count, home, &bitmaps,
                                    allocation.plan ? &allocation : target_rewrite ? &target_allocation : NULL,
                                    first, second)) {
             result = NTFS_NATIVE_RENAME_UNSUPPORTED;
@@ -1722,7 +1748,7 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
             allocation.plan = &rewrite->allocation;
             allocation.data = rewrite->blocks;
         }
-        if (!CommitResidentRecords(image, edit->changes, count, home, &bitmaps,
+        if (!CommitResidentRecords(io, image, edit->changes, count, home, &bitmaps,
                                    allocation.plan ? &allocation : NULL, index, second_index)) {
             result = NTFS_NATIVE_DELETE_UNSUPPORTED;
         } else {
@@ -1782,7 +1808,7 @@ enum NTFSNativeCreate NTFSCommitMFTGrowth(const struct NTFSNativeIO *io, int64_t
     if (!EncodeFilePreimage(edit->before[0], home, original) ||
         !NTFSLogImageRead(image, ResidentHome(&edit->changes[1]), home, sizeof(original)) ||
         memcmp(home, original, sizeof(original)) ||
-        !CommitResidentRecords(image, edit->changes, 2, home, &bitmaps, &allocation, NULL, NULL))
+        !CommitResidentRecords(io, image, edit->changes, 2, home, &bitmaps, &allocation, NULL, NULL))
         result = NTFS_NATIVE_CREATE_UNSUPPORTED;
     else
         *clusters = plan.records.clusters + (plan.bitmap_lcn != 0);
@@ -1846,7 +1872,7 @@ enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *io, const stru
         allocation.plan = &promotion->allocation;
         allocation.data = promotion->blocks;
     }
-    if (!CommitResidentRecords(image, edit->changes, count, committed, &bitmaps,
+    if (!CommitResidentRecords(io, image, edit->changes, count, committed, &bitmaps,
                                promotion ? &allocation : NULL, index, NULL))
         result = NTFS_NATIVE_CREATE_UNSUPPORTED;
     else {
