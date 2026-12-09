@@ -58,7 +58,7 @@ struct LogPage {
 struct LogWriter {
     struct LogPage page;
     unsigned count, capacity;
-    int raw_files, legacy_padding;
+    int raw_files, legacy_padding, legacy_named_open;
     uint64_t undo_head;
     uint64_t clean_lsn;
     uint8_t *home;
@@ -403,8 +403,11 @@ static int AppendOpenAttribute(struct LogWriter *writer, unsigned slot, uint32_t
                                uint64_t reference, unsigned sectors, uint64_t checkpoint, const uint8_t *name)
 {
     unsigned bytes = name ? LOG_INDEX_NAME_BYTES : 0;
+    /* The filename index name lives in the undo payload. Windows only
+     * reads that payload when the flag used for unnamed streams is clear. */
+    unsigned flags = bytes && !writer->legacy_named_open ? 0 : 4;
     uint8_t *record = AppendOperation(writer, NTFS_LOG_OPEN_ATTRIBUTE, NTFS_LOG_NOOP,
-                                      LOG_OPEN_ATTRIBUTE_BYTES + bytes, 4);
+                                      LOG_OPEN_ATTRIBUTE_BYTES + bytes, flags);
 
     if (!record)
         return 0;
@@ -2279,6 +2282,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             if (!ReadIndexPreimage(work->logged, *checkpoint, &update, &has_next) ||
                 (has_next ? (!rename || i != 1) : i + 1 != expected))
                 goto done;
+            /* Reconstruct the named opens using the flags on disk. */
+            writer->legacy_named_open = (NTFSGet16(work->logged + LOG_DATA + 40) & 4) != 0;
             if (retained_delete) {
                 if (i != 2 || has_next)
                     goto done;
