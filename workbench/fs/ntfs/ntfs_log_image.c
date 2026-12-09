@@ -536,6 +536,7 @@ struct DataList {
     const uint8_t *base, *attr;
     uint64_t reference, boot_mft;
     unsigned first, used, attr_bytes, base_extents;
+    uint32_t type;
     int ordinary_file;
 };
 
@@ -565,7 +566,7 @@ static int LoadListedData(const struct NTFSLogImage *image, const struct DataLis
         size = AttributeListEntrySize(entry, list_bytes - pos);
         if (!size || (source->ordinary_file && NTFSGet32(entry) == ATTRIBUTE_REPARSE_POINT))
             goto done;
-        if (NTFSGet32(entry) != ATTRIBUTE_DATA || entry[6])
+        if (NTFSGet32(entry) != source->type || entry[6])
             continue;
         owner = NTFSGet64(entry + 16);
         if (owner == source->reference) {
@@ -598,7 +599,7 @@ done:
 static int LoadSystemData(const struct NTFSLogImage *image, uint8_t *record, unsigned id,
                           uint64_t boot_mft, struct DataStream *stream)
 {
-    struct DataList source = { .base = record, .boot_mft = boot_mft };
+    struct DataList source = { .base = record, .boot_mft = boot_mft, .type = ATTRIBUTE_DATA };
     const uint8_t *data = NULL;
     unsigned pos, size, data_bytes = 0;
 
@@ -1065,32 +1066,61 @@ static int BitmapRangeClear(const struct NTFSLogImage *image, struct DataStream 
     return 1;
 }
 
+static int ReadRecordBitmap(const struct NTFSLogImage *image, uint8_t *record, struct DataStream *stream,
+                            uint64_t *reference, const uint8_t **resident, unsigned *value_bytes)
+{
+    struct DataList source = { .base = record, .type = ATTRIBUTE_BITMAP };
+    const uint8_t *bitmap = NULL;
+    unsigned pos, size, bitmap_bytes = 0;
+
+    if (resident)
+        *resident = NULL;
+    if (!ReadSystemRecord(image, 0, record, &source.first, &source.used))
+        return 0;
+    source.reference = (uint64_t)NTFSGet16(record + 16) << 48;
+    for (pos = source.first; (size = AttributeSize(record + pos, source.used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr);
+
+        if (type == ATTRIBUTE_LIST) {
+            if (source.attr || attr[9])
+                return 0;
+            source.attr = attr;
+            source.attr_bytes = size;
+        } else if (type == ATTRIBUTE_BITMAP && !attr[9]) {
+            if (NTFSGet16(attr + 12))
+                return 0;
+            bitmap = attr;
+            bitmap_bytes = size;
+            ++source.base_extents;
+        }
+    }
+    if (source.used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return 0;
+    *reference = source.reference;
+    if (source.base_extents == 1 && !bitmap[8]) {
+        if (resident)
+            *resident = ResidentValue(bitmap, bitmap_bytes, value_bytes);
+        return resident && *resident;
+    }
+    if (source.attr)
+        return LoadListedData(image, &source, stream);
+    return source.base_extents == 1 && DecodeStream(bitmap, bitmap_bytes, image, stream);
+}
+
 static int RecordBitmapClear(const struct NTFSLogImage *image, uint64_t id, uint64_t physical,
                              unsigned bytes, uint8_t *record, struct DataStream *bitmap)
 {
-    unsigned first, used, pos, size, bitmap_size = 0;
-    const uint8_t *attr = NULL, *value;
+    uint64_t reference;
+    const uint8_t *value;
+    unsigned size;
 
-    if (!ReadSystemRecord(image, 0, record, &first, &used))
+    if (!ReadRecordBitmap(image, record, bitmap, &reference, &value, &size))
         return 0;
-    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
-        const uint8_t *candidate = record + pos;
-
-        if (NTFSGet32(candidate) != ATTRIBUTE_BITMAP || candidate[9])
-            continue;
-        if (attr || NTFSGet16(candidate + 12))
-            return 0;
-        attr = candidate;
-        bitmap_size = size;
-    }
-    if (!attr || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
-        return 0;
-    if (attr[8])
-        return DecodeStream(attr, bitmap_size, image, bitmap) &&
-            !OverlapsStream(image, bitmap, physical, bytes) &&
-            BitmapRangeClear(image, bitmap, id, 1, record);
-    value = ResidentValue(attr, bitmap_size, &size);
-    return value && id / 8 < size && !(value[id / 8] & (1u << (id % 8)));
+    if (value)
+        return id / 8 < size && !(value[id / 8] & (1u << (id % 8)));
+    return !OverlapsStream(image, bitmap, physical, bytes) &&
+        BitmapRangeClear(image, bitmap, id, 1, record);
 }
 
 int NTFSLogImageRecordBitmapClear(const struct NTFSLogImage *image, uint64_t id, uint64_t physical)
@@ -3566,27 +3596,8 @@ static unsigned ReadChildSecurity(const struct NTFSLogImage *image, const uint8_
 static int LoadRecordBitmap(const struct NTFSLogImage *image, struct DataStream *stream, uint64_t *reference)
 {
     uint8_t record[FILE_RECORD_BYTES];
-    unsigned first, used, pos, size, attr_size = 0;
-    const uint8_t *attr = NULL;
 
-    if (!ReadSystemRecord(image, 0, record, &first, &used))
-        return 0;
-    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
-        const uint8_t *candidate = record + pos;
-        uint32_t type = NTFSGet32(candidate);
-
-        if (type == ATTRIBUTE_LIST)
-            return 0;
-        if (type == ATTRIBUTE_BITMAP && !candidate[9]) {
-            if (attr || !candidate[8] || NTFSGet16(candidate + 12))
-                return 0;
-            attr = candidate;
-            attr_size = size;
-        }
-    }
-    *reference = (uint64_t)NTFSGet16(record + 16) << 48;
-    return attr && used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX &&
-        DecodeStream(attr, attr_size, image, stream);
+    return ReadRecordBitmap(image, record, stream, reference, NULL, NULL);
 }
 
 static int DescribeRecordBitmap(const struct NTFSLogImage *image, uint64_t id, struct NTFSNativeBitmap *bitmap)
@@ -3821,7 +3832,7 @@ static int AllocationBits(const struct NTFSLogImage *image, const struct DataStr
 static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t reference, struct DataStream *stream)
 {
     uint8_t record[FILE_RECORD_BYTES];
-    struct DataList source = { .base = record, .reference = reference, .ordinary_file = 1 };
+    struct DataList source = { .base = record, .reference = reference, .type = ATTRIBUTE_DATA, .ordinary_file = 1 };
     uint64_t id = reference & NTFS_REFERENCE_RECORD;
     unsigned pos, size;
     int have_info = 0;
