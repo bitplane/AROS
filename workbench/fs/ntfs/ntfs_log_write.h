@@ -72,9 +72,13 @@ struct NTFSNativeAllocation {
     struct NTFSNativeDataRun runs[NTFS_NATIVE_DATA_RUNS];
 };
 
+#define NTFS_NATIVE_MFT_GROW_RECORDS 64u
+
 struct NTFSNativeMFTGrowth {
     struct NTFSNativeDataRun records;
     uint64_t first_record, bitmap_lcn;
+    uint64_t existing_at[NTFS_NATIVE_MFT_GROW_RECORDS];
+    unsigned existing_records;
     struct {
         uint64_t sector_at;
         unsigned offset, bytes;
