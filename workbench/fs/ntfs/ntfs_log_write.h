@@ -160,11 +160,12 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *, st
 enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t *);
 unsigned NTFSLogImageDeleteRecordCount(const uint8_t *);
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
-                                             uint64_t, struct NTFSNativeBitmaps *, int);
+                                             uint64_t, struct NTFSNativeBitmaps *, int, struct NTFSNativeIndexEdit *);
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t,
                                        const uint8_t *, unsigned, unsigned *);
 enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
-                                             uint64_t, const struct NTFSNativeName *, unsigned *, unsigned *);
+                                             uint64_t, const struct NTFSNativeName *, unsigned *, unsigned *,
+                                             struct NTFSNativeIndexEdit *);
 int NTFSLogImageRenameTarget(const uint8_t *, const uint8_t *, struct NTFSNativeName *, unsigned *);
 int NTFSLogImageLoadRenameParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, uint64_t *);
 int NTFSCommitResidentWrite(const struct NTFSNativeIO *, uint64_t, uint16_t,

@@ -1428,6 +1428,7 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
 {
     struct NTFSLogImage *image = NULL;
     struct NTFSNativeFileEdit *edit = NULL;
+    struct NTFSNativeIndexEdit *index = NULL;
     struct NTFSNativeName target = { .text = text, .units = units };
     uint8_t *home = NULL;
     unsigned count;
@@ -1446,10 +1447,13 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
         result = NTFS_NATIVE_RENAME_STALE;
         goto done;
     }
-    result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal);
-    if (result == NTFS_NATIVE_RENAME_COMPLETE && !CommitResidentRecords(image, edit->changes, count, home, NULL, NULL, NULL))
+    if (!NTFSLogImageLoadParentLeaf(image, edit, &index, NULL, 0))
+        goto done;
+    result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, index);
+    if (result == NTFS_NATIVE_RENAME_COMPLETE && !CommitResidentRecords(image, edit->changes, count, home, NULL, NULL, index))
         result = NTFS_NATIVE_RENAME_UNSUPPORTED;
 done:
+    free(index);
     free(home);
     free(edit);
     NTFSCloseLogImage(image);
@@ -1460,6 +1464,7 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
 {
     struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
     struct NTFSNativeFileEdit *edit = NULL;
+    struct NTFSNativeIndexEdit *index = NULL;
     uint8_t *home = NULL;
     struct NTFSNativeBitmaps bitmaps = { .count = 1 };
     unsigned count;
@@ -1475,14 +1480,16 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
         goto done;
     }
     count = NTFSLogImageDeleteRecordCount(edit->before[0]);
-    if (!count)
+    if (!count || !NTFSLogImageLoadParentLeaf(image, edit, &index, NULL, 0) || (index && count != 2))
         goto done;
+    if (index)
+        count = 1;
     home = malloc(count * NTFS_NATIVE_FILE_BYTES);
     if (!home)
         goto done;
-    result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0);
+    result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, index);
     if (result == NTFS_NATIVE_DELETE_COMPLETE) {
-        if (!CommitResidentRecords(image, edit->changes, count, home, &bitmaps, NULL, NULL))
+        if (!CommitResidentRecords(image, edit->changes, count, home, &bitmaps, NULL, index))
             result = NTFS_NATIVE_DELETE_UNSUPPORTED;
         else if (released) {
             unsigned i;
@@ -1493,6 +1500,7 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
         }
     }
 done:
+    free(index);
     free(home);
     free(edit);
     NTFSCloseLogImage(image);
@@ -1946,7 +1954,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                                                 work->index, update.undo_data, update.undo_bytes) !=
                     NTFS_NATIVE_CREATE_COMPLETE)
                     goto done;
-            } else if (deleting || rename ||
+            } else if ((rename && expected != 2) || (deleting && expected != 2) ||
                        !NTFSLogImageLoadParentLeaf(image, edit, &work->index, update.undo_data, update.undo_bytes)) {
                 goto done;
             }
@@ -1967,10 +1975,10 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                 NTFS_NATIVE_CREATE_COMPLETE)
                 goto done;
         } else if (deleting) {
-            if (NTFSLogImagePlanDelete(image, edit, id, &work->bitmaps, 1) != NTFS_NATIVE_DELETE_COMPLETE)
+            if (NTFSLogImagePlanDelete(image, edit, id, &work->bitmaps, 1, work->index) != NTFS_NATIVE_DELETE_COMPLETE)
                 goto done;
         } else if (rename) {
-            if (NTFSLogImagePlanRename(image, edit, id, &target, &planned, &ordinal) != NTFS_NATIVE_RENAME_COMPLETE ||
+            if (NTFSLogImagePlanRename(image, edit, id, &target, &planned, &ordinal, work->index) != NTFS_NATIVE_RENAME_COMPLETE ||
                 planned != expected)
                 goto done;
         } else if (NTFSLogImageAllocationEdit(edit->before[0], work->scratch)) {

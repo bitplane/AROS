@@ -2821,7 +2821,7 @@ static uint8_t *FindAllocatedKey(struct NTFSNativeIndexEdit *index, const uint8_
     return match.key;
 }
 
-static uint8_t *ResizeDirectoryKey(struct NTFSNativeFileEdit *edit, struct NTFSNativeIndexEdit *leaf,
+static uint8_t *FindEditDirectoryKey(struct NTFSNativeFileEdit *edit, struct NTFSNativeIndexEdit *leaf,
                                    const uint8_t *name, unsigned bytes, uint64_t reference)
 {
     uint8_t *index;
@@ -2830,6 +2830,21 @@ static uint8_t *ResizeDirectoryKey(struct NTFSNativeFileEdit *edit, struct NTFSN
         return FindAllocatedKey(leaf, name, bytes, reference);
     index = ResidentDirectoryIndex(edit->after[1], NTFSGet64(name));
     return index ? FindDirectoryKey(index, name, bytes, reference) : NULL;
+}
+
+static int PatchDirectoryEntry(uint8_t *parent, uint8_t *index, int allocated,
+                               const uint8_t *at, const uint8_t *entry, unsigned bytes)
+{
+    const struct NTFSLogPatch patch = {
+        .operation = entry ?
+            (allocated ? NTFS_LOG_INSERT_INDEX_ENTRY : NTFS_LOG_INSERT_ROOT_ENTRY) :
+            (allocated ? NTFS_LOG_DELETE_INDEX_ENTRY : NTFS_LOG_DELETE_ROOT_ENTRY),
+        .record_offset = allocated ? 0 : index - parent,
+        .attribute_offset = at - index, .data = entry, .bytes = bytes
+    };
+
+    return allocated ? NTFSLogPatchIndex(index, NTFS_NATIVE_INDEX_BYTES, &patch) :
+        NTFSLogPatchFile(parent, FILE_RECORD_BYTES, &patch);
 }
 
 int NTFSLogImageLoadFileAndParent(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *resize, uint64_t id)
@@ -2865,7 +2880,7 @@ int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSNativeFi
     reference = id | ((uint64_t)NTFSGet16(resize->before[0] + 16) << 48);
     memcpy(record, resize->before[0], FILE_RECORD_BYTES);
     memcpy(parent, resize->before[1], FILE_RECORD_BYTES);
-    key = ResizeDirectoryKey(resize, leaf, name, name_bytes, reference);
+    key = FindEditDirectoryKey(resize, leaf, name, name_bytes, reference);
     if (!key || !FileBounds(record, &first, &used))
         return 0;
     for (pos = first; pos < file->value_offset; pos += NTFSGet32(record + pos + 4))
@@ -4162,7 +4177,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
     memcpy(file, edit->before[0], FILE_RECORD_BYTES);
     memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
-    key = ResizeDirectoryKey(edit, leaf, name, name_bytes, reference);
+    key = FindEditDirectoryKey(edit, leaf, name, name_bytes, reference);
     if (!key)
         return result;
     clusters = (size + cluster - 1) / cluster;
@@ -4425,7 +4440,8 @@ static int CheckDeleteDirectoryKey(void *context, const uint8_t *key, unsigned b
 }
 
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
-                                             uint64_t id, struct NTFSNativeBitmaps *bitmaps, int replay)
+                                             uint64_t id, struct NTFSNativeBitmaps *bitmaps, int replay,
+                                             struct NTFSNativeIndexEdit *leaf)
 {
     uint8_t *file = edit->after[0], *parent = edit->after[1], *key, *index;
     const uint8_t *name;
@@ -4434,9 +4450,9 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
     uint16_t sequence = NTFSGet16(edit->before[0] + 16);
     int directory = (NTFSGet16(edit->before[0] + 22) & NTFS_RECORD_DIRECTORY) != 0;
     struct DeleteAttributes attrs = {0};
-    struct NTFSLogPatch patch;
 
     if (!sequence || !FindDeleteAttributes(edit->before[0], &attrs) ||
+        (leaf && attrs.reparse) ||
         !(name = SingleFileName(edit->before[0], &bytes, NULL)) || name[65] == 2 ||
         !NativeFileRecord(image, edit->before[0], id, attrs.reparse ? name : NULL))
         return NTFS_NATIVE_DELETE_UNSUPPORTED;
@@ -4458,18 +4474,16 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
         if (nonempty)
             return NTFS_NATIVE_DELETE_NOT_EMPTY;
     }
-    index = ResidentDirectoryIndex(parent, parent_ref);
-    if (!index || !(key = FindDirectoryKey(index, name, bytes, reference)) ||
+    index = leaf ? leaf->after : ResidentDirectoryIndex(parent, parent_ref);
+    key = index ? (leaf ? FindAllocatedKey(leaf, name, bytes, reference) :
+                   FindDirectoryKey(index, name, bytes, reference)) : NULL;
+    if (!key ||
         (attrs.reparse && (!ReparseNameMatches(name, key) ||
                            !PlanReparseDelete(image, edit, reference, NTFSGet32(name + FILE_NAME_REPARSE_OFFSET), replay))))
         return NTFS_NATIVE_DELETE_UNSUPPORTED;
-    patch = (struct NTFSLogPatch){
-        .operation = NTFS_LOG_DELETE_ROOT_ENTRY, .record_offset = index - parent,
-        .attribute_offset = key - 16 - index
-    };
-    if (!NTFSLogPatchFile(parent, FILE_RECORD_BYTES, &patch) ||
+    if (!PatchDirectoryEntry(parent, index, leaf != NULL, key - 16, NULL, 0) ||
         !DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
-        !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], parent_id) ||
+        (!leaf && !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], parent_id)) ||
         !DescribeRecordBitmap(image, id, &bitmaps->maps[0]))
         return NTFS_NATIVE_DELETE_UNSUPPORTED;
     bitmaps->count = 1;
@@ -4534,7 +4548,7 @@ static enum NTFSNativeRename CheckNativeMove(const struct NTFSLogImage *image, c
 
 enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                              uint64_t id, const struct NTFSNativeName *name, unsigned *count,
-                                             unsigned *ordinal)
+                                             unsigned *ordinal, struct NTFSNativeIndexEdit *leaf)
 {
     uint8_t *file = edit->after[0], *parent = edit->after[1], *destination;
     uint8_t *source_index, *target_index, *old_key, *fname;
@@ -4555,7 +4569,7 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     if (to == 1 && bytes == FILE_NAME_BYTES + 2u * name->units &&
         !memcmp(old + FILE_NAME_BYTES, name->text, 2 * name->units))
         return NTFS_NATIVE_RENAME_UNCHANGED;
-    if (!UserDirectoryNumber(old_parent & NTFS_REFERENCE_RECORD) ||
+    if ((leaf && to != 1) || !UserDirectoryNumber(old_parent & NTFS_REFERENCE_RECORD) ||
         !UserDirectoryNumber(name->parent & NTFS_REFERENCE_RECORD) ||
         (old_parent & NTFS_REFERENCE_RECORD) == id)
         return result;
@@ -4571,18 +4585,16 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
     if (to == 2)
         memcpy(destination, edit->before[2], FILE_RECORD_BYTES);
-    source_index = ResidentDirectoryIndex(parent, old_parent);
-    target_index = ResidentDirectoryIndex(destination, name->parent);
-    if (!source_index || !target_index || !(old_key = FindDirectoryKey(source_index, old, bytes, reference)))
+    source_index = leaf ? leaf->after : ResidentDirectoryIndex(parent, old_parent);
+    target_index = leaf ? leaf->after : ResidentDirectoryIndex(destination, name->parent);
+    old_key = source_index ? (leaf ? FindAllocatedKey(leaf, old, bytes, reference) :
+                              FindDirectoryKey(source_index, old, bytes, reference)) : NULL;
+    if (!old_key || !target_index)
         return result;
     if ((NTFSGet32(old + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT) && !ReparseNameMatches(old, old_key))
         return result;
 
-    patch = (struct NTFSLogPatch){
-        .operation = NTFS_LOG_DELETE_ROOT_ENTRY, .record_offset = source_index - parent,
-        .attribute_offset = old_key - 16 - source_index
-    };
-    if (!NTFSLogPatchFile(parent, FILE_RECORD_BYTES, &patch))
+    if (!PatchDirectoryEntry(parent, source_index, leaf != NULL, old_key - 16, NULL, 0))
         return result;
     scan = calloc(1, sizeof(*scan));
     if (!scan)
@@ -4590,8 +4602,9 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     scan->name = name;
     scan->reference = reference;
     if (!InitLogCollation(&scan->collation, image) ||
-        !NTFSLogVisitIndexKeys(target_index + NTFSGet16(target_index + 20), NTFSGet32(target_index + 16), 1,
-                              FindRenamePosition, scan)) {
+        !(leaf ? NTFSLogVisitIndexKeys(target_index, sizeof(leaf->after), 0, FindRenamePosition, scan) :
+          NTFSLogVisitIndexKeys(target_index + NTFSGet16(target_index + 20), NTFSGet32(target_index + 16), 1,
+                                FindRenamePosition, scan))) {
         if (scan->conflict)
             result = NTFS_NATIVE_RENAME_EXISTS;
         goto done;
@@ -4617,19 +4630,23 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
         goto done;
     }
     memset(file + name_at + value + entry_bytes, 0, (8u - ((value + entry_bytes) & 7u)) & 7u);
-    patch = (struct NTFSLogPatch){
-        .operation = NTFS_LOG_INSERT_ROOT_ENTRY, .record_offset = target_index - destination,
-        .attribute_offset = scan->insert - target_index, .data = entry, .bytes = NTFSGet16(entry + 8)
-    };
-    if (!NTFSLogPatchFile(destination, FILE_RECORD_BYTES, &patch)) {
+    if (!PatchDirectoryEntry(destination, target_index, leaf != NULL, scan->insert, entry, NTFSGet16(entry + 8))) {
         result = NTFS_NATIVE_RENAME_NO_SPACE;
         goto done;
     }
+    if (leaf) {
+        unsigned used = 24 + NTFSGet32(leaf->after + 28);
+
+        if (used > NTFS_NATIVE_INDEX_PREFIX)
+            goto done;
+        if (used > leaf->bytes)
+            leaf->bytes = used;
+    }
     if (!DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
-        !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], old_parent & NTFS_REFERENCE_RECORD) ||
+        (!leaf && !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], old_parent & NTFS_REFERENCE_RECORD)) ||
         (to == 2 && !DescribeLogFileRecord(image, &edit->changes[2], edit->before[2], name->parent & NTFS_REFERENCE_RECORD)))
         goto done;
-    *count = to + 1;
+    *count = leaf ? 1 : to + 1;
     *ordinal = scan->ordinal;
     for (i = 0; i < *count; ++i)
         edit->changes[i].after_record = edit->after[i];
@@ -4961,8 +4978,7 @@ int NTFSLogImageLoadParentLeaf(const struct NTFSLogImage *image, struct NTFSNati
     if (ResidentDirectoryIndex(edit->before[1], parent))
         return saved == NULL;
     *index = malloc(sizeof(**index));
-    return *index && LoadNativeLeaf(image, edit->before[1], parent, *index, saved, saved_bytes) &&
-        (!saved || (*index)->bytes == saved_bytes);
+    return *index && LoadNativeLeaf(image, edit->before[1], parent, *index, saved, saved_bytes);
 }
 
 enum NTFSNativeCreate NTFSLogImagePlanIndexCreate(const struct NTFSLogImage *image,
