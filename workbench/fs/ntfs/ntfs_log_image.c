@@ -2994,6 +2994,11 @@ static int ValidRenameName(const uint8_t *name, unsigned units)
     return unit != ' ' && unit != '.';
 }
 
+static struct NTFSNativeName NativeNameFromValue(const uint8_t *name)
+{
+    return (struct NTFSNativeName){ NTFSGet64(name), name + FILE_NAME_BYTES, name[64], name[65] };
+}
+
 /* Reconstruct the requested name from the redo record. All other bytes,
  * including the directory updates, must match the independent plan. */
 int NTFSLogImageRenameTarget(const uint8_t *before, const uint8_t *after, struct NTFSNativeName *target,
@@ -3003,11 +3008,11 @@ int NTFSLogImageRenameTarget(const uint8_t *before, const uint8_t *after, struct
     const uint8_t *old = SingleFileName(before, &old_bytes, NULL);
     const uint8_t *name = SingleFileName(after, &new_bytes, NULL);
 
-    if (!old || !name || name[65] != 1 ||
+    if (!old || !name || name[65] > NTFS_NATIVE_NAME_WIN32 ||
         (NTFSGet64(old) == NTFSGet64(name) && old_bytes == new_bytes &&
          !memcmp(old + FILE_NAME_BYTES, name + FILE_NAME_BYTES, new_bytes - FILE_NAME_BYTES)))
         return 0;
-    *target = (struct NTFSNativeName){ NTFSGet64(name), name + FILE_NAME_BYTES, name[64] };
+    *target = NativeNameFromValue(name);
     *count = NTFSGet64(old) == target->parent ? 2 : 3;
     return 1;
 }
@@ -4909,7 +4914,7 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     memcpy(fname, old, FILE_NAME_BYTES);
     NTFSPut64(fname, name->parent);
     fname[64] = name->units;
-    fname[65] = 1; /* The new spelling need not be a DOS 8.3 name. */
+    fname[65] = name->name_space;
     memcpy(fname + FILE_NAME_BYTES, name->text, 2 * name->units);
     entry_bytes = FILE_NAME_BYTES + 2u * name->units;
     NTFSPut64(entry, reference);
@@ -5108,7 +5113,7 @@ static uint8_t *BuildCreatedRecord(const struct NTFSLogImage *image, struct NTFS
     NTFSPut32(info + 32, 0x20); /* Archive. */
     NTFSPut32(key + 56, file->directory ? 0x10000020u : 0x20u);
     key[64] = file->name.units;
-    key[65] = 1;
+    key[65] = file->name.name_space;
     memcpy(key + FILE_NAME_BYTES, file->name.text, file->name.units * 2);
     if (file->directory) {
         root = AppendCreateAttribute(&next, ATTRIBUTE_INDEX_ROOT, 3, 48, 1);
@@ -5134,9 +5139,9 @@ int NTFSLogImageCreateTarget(const uint8_t *record, struct NTFSNativeNewFile *fi
     unsigned bytes, flags = NTFSGet16(record + 22);
     const uint8_t *name = SingleFileName(record, &bytes, NULL);
 
-    if (!name || name[65] != 1 || (flags & ~NTFS_RECORD_DIRECTORY) != NTFS_RECORD_IN_USE)
+    if (!name || name[65] > NTFS_NATIVE_NAME_WIN32 || (flags & ~NTFS_RECORD_DIRECTORY) != NTFS_RECORD_IN_USE)
         return 0;
-    file->name = (struct NTFSNativeName){ NTFSGet64(name), name + FILE_NAME_BYTES, name[64] };
+    file->name = NativeNameFromValue(name);
     file->time = NTFSGet64(name + 8);
     file->directory = (flags & NTFS_RECORD_DIRECTORY) != 0;
     return 1;
@@ -6517,7 +6522,7 @@ static enum NTFSNativeRename RewriteNativeSeparator(const struct NTFSLogImage *i
                                                        unsigned *ordinal)
 {
     const uint64_t parent_ref = NTFSGet64(name);
-    struct NTFSNativeName removed = { parent_ref, name + FILE_NAME_BYTES, name[64] };
+    struct NTFSNativeName removed = NativeNameFromValue(name);
     struct NTFSNativeAllocation retired = {0};
     struct NTFSNativeIndexReplacement *p;
     struct SplitIndexWork *work;
@@ -6817,7 +6822,7 @@ int NTFSLogImageLoadParentLeaf(const struct NTFSLogImage *image, struct NTFSNati
     name = SingleFileName(edit->before[0], &bytes, NULL);
     if (!name)
         return 0;
-    target = (struct NTFSNativeName){ NTFSGet64(name), name + FILE_NAME_BYTES, name[64] };
+    target = NativeNameFromValue(name);
     if (saved && !ReadFileRecord(image, target.parent, edit->before[1], &first, &used))
         return 0;
     return PrepareParentLeaf(image, edit->before[1], &target, index, saved, saved_bytes);
@@ -6834,7 +6839,7 @@ int NTFSLogImageLoadResizeIndex(const struct NTFSLogImage *image, struct NTFSNat
 
     if (!name)
         return 0;
-    target = (struct NTFSNativeName){ NTFSGet64(name), name + FILE_NAME_BYTES, name[64] };
+    target = NativeNameFromValue(name);
     if (saved) {
         if (!ReadFileRecord(image, target.parent, edit->before[1], &first, &used))
             return 0;
@@ -6857,7 +6862,7 @@ int NTFSLogImageLoadRenameLeaves(const struct NTFSLogImage *image, struct NTFSNa
     name = SingleFileName(edit->before[0], &bytes, NULL);
     if (!name)
         return 0;
-    source = (struct NTFSNativeName){ NTFSGet64(name), name + FILE_NAME_BYTES, name[64] };
+    source = NativeNameFromValue(name);
     parent = edit->before[source.parent == target->parent ? 1 : 2];
     if (!PrepareParentLeaf(image, edit->before[1], &source, source_leaf, NULL, 0) ||
         !PrepareParentLeaf(image, parent, target, target_leaf, NULL, 0))
@@ -6897,7 +6902,7 @@ int NTFSLogImageRecoverRenameLeaf(const struct NTFSLogImage *image, struct NTFSN
     name = SingleFileName(edit->before[0], &bytes, NULL);
     if (!name)
         return 0;
-    source = (struct NTFSNativeName){ NTFSGet64(name), name + FILE_NAME_BYTES, name[64] };
+    source = NativeNameFromValue(name);
     if (destination) {
         lookup = target;
         parent = edit->before[source.parent == target->parent ? 1 : 2];
