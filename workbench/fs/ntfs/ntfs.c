@@ -4325,7 +4325,7 @@ prepare_index:
         }
         NTFSPut32(key + 56, attributes);
         key[64] = units;
-        key[65] = 1; /* One Win32 name, with no separate DOS alias. */
+        key[65] = NTFS_NAME_POSIX; /* This name has no DOS alias. */
         memcpy(key + NTFS_FILE_NAME_FIXED, encoded, 2 * units);
         if (is_directory) {
             UBYTE *header, *value;
@@ -4577,7 +4577,7 @@ LONG LinkJournalEntry(struct ExtFileLock *relative, const UBYTE *name, ULONG len
         AROS_LE2LONG(data->length) - AROS_LE2WORD(data->data.resident.value_offset) : DataAllocationBytes(data));
     NTFSPut64(key + 48, target->gl->size);
     key[64] = units;
-    key[65] = 1;
+    key[65] = NTFS_NAME_POSIX;
     memcpy(key + NTFS_FILE_NAME_FIXED, encoded, 2 * units);
     NTFSPut16(record + 18, links + 1);
     NTFSPut16(record + 40, instance + 1);
@@ -5384,7 +5384,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     key = attr + 24;
     NTFSPut64(key, output->index.reference);
     key[64] = units;
-    key[65] = 1; /* The new name is in the Win32 namespace. */
+    key[65] = NTFS_NAME_POSIX; /* The old DOS alias was removed. */
     memset(key + NTFS_FILE_NAME_FIXED, 0, new_length - 24 - NTFS_FILE_NAME_FIXED);
     memcpy(key + NTFS_FILE_NAME_FIXED, encoded, 2 * units);
 

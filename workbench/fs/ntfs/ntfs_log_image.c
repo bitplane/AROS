@@ -3008,7 +3008,7 @@ int NTFSLogImageRenameTarget(const uint8_t *before, const uint8_t *after, struct
     const uint8_t *old = SingleFileName(before, &old_bytes, NULL);
     const uint8_t *name = SingleFileName(after, &new_bytes, NULL);
 
-    if (!old || !name || name[65] > NTFS_NATIVE_NAME_WIN32 ||
+    if (!old || !name || name[65] > NTFS_NAME_WIN32 ||
         (NTFSGet64(old) == NTFSGet64(name) && old_bytes == new_bytes &&
          !memcmp(old + FILE_NAME_BYTES, name + FILE_NAME_BYTES, new_bytes - FILE_NAME_BYTES)))
         return 0;
@@ -5139,7 +5139,7 @@ int NTFSLogImageCreateTarget(const uint8_t *record, struct NTFSNativeNewFile *fi
     unsigned bytes, flags = NTFSGet16(record + 22);
     const uint8_t *name = SingleFileName(record, &bytes, NULL);
 
-    if (!name || name[65] > NTFS_NATIVE_NAME_WIN32 || (flags & ~NTFS_RECORD_DIRECTORY) != NTFS_RECORD_IN_USE)
+    if (!name || name[65] > NTFS_NAME_WIN32 || (flags & ~NTFS_RECORD_DIRECTORY) != NTFS_RECORD_IN_USE)
         return 0;
     file->name = NativeNameFromValue(name);
     file->time = NTFSGet64(name + 8);

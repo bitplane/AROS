@@ -136,10 +136,6 @@ enum NTFSNativeDelete {
     NTFS_NATIVE_DELETE_STALE
 };
 
-enum NTFSNativeNameSpace {
-    NTFS_NATIVE_NAME_POSIX, NTFS_NATIVE_NAME_WIN32
-};
-
 struct NTFSNativeName {
     uint64_t parent;
     const uint8_t *text;

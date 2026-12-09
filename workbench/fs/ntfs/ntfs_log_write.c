@@ -1527,7 +1527,7 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
     struct NTFSNativeBitmaps bitmaps = {0};
     struct AllocationWrite allocation = {0}, target_allocation = {0};
     /* Renames use a single POSIX name, like native creation. */
-    struct NTFSNativeName target = { .text = text, .units = units, .name_space = NTFS_NATIVE_NAME_POSIX };
+    struct NTFSNativeName target = { .text = text, .units = units, .name_space = NTFS_NAME_POSIX };
     uint8_t *home = NULL;
     unsigned count;
     enum NTFSNativeRename result = NTFS_NATIVE_RENAME_UNSUPPORTED;

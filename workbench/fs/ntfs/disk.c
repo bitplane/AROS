@@ -867,7 +867,7 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
         .name = name, .directory = directory };
     /* A single POSIX name needs no paired DOS alias. */
     struct NTFSNativeNewFile file = {
-        .name = { .parent = parent, .text = encoded, .units = units, .name_space = NTFS_NATIVE_NAME_POSIX },
+        .name = { .parent = parent, .text = encoded, .units = units, .name_space = NTFS_NAME_POSIX },
         .directory = directory
     };
     UBYTE committed[2 * NTFS_NATIVE_FILE_BYTES];

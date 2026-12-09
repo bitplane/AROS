@@ -7,6 +7,10 @@
 
 #include <stdint.h>
 
+/* On-disk $FILE_NAME namespaces. */
+#define NTFS_NAME_POSIX 0u
+#define NTFS_NAME_WIN32 1u
+
 #define NTFS_REPARSE_MOUNT_POINT 0xa0000003u
 #define NTFS_REPARSE_SYMLINK     0xa000000cu
 
