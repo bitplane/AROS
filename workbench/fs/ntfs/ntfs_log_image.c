@@ -4241,8 +4241,9 @@ done:
 }
 
 struct DeleteAttributes {
-    const uint8_t *allocated;
-    unsigned allocated_bytes;
+    const uint8_t *allocated, *index_bitmap;
+    uint8_t *index_root;
+    unsigned allocated_bytes, index_root_bytes, index_bitmap_bytes;
     int reparse;
 };
 
@@ -4260,8 +4261,9 @@ static int FindDeleteAttributes(const uint8_t *record, struct DeleteAttributes *
         if (NTFSGet16(attr + 12))
             return 0;
         if (attr[8]) {
-            if (attr[9] || attrs->allocated ||
-                (type != REPARSE_ATTRIBUTE && (type != ATTRIBUTE_DATA || directory)))
+            if (attrs->allocated ||
+                (attr[9] ? type != ATTRIBUTE_INDEX_ALLOCATION :
+                    (type != REPARSE_ATTRIBUTE && (type != ATTRIBUTE_DATA || directory))))
                 return 0;
             attrs->allocated = attr;
             attrs->allocated_bytes = size;
@@ -4278,7 +4280,17 @@ static int FindDeleteAttributes(const uint8_t *record, struct DeleteAttributes *
                 return 0;
             break;
         case ATTRIBUTE_INDEX_ROOT:
-            if (!directory || !HasFilenameIndexName(attr, size))
+            if (!directory || attrs->index_root || !HasFilenameIndexName(attr, size) ||
+                !(attrs->index_root = DirectoryRootValue(attr, size, &attrs->index_root_bytes)))
+                return 0;
+            break;
+        case ATTRIBUTE_INDEX_ALLOCATION:
+            if (!directory || !attr[8] || !HasFilenameIndexName(attr, size))
+                return 0;
+            break;
+        case ATTRIBUTE_BITMAP:
+            if (!directory || attr[8] || attrs->index_bitmap || !HasFilenameIndexName(attr, size) ||
+                !(attrs->index_bitmap = ResidentIndexBitmap(attr, size, &attrs->index_bitmap_bytes)))
                 return 0;
             break;
         case REPARSE_ATTRIBUTE:
@@ -4290,6 +4302,11 @@ static int FindDeleteAttributes(const uint8_t *record, struct DeleteAttributes *
             return 0;
         }
     }
+    if (directory && (!attrs->index_root ||
+        (attrs->index_root[28] != (attrs->index_bitmap != NULL)) ||
+        ((attrs->allocated && NTFSGet32(attrs->allocated) == ATTRIBUTE_INDEX_ALLOCATION) !=
+            (attrs->index_bitmap != NULL))))
+        return 0;
     return used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX;
 }
 
@@ -4450,9 +4467,52 @@ static int CheckDeleteDirectoryKey(void *context, const uint8_t *key, unsigned b
     int *found = context;
 
     (void)key;
+    (void)child;
     if (bytes)
         *found = 1;
-    return child == NULL;
+    return 1;
+}
+
+static int SingleIndexChild(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    (void)context;
+    (void)key;
+    return !bytes && child && NTFSGet64(child) == 0;
+}
+
+static enum NTFSNativeDelete CheckEmptyDeleteDirectory(const struct NTFSLogImage *image, uint8_t *record,
+                                                        uint64_t reference, const struct DeleteAttributes *attrs)
+{
+    unsigned first, used, i;
+    int nonempty = 0;
+    uint64_t bytes;
+
+    if (!attrs->index_bitmap) {
+        uint8_t *index = ResidentDirectoryIndex(record, reference);
+
+        if (!index || !NTFSLogVisitIndexKeys(index + NTFSGet16(index + 20), NTFSGet32(index + 16), 1,
+                                           CheckDeleteDirectoryKey, &nonempty))
+            return NTFS_NATIVE_DELETE_UNSUPPORTED;
+        return nonempty ? NTFS_NATIVE_DELETE_NOT_EMPTY : NTFS_NATIVE_DELETE_COMPLETE;
+    }
+    bytes = NTFSGet64(attrs->allocated + 48);
+    if (!bytes || bytes % LOG_INDEX_BYTES ||
+        !DirectoryRecordMatches(record, reference, &first, &used) ||
+        !WalkDirectoryIndex(image, reference, record, first, used, CheckDeleteDirectoryKey, &nonempty, 1, NULL))
+        return NTFS_NATIVE_DELETE_UNSUPPORTED;
+    if (nonempty)
+        return NTFS_NATIVE_DELETE_NOT_EMPTY;
+
+    /* An empty allocated directory can retain its first INDX block.
+     * Prove that the root owns that one block and that there are no
+     * detached allocated slots before releasing the entire stream. */
+    if (!attrs->index_bitmap_bytes || attrs->index_bitmap[0] != 1 ||
+        !NTFSLogVisitIndexKeys(attrs->index_root, attrs->index_root_bytes, 1, SingleIndexChild, NULL))
+        return NTFS_NATIVE_DELETE_UNSUPPORTED;
+    for (i = 1; i < attrs->index_bitmap_bytes; ++i)
+        if (attrs->index_bitmap[i])
+            return NTFS_NATIVE_DELETE_UNSUPPORTED;
+    return NTFS_NATIVE_DELETE_COMPLETE;
 }
 
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
@@ -4481,14 +4541,10 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
     memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
     reference = id | (uint64_t)sequence << 48;
     if (directory) {
-        int nonempty = 0;
+        enum NTFSNativeDelete status = CheckEmptyDeleteDirectory(image, edit->before[0], reference, &attrs);
 
-        index = ResidentDirectoryIndex(file, reference);
-        if (!index || !NTFSLogVisitIndexKeys(index + NTFSGet16(index + 20), NTFSGet32(index + 16), 1,
-                                           CheckDeleteDirectoryKey, &nonempty))
-            return NTFS_NATIVE_DELETE_UNSUPPORTED;
-        if (nonempty)
-            return NTFS_NATIVE_DELETE_NOT_EMPTY;
+        if (status != NTFS_NATIVE_DELETE_COMPLETE)
+            return status;
     }
     index = leaf ? leaf->after : ResidentDirectoryIndex(parent, parent_ref);
     key = index ? (leaf ? FindAllocatedKey(leaf, name, bytes, reference) :
@@ -4509,7 +4565,7 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
         uint64_t bitmap_ref;
         unsigned at;
         int ok = bitmap &&
-            (attrs.reparse ? DescribeAllocatedStream(image, attrs.allocated, attrs.allocated_bytes, &plan) :
+            ((attrs.reparse || directory) ? DescribeAllocatedStream(image, attrs.allocated, attrs.allocated_bytes, &plan) :
                 DescribeAllocation(image, edit->before[0], &plan, &at, &bytes)) &&
             LoadVolumeBitmap(image, bitmap, &bitmap_ref) && CheckAllocationRuns(image, bitmap, &plan) &&
             ChangeAllocationTail(image, bitmap, bitmap_ref, &plan, 0, 0, bitmaps);
@@ -4913,13 +4969,6 @@ enum NTFSNativeCreate NTFSLogImagePlanCreate(const struct NTFSLogImage *image, s
 done:
     free(scan);
     return result;
-}
-
-static int SingleIndexChild(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
-{
-    (void)context;
-    (void)key;
-    return !bytes && child && NTFSGet64(child) == 0;
 }
 
 struct NativeLeafOrdinal {
