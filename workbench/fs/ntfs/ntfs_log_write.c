@@ -18,6 +18,7 @@
 #define LOG_CLIENT_DATA 64u
 #define LOG_CLIENT_TX 24u
 #define LOG_RECORD_END 1u
+#define LOG_NOOP_FLAGS 6u
 #define LOG_CHECKPOINT_BYTES 112u
 #define LOG_OPEN_ATTRIBUTE_BYTES 80u
 #define LOG_INDEX_NAME_BYTES 8u
@@ -57,7 +58,7 @@ struct LogPage {
 struct LogWriter {
     struct LogPage page;
     unsigned count, capacity;
-    int raw_files;
+    int raw_files, legacy_padding;
     uint64_t undo_head;
     uint64_t clean_lsn;
     uint8_t *home;
@@ -157,11 +158,19 @@ static int AdvanceLogPage(struct LogWriter *writer)
     if (writer->count == writer->capacity)
         return 0;
     if (space >= LOG_HEADER + LOG_OPERATION_BYTES) {
-        uint8_t *noop = AppendRecord(page, 1, LOG_CLIENT_TX, space - LOG_HEADER, 0);
+        unsigned flags = writer->legacy_padding ? 0 : LOG_NOOP_FLAGS;
+        uint8_t *noop = AppendRecord(page, 1, LOG_CLIENT_TX, space - LOG_HEADER, flags);
 
         NTFSPut64(noop - LOG_HEADER + 16, writer->undo_head);
         NTFSPut16(noop + 4, LOG_OPERATION_BYTES);
         NTFSPut16(noop + 8, LOG_OPERATION_BYTES);
+        if (!writer->legacy_padding) {
+            /* Match the NTFS client's no-op for the open MFT stream.
+             * Windows expects this form when walking to the next page. */
+            NTFSPut16(noop + 12, 24);
+            NTFSPut16(noop + 22, LOG_FILE_SECTORS);
+            NTFSPut64(noop + 32, UINT64_MAX);
+        }
     }
     FinishLogPage(page);
     ++writer->count;
@@ -2132,6 +2141,11 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
     /* The decoded header still carries its tag, including tag 1 from
      * older writers. Use it to reconstruct every copy byte for byte. */
     writer->page.update_tag = NTFSGet16(work->logged + NTFSGet16(work->logged + 4));
+    /* Older writers left the first page's no-op target and flags zero.
+     * Reconstruct the dialect that actually reached disk. */
+    writer->legacy_padding = NTFSGet32(work->logged + next + 32) == 1 &&
+        NTFSGet16(work->logged + next + LOG_HEADER) == NTFS_LOG_NOOP &&
+        !NTFSGet16(work->logged + next + 40);
     *checkpoint = NTFSGet64(work->logged + LOG_DATA);
     sequence = *checkpoint & ~(step - 1);
     if (!writer->page.update_tag || writer->page.update_tag == UINT16_MAX ||
