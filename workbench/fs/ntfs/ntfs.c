@@ -3055,11 +3055,11 @@ static void UpdateIndexCursor(struct DirHandle *dir, UQUAD parent, ULONG ordinal
         dir->cur_no += inserted ? 1 : -1;
 }
 
-/* A leaf edit changes disk ordinals. Update cached lock positions and
- * enumeration cursors before replying to the DOS packet.
+/* A leaf edit changes disk ordinals. Promotion keeps the name order,
+ * and stale cursors reopen the directory at its new index layout.
  */
 static void PublishIndexEdit(struct FSData *volume, UQUAD parent, struct GlobalLock *edited,
-                             ULONG ordinal, BOOL inserted)
+                             ULONG ordinal, BOOL inserted, BOOL promoted)
 {
     struct GlobalLock *global_lock;
     struct MinNode *node;
@@ -3077,8 +3077,11 @@ static void PublishIndexEdit(struct FSData *volume, UQUAD parent, struct GlobalL
         ForeachNode(&global_lock->locks, node) {
             struct ExtFileLock *peer = LOCKFROMNODE(node);
 
-            if (sibling && peer->entry)
+            if (sibling && peer->entry) {
                 peer->entry->no = global_lock->dir_entry;
+                if (promoted && peer->entry->entry)
+                    peer->entry->entry->index_vcn = 0;
+            }
             UpdateIndexCursor(peer->dir, parent, ordinal, inserted);
         }
     }
@@ -4322,7 +4325,7 @@ prepare_index:
     if (growth)
         PublishDirectoryGrowth(created->gl->dir_cluster, growth);
     else
-        PublishIndexEdit(volume, created->gl->dir_cluster, created->gl, ordinal, TRUE);
+        PublishIndexEdit(volume, created->gl->dir_cluster, created->gl, ordinal, TRUE, FALSE);
     created->can_overwrite = !is_directory;
     NotifyNameChanged(volume, id, directory);
     *result = created;
@@ -4528,7 +4531,7 @@ LONG LinkJournalEntry(struct ExtFileLock *relative, const UBYTE *name, ULONG len
         if (destination.tree)
             PublishDirectoryGrowth(directory * volume->mft_size, destination.tree);
         else
-            PublishIndexEdit(volume, directory * volume->mft_size, NULL, ordinal, TRUE);
+            PublishIndexEdit(volume, directory * volume->mft_size, NULL, ordinal, TRUE, FALSE);
         RefreshTimestampLocks(mft, record, bytes, FALSE);
         NotifyNameChanged(volume, id, directory);
     }
@@ -4917,7 +4920,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
         if (parent.tree)
             PublishDirectoryGrowth(lock->gl->dir_cluster, parent.tree);
         else
-            PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, ordinal, FALSE);
+            PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, ordinal, FALSE, FALSE);
         if (old_sectors <= volume->used_sectors)
             volume->used_sectors -= old_sectors;
         if (unlink) {
@@ -4946,6 +4949,7 @@ LONG CreateNativeEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     UBYTE filename[NTFS_MAX_UTF8_NAME + 1], encoded[2 * NTFS_MAX_NAME_UNITS];
     UQUAD parent = MFT_REC_ROOT, reference;
     unsigned ordinal, units;
+    BOOL promoted;
     LONG err;
 
     if (relative) {
@@ -4970,10 +4974,10 @@ LONG CreateNativeEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     memcpy(filename, name, length);
     filename[length] = 0;
     err = CreateNativeFileRecord(volume, reference, encoded, units, (const char *)filename,
-                                 is_directory, &created, &ordinal);
+                                 is_directory, &created, &ordinal, &promoted);
     if (err)
         return err;
-    PublishIndexEdit(volume, created->gl->dir_cluster, created->gl, ordinal, TRUE);
+    PublishIndexEdit(volume, created->gl->dir_cluster, created->gl, ordinal, TRUE, promoted);
     created->can_overwrite = !is_directory;
     NotifyNameChanged(volume, created->entry->entry->mftrec_no, parent);
     *result = created;
@@ -4992,7 +4996,7 @@ LONG DeleteNativeEntry(struct ExtFileLock *lock)
         return ERROR_OBJECT_IN_USE;
     err = DeleteNativeFileRecord(entry);
     if (!err) {
-        PublishIndexEdit(lock->data, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE);
+        PublishIndexEdit(lock->data, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE, FALSE);
         NotifyEntryRemoved(lock);
     }
     return err;
@@ -5094,9 +5098,9 @@ LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, c
     if (err || !changed)
         return err;
 
-    PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE);
+    PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE, FALSE);
     lock->gl->dir_cluster = parent * volume->mft_size;
-    PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, ordinal, TRUE);
+    PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, ordinal, TRUE, FALSE);
     lock->entry->cluster = lock->gl->dir_cluster;
     lock->entry->no = ordinal;
     visible = NTFSNamePrefix(volume, (const char *)name, length, sizeof(lock->gl->name) - 1);
@@ -5290,7 +5294,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     err = CommitJournal(volume, images, mask);
     if (!err) {
         if (!source.tree)
-            PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE);
+            PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE, FALSE);
         else if (output != &source)
             PublishDirectoryGrowth(lock->gl->dir_cluster, source.tree);
         lock->gl->dir_cluster = new_parent * volume->mft_size;
@@ -5299,7 +5303,7 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
             lock->gl->dir_entry = new_location->ordinal - 1;
             entry->index_vcn = new_location->vcn;
         } else {
-            PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, new_ordinal, TRUE);
+            PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, new_ordinal, TRUE, FALSE);
             entry->index_vcn = new_parent == MFT_REC_ROOT ? 0 : ~(UQUAD)0;
         }
         lock->entry->cluster = lock->gl->dir_cluster;

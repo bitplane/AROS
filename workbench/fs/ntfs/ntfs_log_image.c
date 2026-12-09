@@ -4905,9 +4905,165 @@ int NTFSLogImageCreateTarget(const uint8_t *record, struct NTFSNativeNewFile *fi
     return 1;
 }
 
+/* The new index is written to an unallocated cluster and flushed before
+ * the transaction. The journal publishes its parent and bitmap together. */
+static enum NTFSNativeCreate AllocatePromotedIndex(const struct NTFSLogImage *image,
+                                                    const uint8_t *saved_parent, uint64_t reference,
+                                                    struct NTFSNativeAllocation *plan,
+                                                    struct NTFSNativeBitmap *change)
+{
+    const unsigned cluster = image->geometry.cluster_bytes;
+    struct DataStream *bitmap = malloc(sizeof(*bitmap));
+    uint64_t bitmap_ref;
+    enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
+
+    if (!bitmap || !LoadVolumeBitmap(image, bitmap, &bitmap_ref))
+        goto done;
+    if (saved_parent) {
+        unsigned first, used, at, size;
+
+        if (!DirectoryRecordMatches(saved_parent, reference, &first, &used))
+            goto done;
+        for (at = first; (size = AttributeSize(saved_parent + at, used - at)) != 0; at += size) {
+            const uint8_t *attr = saved_parent + at;
+
+            if (NTFSGet32(attr) == ATTRIBUTE_INDEX_ALLOCATION && HasFilenameIndexName(attr, size)) {
+                if (!attr[8] || NTFSGet16(attr + 12) || plan->count ||
+                    !DescribeAllocatedStream(image, attr, size, plan))
+                    goto done;
+            }
+        }
+        if (plan->count != 1 || plan->clusters != 1 || plan->size != cluster)
+            goto done;
+    } else {
+        enum NTFSNativeResize allocated = ResizeAllocation(image, bitmap, plan, 1);
+
+        if (allocated != NTFS_NATIVE_RESIZE_COMPLETE) {
+            if (allocated == NTFS_NATIVE_RESIZE_NO_SPACE)
+                result = NTFS_NATIVE_CREATE_NO_SPACE;
+            goto done;
+        }
+        plan->size = cluster;
+    }
+    if (VolumeBitmapRange(image, bitmap, bitmap_ref, plan->runs[0].lcn, 1, 1, change))
+        result = NTFS_NATIVE_CREATE_COMPLETE;
+done:
+    free(bitmap);
+    return result;
+}
+
+static int InstallPromotedIndex(uint8_t *parent, uint8_t *index, const struct NTFSNativeAllocation *plan)
+{
+    uint8_t runs[18], *next = index, *root, *allocation;
+    unsigned run_bytes = EncodeAllocationRuns(runs, plan);
+    unsigned allocation_bytes = (72 + run_bytes + 7u) & ~7u;
+    unsigned old_bytes = NTFSGet32(index + 4), used = NTFSGet32(parent + 24);
+    unsigned bytes = 88 + allocation_bytes + 40;
+    unsigned at = index - parent, pos, size;
+    unsigned instance = NTFSGet16(parent + 40), root_instance = NTFSGet16(index + 14);
+
+    if (bytes > FILE_RECORD_BYTES - (used - old_bytes) || instance > UINT16_MAX - 2)
+        return 0;
+    /* Insert $I30's allocation and bitmap directly after the root.
+     * Preserve other attributes and refuse duplicate instance numbers. */
+    for (pos = NTFSGet16(parent + 20); (size = AttributeSize(parent + pos, used - pos)) != 0; pos += size) {
+        unsigned id = NTFSGet16(parent + pos + 14);
+
+        if (id == instance || id == instance + 1 ||
+            (pos > at && NTFSGet32(parent + pos) <= ATTRIBUTE_BITMAP))
+            return 0;
+    }
+    memmove(index + bytes, index + old_bytes, used - at - old_bytes);
+    memset(index, 0, bytes);
+    if (bytes < old_bytes)
+        memset(parent + used - old_bytes + bytes, 0, old_bytes - bytes);
+    NTFSPut32(parent + 24, used - old_bytes + bytes);
+    NTFSPut16(parent + 40, instance + 2);
+
+    root = AppendCreateAttribute(&next, ATTRIBUTE_INDEX_ROOT, root_instance, 56, 1);
+    NTFSPut32(root, ATTRIBUTE_NAME);
+    NTFSPut32(root + 4, 1);
+    NTFSPut32(root + 8, NTFS_NATIVE_INDEX_BYTES);
+    root[12] = 1;
+    NTFSPut32(root + 16, 16);
+    NTFSPut32(root + 20, 40);
+    NTFSPut32(root + 24, 40);
+    root[28] = 1;
+    NTFSPut16(root + 40, 24);
+    NTFSPut16(root + 44, 3); /* End marker with a child at VCN 0. */
+
+    allocation = next;
+    NTFSPut32(allocation, ATTRIBUTE_INDEX_ALLOCATION);
+    NTFSPut32(allocation + 4, allocation_bytes);
+    allocation[8] = 1;
+    allocation[9] = 4;
+    NTFSPut16(allocation + 10, 64);
+    NTFSPut16(allocation + 14, instance);
+    NTFSPut16(allocation + 32, 72);
+    NTFSPut64(allocation + 40, NTFS_NATIVE_INDEX_BYTES);
+    NTFSPut64(allocation + 48, NTFS_NATIVE_INDEX_BYTES);
+    NTFSPut64(allocation + 56, NTFS_NATIVE_INDEX_BYTES);
+    memcpy(allocation + 64, FilenameIndexName, sizeof(FilenameIndexName));
+    memcpy(allocation + 72, runs, run_bytes);
+    next += allocation_bytes;
+    *AppendCreateAttribute(&next, ATTRIBUTE_BITMAP, instance + 1, 8, 1) = 1;
+    return 1;
+}
+
+static enum NTFSNativeCreate PromoteResidentIndex(const struct NTFSLogImage *image,
+                                                   uint8_t *parent, uint8_t *index, uint64_t reference,
+                                                   const uint8_t *insert, const uint8_t *entry,
+                                                   struct NTFSNativeBitmaps *bitmaps,
+                                                   struct NTFSNativeIndexPromotion **promotion,
+                                                   const uint8_t *saved_parent)
+{
+    unsigned root_bytes, first, used, before, length = NTFSGet16(entry + 8);
+    const uint8_t *root = DirectoryRootValue(index, NTFSGet32(index + 4), &root_bytes);
+    uint8_t decoded[NTFS_NATIVE_INDEX_BYTES] = {0};
+    const unsigned entries = 64;
+    struct NTFSNativeIndexPromotion *p;
+    enum NTFSNativeCreate result;
+
+    if (image->geometry.cluster_bytes != sizeof(decoded) || !root || root[12] != 1)
+        return NTFS_NATIVE_CREATE_NO_SPACE;
+    first = NTFSGet32(root + 16) + 16;
+    used = NTFSGet32(root + 20) + 16;
+    before = insert - (root + first);
+    if (first > used || used > root_bytes || before > used - first ||
+        entries + used - first + length > NTFS_NATIVE_INDEX_PREFIX)
+        return NTFS_NATIVE_CREATE_UNSUPPORTED;
+    p = calloc(1, sizeof(*p));
+    if (!p)
+        return NTFS_NATIVE_CREATE_UNSUPPORTED;
+    *promotion = p;
+    result = AllocatePromotedIndex(image, saved_parent, reference, &p->allocation, &bitmaps->maps[1]);
+    if (result != NTFS_NATIVE_CREATE_COMPLETE)
+        return result;
+
+    memcpy(decoded, "INDX", 4);
+    NTFSPut16(decoded + 4, 40);
+    NTFSPut16(decoded + 6, 9);
+    NTFSPut32(decoded + 24, entries - 24);
+    NTFSPut32(decoded + 28, entries - 24 + used - first + length);
+    NTFSPut32(decoded + 32, sizeof(decoded) - 24);
+    memcpy(decoded + entries, root + first, before);
+    memcpy(decoded + entries + before, entry, length);
+    memcpy(decoded + entries + before + length, insert, used - first - before);
+    if (NTFSEncodeRecord(decoded, p->block, sizeof(p->block), "INDX") != NTFS_RECORD_OK ||
+        !InstallPromotedIndex(parent, index, &p->allocation))
+        return NTFS_NATIVE_CREATE_NO_SPACE;
+    if (saved_parent &&
+        (!NTFSLogImageRead(image, p->allocation.runs[0].lcn * sizeof(decoded), decoded, sizeof(decoded)) ||
+         memcmp(decoded, p->block, sizeof(decoded))))
+        return NTFS_NATIVE_CREATE_UNSUPPORTED;
+    bitmaps->count = 2;
+    return NTFS_NATIVE_CREATE_COMPLETE;
+}
+
 enum NTFSNativeCreate NTFSLogImagePlanCreate(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                              uint64_t id, const struct NTFSNativeNewFile *file,
-                                             struct NTFSNativeBitmap *bitmap, unsigned *ordinal)
+                                             struct NTFSNativeBitmaps *bitmaps, unsigned *ordinal,
+                                             struct NTFSNativeIndexPromotion **promotion, const uint8_t *saved_parent)
 {
     uint8_t *parent = edit->after[1], *index, *key;
     uint8_t entry[16 + ((FILE_NAME_BYTES + 2 * 255 + 7) & ~7u)] = {0};
@@ -4953,17 +5109,32 @@ enum NTFSNativeCreate NTFSLogImagePlanCreate(const struct NTFSLogImage *image, s
         .attribute_offset = scan->insert - index, .data = entry, .bytes = NTFSGet16(entry + 8)
     };
     if (!NTFSLogPatchFile(parent, FILE_RECORD_BYTES, &patch)) {
-        result = NTFS_NATIVE_CREATE_NO_SPACE;
-        goto done;
+        if (!promotion || !NTFSLogIndexNamesInOrder(parent, FILE_RECORD_BYTES, index - parent, 1,
+                                                   NTFSLogCompareIndexKeys, &scan->collation)) {
+            result = NTFS_NATIVE_CREATE_NO_SPACE;
+            goto done;
+        }
+        result = PromoteResidentIndex(image, parent, index, file->name.parent, scan->insert, entry,
+                                      bitmaps, promotion, saved_parent);
+        if (result != NTFS_NATIVE_CREATE_COMPLETE)
+            goto done;
     }
     if (!DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
         !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], parent_id) ||
-        !DescribeRecordBitmap(image, id, bitmap))
+        !DescribeRecordBitmap(image, id, &bitmaps->maps[0])) {
+        result = NTFS_NATIVE_CREATE_UNSUPPORTED;
         goto done;
+    }
+    /* The staged block and both bitmap homes must be independent. */
+    if (bitmaps->count == 2 &&
+        (*promotion)->allocation.runs[0].lcn * NTFS_NATIVE_INDEX_BYTES == bitmaps->maps[0].at) {
+        result = NTFS_NATIVE_CREATE_UNSUPPORTED;
+        goto done;
+    }
     edit->changes[0].after_record = edit->after[0];
     edit->changes[0].raw_file = 1;
     edit->changes[1].after_record = edit->after[1];
-    bitmap->allocate = 1;
+    bitmaps->maps[0].allocate = 1;
     *ordinal = scan->ordinal;
     result = NTFS_NATIVE_CREATE_COMPLETE;
 done:

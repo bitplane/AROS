@@ -1544,13 +1544,15 @@ done:
 }
 
 enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *io, const struct NTFSNativeNewFile *file,
-                                      NTFSReserveCreated reserve, void *context, uint8_t *committed)
+                                      NTFSReserveCreated reserve, void *context, uint8_t *committed, unsigned *index_clusters)
 {
     struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
     struct NTFSNativeFileEdit *edit = NULL;
     struct NTFSNativeIndexEdit *index = NULL;
+    struct NTFSNativeIndexPromotion *promotion = NULL;
     struct NTFSNativeBitmaps bitmaps = { .count = 1 };
     struct NTFSNativeNewFile request = *file;
+    struct AllocationWrite allocation = {0};
     enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
     uint64_t id;
     unsigned ordinal, count = 2;
@@ -1563,8 +1565,8 @@ enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *io, const stru
     result = NTFSLogImageFindCreateSlot(image, edit, &id);
     if (result != NTFS_NATIVE_CREATE_COMPLETE)
         goto done;
-    result = NTFSLogImagePlanCreate(image, edit, id, &request, &bitmaps.maps[0], &ordinal);
-    if (result == NTFS_NATIVE_CREATE_UNSUPPORTED) {
+    result = NTFSLogImagePlanCreate(image, edit, id, &request, &bitmaps, &ordinal, &promotion, NULL);
+    if (result == NTFS_NATIVE_CREATE_UNSUPPORTED && !promotion) {
         /* Both planners read the same unmodified FILE preimages. */
         index = malloc(sizeof(*index));
         if (!index)
@@ -1574,13 +1576,21 @@ enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *io, const stru
     }
     if (result != NTFS_NATIVE_CREATE_COMPLETE)
         goto done;
-    if (reserve && !reserve(context, id, ordinal, index ? index->vcn : UINT64_MAX, edit->after[0])) {
+    if (reserve && !reserve(context, id, ordinal, index ? index->vcn : promotion ? 0 : UINT64_MAX, edit->after[0])) {
         result = NTFS_NATIVE_CREATE_CANCELLED;
         goto done;
     }
-    if (!CommitResidentRecords(image, edit->changes, count, committed, &bitmaps, NULL, index, NULL))
+    if (promotion) {
+        allocation.plan = &promotion->allocation;
+        allocation.data = promotion->block;
+    }
+    if (!CommitResidentRecords(image, edit->changes, count, committed, &bitmaps,
+                               promotion ? &allocation : NULL, index, NULL))
         result = NTFS_NATIVE_CREATE_UNSUPPORTED;
+    else if (index_clusters)
+        *index_clusters = promotion ? promotion->allocation.clusters : 0;
 done:
+    free(promotion);
     free(index);
     free(edit);
     NTFSCloseLogImage(image);
@@ -1932,6 +1942,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
     struct NTFSLogUpdate update;
     struct NTFSResidentWrite change;
     struct NTFSNativeFileEdit *edit = NULL;
+    struct NTFSNativeIndexPromotion *promotion = NULL;
+    const uint8_t *saved_parent = NULL;
     const struct NTFSResidentWrite *changes = &change;
     unsigned next, operation, count = 1, ok = 0;
     uint64_t id;
@@ -2016,6 +2028,14 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                 if (raw_parent &&
                     NTFSDecodeRecord(edit->before[i], NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
                     goto done;
+                if (creating && raw_parent) {
+                    /* Create writes at most two FILE records. Use the spare
+                     * slot to verify any new extent in the parent's redo. */
+                    memcpy(edit->after[2], update.redo_data, NTFS_NATIVE_FILE_BYTES);
+                    if (NTFSDecodeRecord(edit->after[2], NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
+                        goto done;
+                    saved_parent = edit->after[2];
+                }
                 continue;
             }
             if (!ReadIndexPreimage(work->logged, *checkpoint, &update, &has_next) ||
@@ -2068,8 +2088,9 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         }
         if (creating) {
             work->bitmaps.count = 1;
-            if (!work->index && NTFSLogImagePlanCreate(image, edit, id, &created, &work->bitmaps.maps[0], &ordinal) !=
-                NTFS_NATIVE_CREATE_COMPLETE)
+            if (!work->index &&
+                NTFSLogImagePlanCreate(image, edit, id, &created, &work->bitmaps, &ordinal,
+                                       saved_parent ? &promotion : NULL, saved_parent) != NTFS_NATIVE_CREATE_COMPLETE)
                 goto done;
         } else if (deleting) {
             if (NTFSLogImagePlanDelete(image, edit, id, &work->bitmaps, 1, work->index) != NTFS_NATIVE_DELETE_COMPLETE)
@@ -2106,6 +2127,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         VerifyResidentImages(image, work, changes, count, writer->raw_files))
         ok = count;
 done:
+    free(promotion);
     free(edit);
     return ok;
 }

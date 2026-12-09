@@ -79,6 +79,11 @@ struct NTFSNativeFileEdit {
     uint8_t after[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
 };
 
+struct NTFSNativeIndexPromotion {
+    struct NTFSNativeAllocation allocation;
+    uint8_t block[NTFS_NATIVE_INDEX_BYTES];
+};
+
 struct NTFSNativeIndexEdit {
     uint64_t reference, physical, vcn;
     unsigned bytes, ordinal_base;
@@ -131,13 +136,13 @@ enum NTFSNativeCreate {
 typedef int (*NTFSReserveCreated)(void *, uint64_t, unsigned, uint64_t, const uint8_t *);
 
 enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *, const struct NTFSNativeNewFile *,
-                                       NTFSReserveCreated, void *, uint8_t *);
+                                       NTFSReserveCreated, void *, uint8_t *, unsigned *);
 enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t *);
 int NTFSLogImageLoadCreateParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t *);
 int NTFSLogImageCreateTarget(const uint8_t *, struct NTFSNativeNewFile *);
 enum NTFSNativeCreate NTFSLogImagePlanCreate(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
-                                             uint64_t, const struct NTFSNativeNewFile *, struct NTFSNativeBitmap *,
-                                             unsigned *);
+                                             uint64_t, const struct NTFSNativeNewFile *, struct NTFSNativeBitmaps *,
+                                             unsigned *, struct NTFSNativeIndexPromotion **, const uint8_t *);
 
 enum NTFSNativeCreate NTFSLogImagePlanIndexCreate(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                                   uint64_t, const struct NTFSNativeNewFile *,
