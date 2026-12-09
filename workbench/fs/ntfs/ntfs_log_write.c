@@ -283,7 +283,7 @@ static void RetagPage(uint8_t *page, unsigned bytes, uint16_t tag)
 }
 
 /* A one-sector restart write is possible only when the old tails
- * already match. Keep the original tag for a full-page replacement. */
+ * already match. Restore the new tag for a full-page replacement. */
 static int RetainRestartTail(uint8_t *restart, const uint8_t *previous)
 {
     unsigned usa = NTFSGet16(restart + 4);
@@ -909,7 +909,8 @@ int NTFSStageResidentWrites(const struct NTFSImageIO *io, const struct NTFSStage
     BuildPreviousPage(scratch + NTFS_WRITE_LOG_PAGE, PreviousLogPage(source->size, 0),
                       writer.page.sequence_base - (UINT64_C(1) << LogOffsetBits(source->size)),
                       writer.page.major, writer.page.update_tag, NULL, NULL);
-    if (!NTFSLogImageWriteLog(image, scratch, pages, writer.count, scratch + NTFS_WRITE_LOG_PAGE, 1, reuse))
+    if (!NTFSLogImageWriteLog(image, scratch, pages, writer.count, scratch + NTFS_WRITE_LOG_PAGE, 1,
+                              NTFS_WRITE_LOG_PAGE, reuse))
         goto done;
     /* The batch contains exactly one overlay block per record. */
     verify = NTFSPrepareLogRecovery(io, NTFS_STAGE_MAX_WRITES, NULL);
@@ -1259,7 +1260,7 @@ static int PublishClosedRestartPair(const struct NTFSLogImage *image, const stru
         if (plan->peer_tag == tag)
             return 1;
     }
-    return NTFSLogImagePublishRestart(image, plan->peer, plan->page);
+    return NTFSLogImagePublishRestart(image, plan->peer, plan->page, NTFS_WRITE_LOG_PAGE);
 }
 
 /* The earlier body check proved each slot erased or carrying one tag
@@ -1435,7 +1436,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
     const uint32_t scratch_bytes = 2 * NTFS_WRITE_LOG_PAGE;
     struct BitmapWrite *bitmap_writes = NULL;
     struct ClosedRestartPair repaired = {0};
-    uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL, *restart_copy = NULL, *previous, *page;
+    uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL, *restart_copy = NULL, *baseline, *previous, *page;
     uint64_t floor, log_lsn, empty, step, sectors[NTFS_NATIVE_RECORDS];
     unsigned i, old_tag, restart_bytes, bitmap_count = 0, preceding;
     int erased = 0, ok = 0;
@@ -1472,7 +1473,9 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
     scratch = calloc(2 + preceding + log_count, NTFS_WRITE_LOG_PAGE);
     if (!scratch)
         goto done;
-    previous = scratch + scratch_bytes;
+    /* Reserve the backup area for the old restart until the new
+     * restart and its publication size are known. */
+    previous = baseline = scratch + scratch_bytes;
     page = previous + preceding * NTFS_WRITE_LOG_PAGE;
     writer.page.page = page;
 
@@ -1493,6 +1496,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
         /* The log builder reuses the original restart read buffers. */
         memcpy(restart_copy, repaired.page, NTFS_WRITE_LOG_PAGE);
         repaired.page = restart_copy;
+        memcpy(baseline, restart_copy, NTFS_WRITE_LOG_PAGE);
         memcpy(header, restart_copy, sizeof(header));
         memset(page, 0, NTFS_WRITE_LOG_PAGE);
     } else if (ErasedBytes(scratch, NTFS_WRITE_LOG_PAGE)) {
@@ -1504,8 +1508,11 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
         log_lsn = 0;
         erased = 1;
         memcpy(header, clean, sizeof(header));
-    } else if (!CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 1, state)) {
-        goto done;
+        memcpy(baseline, clean, NTFS_WRITE_LOG_PAGE);
+    } else {
+        memcpy(baseline, scratch, NTFS_WRITE_LOG_PAGE);
+        if (!CleanWriteLogFloor(source, header, scratch, scratch_bytes, &log_lsn, 1, state))
+            goto done;
     }
     if (!erased && !repaired.page && KnownClosedLog(state, source, log_lsn, header))
         floor = state->closed_lsn;
@@ -1516,7 +1523,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
      * Recognize the cached epoch only after both clean copies return. */
     if (state)
         state->log_size = 0;
-    if (erased && !NTFSLogImagePublishRestarts(image, scratch + NTFS_WRITE_LOG_PAGE))
+    if (erased && !NTFSLogImagePublishRestarts(image, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE))
         goto done;
     old_tag = NTFSGet16(header + NTFSGet16(header + 4));
     writer.page.major = NTFSGet16(header + 28);
@@ -1530,12 +1537,20 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
     previous = page - preceding * NTFS_WRITE_LOG_PAGE;
     step = UINT64_C(1) << LogOffsetBits(source->size);
     empty = (floor > log_lsn ? floor : log_lsn) & ~(step - 1);
-    writer.page.update_tag = NextLogPageTag(source, previous, log_count, preceding, writer.page.major);
+    /* The tag scan uses only the first sector of this scratch page. */
+    writer.page.update_tag = NextLogPageTag(source, page, log_count, preceding, writer.page.major);
+    memset(page, 0, NTFS_LOG_SECTOR_BYTES);
     if (empty > UINT64_MAX - 3 * step || !writer.page.update_tag ||
         !BuildResidentWrites(&writer, scratch, source->size, empty + step, changes, count, bitmaps) ||
         writer.count != log_count || !PrepareLogSector(header, log_lsn, empty + step, log_count) ||
         NTFSDecodeRecord(scratch, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK)
         goto done;
+    NTFSPut16(scratch + NTFSGet16(scratch + 4), old_tag);
+    if (NTFSEncodeRecord(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK ||
+        !NTFSLogImageNativePlacement(image))
+        goto done;
+    restart_bytes = RetainRestartTail(scratch + NTFS_WRITE_LOG_PAGE, baseline) ?
+        NTFS_LOG_SECTOR_BYTES : NTFS_WRITE_LOG_PAGE;
     BuildPreviousPage(page - NTFS_WRITE_LOG_PAGE, PreviousLogPage(source->size, 0),
                       writer.page.sequence_base - step, writer.page.major, writer.page.update_tag,
                       preceding > 1 ? LOG_BACKUP_ANCHOR : NULL, NULL);
@@ -1544,10 +1559,6 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
                             writer.page.sequence_base - step, writer.page.major, writer.page.update_tag,
                             page + (i - 1u) * NTFS_WRITE_LOG_PAGE))
             goto done;
-    NTFSPut16(scratch + NTFSGet16(scratch + 4), old_tag);
-    if (NTFSEncodeRecord(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK ||
-        !NTFSLogImageNativePlacement(image))
-        goto done;
     if (repaired.page && !PublishClosedRestartPair(image, &repaired))
         goto done;
     for (; allocation; allocation = allocation->next)
@@ -1555,7 +1566,8 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
             !WriteAllocationData(image, allocation))
             goto done;
     if (!PublishLogSectors(image, header) ||
-        !NTFSLogImageWriteLog(image, scratch + NTFS_WRITE_LOG_PAGE, page, writer.count, previous, preceding, 0))
+        !NTFSLogImageWriteLog(image, scratch + NTFS_WRITE_LOG_PAGE, page, writer.count, previous, preceding,
+                              restart_bytes, 0))
         goto done;
 
     /* The complete log and both pending restarts are durable before the
@@ -1574,13 +1586,8 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
         (!second_index || WriteIndexHome(image, second_index)) &&
         (!bitmap_count || WriteBitmaps(image, bitmap_writes, bitmap_count)) &&
         NTFSLogImageFlush(image);
-    if (ok) {
-        if (restart_bytes == NTFS_LOG_SECTOR_BYTES)
-            ok = WriteLogSector(image, 1, scratch) && NTFSLogImageFlush(image) &&
-                WriteLogSector(image, 0, scratch) && NTFSLogImageFlush(image);
-        else
-            ok = NTFSLogImagePublishRestarts(image, scratch);
-    }
+    if (ok)
+        ok = NTFSLogImagePublishRestarts(image, scratch, restart_bytes);
     if (ok && state) {
         state->closed_lsn = writer.clean_lsn;
         state->log_size = source->size;
@@ -2673,7 +2680,7 @@ static enum NTFSResidentRecovery RepairEmptyRestarts(const struct NTFSLogImage *
     if (!repair || !CheckLogBody(source, NULL, 0, 0, 0) || NTFSLogImageCheckWritableMount(image, NULL) != 1)
         return NTFS_RESIDENT_RECOVERY_NONE;
     for (copy = 2; copy-- > 0;)
-        if ((repair & (1u << copy)) && !NTFSLogImagePublishRestart(image, copy, work->clean))
+        if ((repair & (1u << copy)) && !NTFSLogImagePublishRestart(image, copy, work->clean, NTFS_WRITE_LOG_PAGE))
             return NTFS_RESIDENT_RECOVERY_IO_ERROR;
     return NTFS_RESIDENT_RECOVERY_COMPLETE;
 }
@@ -2977,7 +2984,7 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
         goto done;
     /* PublishRestarts writes each copy verbatim and flushes it before
      * returning. Homes change only after the staged log is durable. */
-    if (staged && (!NTFSLogImageFlush(image) || !NTFSLogImagePublishRestarts(image, work->pending)))
+    if (staged && (!NTFSLogImageFlush(image) || !NTFSLogImagePublishRestarts(image, work->pending, NTFS_WRITE_LOG_PAGE)))
         goto done;
     /* A remount after an I/O failure can still see a pending restart in
      * the device cache. Make its publication durable before changing home. */
@@ -2990,10 +2997,10 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
         goto done;
     /* Keep the authoritative restart until its peer is durably closed.
      * A second interruption always leaves either replay or repair possible. */
-    if (!NTFSLogImageFlush(image) || !NTFSLogImagePublishRestart(image, other, work->clean))
+    if (!NTFSLogImageFlush(image) || !NTFSLogImagePublishRestart(image, other, work->clean, NTFS_WRITE_LOG_PAGE))
         goto done;
     if ((staged || state[authority] == RESIDENT_RESTART_PENDING) &&
-        !NTFSLogImagePublishRestart(image, authority, work->clean))
+        !NTFSLogImagePublishRestart(image, authority, work->clean, NTFS_WRITE_LOG_PAGE))
         goto done;
     result = NTFS_RESIDENT_RECOVERY_COMPLETE;
     goto done;

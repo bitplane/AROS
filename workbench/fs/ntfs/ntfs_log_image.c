@@ -7152,21 +7152,21 @@ int NTFSLogImageWriteLogSectors(const struct NTFSLogImage *image, uint64_t at,
     return WriteStream(image, &image->log, at, data, bytes);
 }
 
-int NTFSLogImagePublishRestart(const struct NTFSLogImage *image, unsigned copy, const uint8_t *restart)
+int NTFSLogImagePublishRestart(const struct NTFSLogImage *image, unsigned copy, const uint8_t *restart, unsigned bytes)
 {
-    return WriteStream(image, &image->log, copy * NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE) &&
+    return WriteStream(image, &image->log, copy * NTFS_WRITE_LOG_PAGE, restart, bytes) &&
         NTFSLogImageFlush(image);
 }
 
-int NTFSLogImagePublishRestarts(const struct NTFSLogImage *image, const uint8_t *restart)
+int NTFSLogImagePublishRestarts(const struct NTFSLogImage *image, const uint8_t *restart, unsigned bytes)
 {
     /* Keep either the old or new restart readable at every barrier. */
-    return NTFSLogImagePublishRestart(image, 1, restart) &&
-        NTFSLogImagePublishRestart(image, 0, restart);
+    return NTFSLogImagePublishRestart(image, 1, restart, bytes) &&
+        NTFSLogImagePublishRestart(image, 0, restart, bytes);
 }
 
 int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restart, uint8_t *pages,
-                         unsigned count, const uint8_t *previous, unsigned preceding, int reuse)
+                         unsigned count, const uint8_t *previous, unsigned preceding, unsigned restart_bytes, int reuse)
 {
     uint32_t bytes = count * NTFS_WRITE_LOG_PAGE;
     unsigned major = NTFSGet16(restart + 28);
@@ -7196,9 +7196,9 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
     if (!tails_written || !WriteStream(image, &image->log, home, pages, bytes))
         return 0;
     if (image->io.flush)
-        return NTFSLogImageFlush(image) && NTFSLogImagePublishRestarts(image, restart);
-    return WriteStream(image, &image->log, 0, restart, NTFS_WRITE_LOG_PAGE) &&
-        WriteStream(image, &image->log, NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE);
+        return NTFSLogImageFlush(image) && NTFSLogImagePublishRestarts(image, restart, restart_bytes);
+    return WriteStream(image, &image->log, 0, restart, restart_bytes) &&
+        WriteStream(image, &image->log, NTFS_WRITE_LOG_PAGE, restart, restart_bytes);
 }
 
 /* The bootstrap record and its mirror must be independently readable
