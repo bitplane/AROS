@@ -445,6 +445,7 @@ static int AppendIndexEdit(struct LogWriter *writer, uint64_t checkpoint)
     NTFSPut16(record + 14, 1);
     /* Match the INDX block length in a native index update record. */
     NTFSPut16(record + 22, sectors);
+    NTFSPut64(record + 24, index->vcn);
     NTFSPut64(record + 32, index->physical / NTFS_NATIVE_INDEX_BYTES);
     NTFSPut64(index->after + 8, writer->page.last);
     memcpy(record + LOG_OPERATION_BYTES, index->after, bytes);
@@ -1451,7 +1452,7 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
     }
     result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, NULL);
     if (result == NTFS_NATIVE_RENAME_UNSUPPORTED) {
-        if (!NTFSLogImageLoadRenameLeaf(image, edit, target.parent, &index, 0, NULL, 0) || !index)
+        if (!NTFSLogImageLoadRenameLeaf(image, edit, &target, &index, 0, NULL, 0) || !index)
             goto done;
         result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, index);
     }
@@ -1459,7 +1460,7 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
         if (!CommitResidentRecords(image, edit->changes, count, home, NULL, NULL, index))
             result = NTFS_NATIVE_RENAME_UNSUPPORTED;
         else if (vcn)
-            *vcn = index && index->reference == target.parent ? 0 : UINT64_MAX;
+            *vcn = index && index->reference == target.parent ? index->vcn : UINT64_MAX;
     }
 done:
     free(index);
@@ -1547,7 +1548,7 @@ enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *io, const stru
     }
     if (result != NTFS_NATIVE_CREATE_COMPLETE)
         goto done;
-    if (reserve && !reserve(context, id, ordinal, index ? 0 : UINT64_MAX, edit->after[0])) {
+    if (reserve && !reserve(context, id, ordinal, index ? index->vcn : UINT64_MAX, edit->after[0])) {
         result = NTFS_NATIVE_CREATE_CANCELLED;
         goto done;
     }
@@ -1973,7 +1974,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             } else if (rename) {
                 uint64_t owner = NTFSGet64(work->logged + LOG_DATA + LOG_HEADER + 56);
 
-                if (!NTFSLogImageLoadRenameLeaf(image, edit, target.parent, &work->index,
+                if (!NTFSLogImageLoadRenameLeaf(image, edit, &target, &work->index,
                                                owner, update.undo_data, update.undo_bytes))
                     goto done;
             } else if (i != 1 ||

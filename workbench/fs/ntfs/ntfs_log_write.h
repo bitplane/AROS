@@ -80,8 +80,8 @@ struct NTFSNativeFileEdit {
 };
 
 struct NTFSNativeIndexEdit {
-    uint64_t reference, physical;
-    unsigned bytes;
+    uint64_t reference, physical, vcn;
+    unsigned bytes, ordinal_base;
     uint8_t before[NTFS_NATIVE_INDEX_BYTES], after[NTFS_NATIVE_INDEX_BYTES];
     uint8_t original[NTFS_NATIVE_INDEX_BYTES], home[NTFS_NATIVE_INDEX_BYTES];
 };
@@ -166,8 +166,9 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, ui
 enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                              uint64_t, const struct NTFSNativeName *, unsigned *, unsigned *,
                                              struct NTFSNativeIndexEdit *);
-int NTFSLogImageLoadRenameLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
-                                struct NTFSNativeIndexEdit **, uint64_t, const uint8_t *, unsigned);
+int NTFSLogImageLoadRenameLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                const struct NTFSNativeName *, struct NTFSNativeIndexEdit **,
+                                uint64_t, const uint8_t *, unsigned);
 int NTFSLogImageRenameTarget(const uint8_t *, const uint8_t *, struct NTFSNativeName *, unsigned *);
 int NTFSLogImageLoadRenameParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, uint64_t *);
 int NTFSCommitResidentWrite(const struct NTFSNativeIO *, uint64_t, uint16_t,
