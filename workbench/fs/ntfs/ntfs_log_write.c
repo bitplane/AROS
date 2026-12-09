@@ -58,7 +58,7 @@ struct LogPage {
 struct LogWriter {
     struct LogPage page;
     unsigned count, capacity;
-    int raw_files, legacy_padding, legacy_named_open;
+    int raw_files, decoded_files, legacy_padding, legacy_named_open;
     uint64_t bootstrap_lsn;
     uint64_t undo_head;
     uint64_t clean_lsn;
@@ -371,8 +371,16 @@ static int AppendResidentUpdate(struct LogWriter *writer, const struct NTFSResid
                            NTFS_NATIVE_FILE_BYTES - NTFS_LOG_SECTOR_BYTES))
                     return 0;
             }
-            memcpy(record + undo_offset, original, sizeof(original));
             memcpy(redo, home, NTFS_NATIVE_FILE_BYTES);
+            if (writer->decoded_files && !writer->bootstrap_lsn) {
+                /* The FILE cache handles protection when replay flushes.
+                 * Passing tags as payload would overwrite trailer data. */
+                if (NTFSDecodeRecord(redo, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK ||
+                    (!memcmp(original, "FILE", 4) &&
+                     NTFSDecodeRecord(original, sizeof(original), "FILE") != NTFS_RECORD_OK))
+                    return 0;
+            }
+            memcpy(record + undo_offset, original, sizeof(original));
         } else {
             /* Legacy initializer logs use decoded bytes and the old tag. */
             NTFSPut16(redo + NTFSGet16(redo + 4), NTFSGet16(change->before_record + NTFSGet16(redo + 4)));
@@ -525,6 +533,8 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
                                const struct NTFSNativeBitmaps *bitmaps)
 {
     unsigned offset_bits = LogOffsetBits(size), i, last_bytes;
+    /* A growth transaction contains only record zero and its mirror.
+     * Both homes must agree byte for byte across bootstrap replay. */
     int growing_mft = count == 2 && changes[1].mft_mirror;
     unsigned indexes = (writer->index != NULL) + (writer->second_index != NULL) + growing_mft;
     int bitmap_first = writer->index && writer->index->bitmap_first;
@@ -1324,7 +1334,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
     const unsigned log_count = count + (index != NULL) + (second_index != NULL);
     struct LogWriter writer = {
         .page = { .next = LOG_DATA },
-        .count = 1, .capacity = log_count, .raw_files = 1, .home = committed,
+        .count = 1, .capacity = log_count, .raw_files = 1, .decoded_files = 1, .home = committed,
         .index = index, .second_index = second_index
     };
     const uint32_t scratch_bytes = 2 * NTFS_WRITE_LOG_PAGE;
@@ -2303,9 +2313,9 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         memcpy(edit->before[0], before, NTFS_NATIVE_FILE_BYTES);
         memcpy(work->scratch, after, NTFS_NATIVE_FILE_BYTES);
         if (raw_file &&
-            (NTFSDecodeRecord(work->scratch, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK ||
+            (!NTFSDecodeLoggedFile(work->scratch, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files) ||
              (memcmp(edit->before[0], blank, sizeof(blank)) &&
-              NTFSDecodeRecord(edit->before[0], NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)))
+              !NTFSDecodeLoggedFile(edit->before[0], NTFS_NATIVE_FILE_BYTES, &writer->decoded_files))))
             goto done;
         before = edit->before[0];
         after = work->scratch;
@@ -2360,13 +2370,13 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                     goto done;
                 memcpy(edit->before[i], update.undo_data, NTFS_NATIVE_FILE_BYTES);
                 if (raw_parent &&
-                    NTFSDecodeRecord(edit->before[i], NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
+                    !NTFSDecodeLoggedFile(edit->before[i], NTFS_NATIVE_FILE_BYTES, &writer->decoded_files))
                     goto done;
                 if (i == 1 && raw_parent && ((creating || deleting) ? expected == 2 : rename)) {
                     /* Reuse the restart buffer until transaction verification
                      * finishes. A redo may name staged index blocks. */
                     memcpy(work->clean, update.redo_data, NTFS_NATIVE_FILE_BYTES);
-                    if (NTFSDecodeRecord(work->clean, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
+                    if (!NTFSDecodeLoggedFile(work->clean, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files))
                         goto done;
                     saved_parent = work->clean;
                     if (deleting && PageLinksToNext(work->logged, parent_end)) {
@@ -2380,7 +2390,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                     uint8_t *target_after = work->clean + NTFS_NATIVE_FILE_BYTES;
 
                     memcpy(target_after, update.redo_data, NTFS_NATIVE_FILE_BYTES);
-                    if (NTFSDecodeRecord(target_after, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
+                    if (!NTFSDecodeLoggedFile(target_after, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files))
                         goto done;
                     if (NTFSLogImageRenameTargetRepacked(image, edit->before[i], target_after, target.parent))
                         saved_target = target_after;
