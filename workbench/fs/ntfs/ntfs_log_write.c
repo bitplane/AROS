@@ -1183,7 +1183,7 @@ struct AllocationWrite {
     const uint8_t *before, *data;
     uint64_t offset;
     const struct AllocationWrite *next;
-    int mft_growth;
+    const struct NTFSNativeMFTGrowth *mft_growth;
 };
 
 static int WriteAllocationData(const struct NTFSLogImage *image, const struct AllocationWrite *write)
@@ -1422,7 +1422,7 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
         (repaired.page && !PublishClosedRestartPair(image, &repaired)))
         goto done;
     for (; allocation; allocation = allocation->next)
-        if (allocation->mft_growth ? !NTFSLogImageInitMFTGrowth(image, allocation->plan, 0) :
+        if (allocation->mft_growth ? !NTFSLogImageInitMFTGrowth(image, allocation->mft_growth, 0) :
             !WriteAllocationData(image, allocation))
             goto done;
     if (!PublishLogSectors(image, header) ||
@@ -1765,9 +1765,9 @@ enum NTFSNativeCreate NTFSCommitMFTGrowth(const struct NTFSNativeIO *io, int64_t
 {
     struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
     struct NTFSNativeFileEdit *edit = NULL;
-    struct NTFSNativeAllocation plan = {0};
+    struct NTFSNativeMFTGrowth plan = {0};
     struct NTFSNativeBitmaps bitmaps;
-    const struct AllocationWrite allocation = { .plan = &plan, .mft_growth = 1 };
+    const struct AllocationWrite allocation = { .mft_growth = &plan };
     uint8_t home[2 * NTFS_NATIVE_FILE_BYTES], original[NTFS_NATIVE_FILE_BYTES];
     enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
 
@@ -1785,7 +1785,7 @@ enum NTFSNativeCreate NTFSCommitMFTGrowth(const struct NTFSNativeIO *io, int64_t
         !CommitResidentRecords(image, edit->changes, 2, home, &bitmaps, &allocation, NULL, NULL))
         result = NTFS_NATIVE_CREATE_UNSUPPORTED;
     else
-        *clusters = plan.clusters;
+        *clusters = plan.records.clusters + (plan.bitmap_lcn != 0);
 done:
     free(edit);
     NTFSCloseLogImage(image);
@@ -2285,7 +2285,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         after = work->scratch;
     }
     if (!id) {
-        struct NTFSNativeAllocation allocation = {0};
+        struct NTFSNativeMFTGrowth allocation = {0};
 
         if (!raw_file || creating || !edit ||
             NTFSLogImagePlanMFTGrowth(image, edit, &allocation, &work->bitmaps, after) != NTFS_NATIVE_CREATE_COMPLETE ||

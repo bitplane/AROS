@@ -72,6 +72,16 @@ struct NTFSNativeAllocation {
     struct NTFSNativeDataRun runs[NTFS_NATIVE_DATA_RUNS];
 };
 
+struct NTFSNativeMFTGrowth {
+    struct NTFSNativeDataRun records;
+    uint64_t first_record, bitmap_lcn;
+    struct {
+        uint64_t sector_at;
+        unsigned offset, bytes;
+    } bitmap_tail[2];
+    unsigned bitmap_sectors;
+};
+
 enum NTFSNativeResize {
     NTFS_NATIVE_RESIZE_UNSUPPORTED, NTFS_NATIVE_RESIZE_COMPLETE, NTFS_NATIVE_RESIZE_NO_SPACE
 };
@@ -166,10 +176,10 @@ enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *, const struct
 enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t *);
 enum NTFSNativeCreate NTFSCommitMFTGrowth(const struct NTFSNativeIO *, int64_t *);
 enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
-                                               struct NTFSNativeAllocation *, struct NTFSNativeBitmaps *,
+                                               struct NTFSNativeMFTGrowth *, struct NTFSNativeBitmaps *,
                                                const uint8_t *);
 int NTFSLogImageMFTMirrorHome(const struct NTFSLogImage *, uint64_t);
-int NTFSLogImageInitMFTGrowth(const struct NTFSLogImage *, const struct NTFSNativeAllocation *, int);
+int NTFSLogImageInitMFTGrowth(const struct NTFSLogImage *, const struct NTFSNativeMFTGrowth *, int);
 int NTFSLogImageLoadCreateParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t *);
 int NTFSLogImageCreateTarget(const uint8_t *, struct NTFSNativeNewFile *);
 enum NTFSNativeCreate NTFSLogImagePlanCreate(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
