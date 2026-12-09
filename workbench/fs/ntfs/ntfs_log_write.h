@@ -43,6 +43,7 @@ struct NTFSResidentWrite {
     uint16_t sector_in_cluster, sectors_per_cluster, value_offset, bytes;
     const uint8_t *before_record, *after, *after_record;
     int raw_file;
+    int mft_mirror;
 };
 
 struct NTFSNativeBitmap {
@@ -153,7 +154,8 @@ enum NTFSNativeCreate {
     NTFS_NATIVE_CREATE_COMPLETE,
     NTFS_NATIVE_CREATE_EXISTS,
     NTFS_NATIVE_CREATE_NO_SPACE,
-    NTFS_NATIVE_CREATE_CANCELLED
+    NTFS_NATIVE_CREATE_CANCELLED,
+    NTFS_NATIVE_CREATE_MFT_FULL
 };
 
 typedef int (*NTFSReserveCreated)(void *, uint64_t, unsigned, uint64_t, const uint8_t *);
@@ -162,6 +164,12 @@ enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *, const struct
                                        NTFSReserveCreated, void *, uint8_t *, int64_t *, unsigned *,
                                        struct NTFSNativeIndexPositions **);
 enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t *);
+enum NTFSNativeCreate NTFSCommitMFTGrowth(const struct NTFSNativeIO *, int64_t *);
+enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                               struct NTFSNativeAllocation *, struct NTFSNativeBitmaps *,
+                                               const uint8_t *);
+int NTFSLogImageMFTMirrorHome(const struct NTFSLogImage *, uint64_t);
+int NTFSLogImageInitMFTGrowth(const struct NTFSLogImage *, const struct NTFSNativeAllocation *, int);
 int NTFSLogImageLoadCreateParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t *);
 int NTFSLogImageCreateTarget(const uint8_t *, struct NTFSNativeNewFile *);
 enum NTFSNativeCreate NTFSLogImagePlanCreate(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,

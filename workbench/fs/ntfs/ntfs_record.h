@@ -58,6 +58,7 @@ enum NTFSRecordResult {
 };
 
 enum NTFSRecordResult NTFSDecodeRecord(void *, uint32_t, const char *);
+void NTFSInitEmptyFileRecord(uint8_t *, unsigned, uint32_t);
 enum NTFSRecordResult NTFSEncodeRecord(void *, void *, uint32_t, const char *);
 
 #endif

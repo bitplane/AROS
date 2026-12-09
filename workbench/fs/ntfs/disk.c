@@ -885,6 +885,26 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
         return ERROR_BAD_NUMBER;
     file.time = AROS_LE2QUAD(now);
     result = NTFSCommitCreate(&io, &file, ReserveNativeCreateLock, &create, committed, &index_clusters, pivot_ordinal, positions);
+    if (result == NTFS_NATIVE_CREATE_MFT_FULL) {
+        int64_t clusters;
+
+        result = NTFSCommitMFTGrowth(&io, &clusters);
+        if (result == NTFS_NATIVE_CREATE_UNSUPPORTED && !write.attempted && CheckWriteMedia(volume))
+            return ERROR_DISK_FULL;
+        if (result == NTFS_NATIVE_CREATE_COMPLETE) {
+            LONG err = CheckWriteMedia(volume) ? RefreshMFT(volume, FALSE) : ERROR_DEVICE_NOT_MOUNTED;
+
+            if (err) {
+                volume->journal_failed = TRUE;
+                volume->overwrite = FALSE;
+                return err;
+            }
+            AccountNativeClusters(volume, clusters);
+            NativeWriteIO(volume, &write);
+            result = NTFSCommitCreate(&io, &file, ReserveNativeCreateLock, &create, committed,
+                                      &index_clusters, pivot_ordinal, positions);
+        }
+    }
     if (result == NTFS_NATIVE_CREATE_COMPLETE && CheckWriteMedia(volume) &&
         NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") == NTFS_RECORD_OK) {
         memcpy(create.lock->entry->entry->buf, committed, NTFS_NATIVE_FILE_BYTES);
@@ -900,7 +920,7 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
         FreeLock(create.lock);
     if (result == NTFS_NATIVE_CREATE_EXISTS)
         return ERROR_OBJECT_EXISTS;
-    if (result == NTFS_NATIVE_CREATE_NO_SPACE)
+    if (result == NTFS_NATIVE_CREATE_NO_SPACE || result == NTFS_NATIVE_CREATE_MFT_FULL)
         return ERROR_DISK_FULL;
     if (result == NTFS_NATIVE_CREATE_CANCELLED)
         return create.error;

@@ -3852,9 +3852,9 @@ static LONG ReadSplitLeafInsertion(const struct DirectoryGrowth *growth, ULONG d
 
 #define MFT_BITMAP_RECORDS (NTFS_JOURNAL_BYTES * 8u)
 
-static LONG ReadMountMFT(struct FSData *, UQUAD sector);
+static LONG ReadMountMFT(struct FSData *, UQUAD);
 
-static LONG RefreshJournalMFT(struct FSData *volume)
+LONG RefreshMFT(struct FSData *volume, BOOL journal)
 {
     struct NTFSMFTEntry old = volume->mft;
     ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT;
@@ -3866,7 +3866,7 @@ static LONG RefreshJournalMFT(struct FSData *volume)
     memset(&volume->mft, 0, sizeof(volume->mft));
     volume->mft.buf = buffer;
     err = ReadMountMFT(volume, volume->mft_start);
-    if (!err && !JournalHomePages(volume, volume->journal_home[JOURNAL_MFT]))
+    if (!err && journal && !JournalHomePages(volume, volume->journal_home[JOURNAL_MFT]))
         err = ERROR_OBJECT_WRONG_TYPE;
     if (err) {
         FreeMFTAttrib(&volume->mft.attr);
@@ -3945,19 +3945,6 @@ static LONG ReserveMFTRun(struct VolumeBitmap *bitmap, UQUAD cursor, ULONG wante
         run->clusters = length;
         return 0;
     }
-}
-
-static void InitWritableMFTRecord(UBYTE *record, ULONG bytes, ULONG number)
-{
-    memset(record, 0, bytes);
-    memcpy(record, "FILE", 4);
-    NTFSPut16(record + 4, 48);
-    NTFSPut16(record + 6, 3);
-    NTFSPut16(record + 20, 56);
-    NTFSPut32(record + 24, 64);
-    NTFSPut32(record + 28, bytes);
-    NTFSPut32(record + 44, number);
-    NTFSPut32(record + 56, 0xffffffffUL);
 }
 
 static LONG StoreMFTStream(struct NTFSMFTEntry *mft, ULONG type, const struct DataPlan *plan,
@@ -4147,7 +4134,7 @@ static LONG GrowJournalMFT(struct FSData *volume)
 
     for (i = 0; i < extent.clusters; ++i) {
         for (j = 0; j < per_cluster; ++j) {
-            InitWritableMFTRecord(record, bytes, old_records + i * per_cluster + j);
+            NTFSInitEmptyFileRecord(record, bytes, old_records + i * per_cluster + j);
             err = NTFSProtectRecord(record, scratch + j * bytes, bytes, "FILE");
             if (err)
                 goto done;
@@ -4161,7 +4148,7 @@ static LONG GrowJournalMFT(struct FSData *volume)
     StageVolumeBitmap(&bitmap, &mask);
     err = CommitJournal(volume, images, mask);
     if (!err) {
-        err = RefreshJournalMFT(volume);
+        err = RefreshMFT(volume, TRUE);
         if (err) {
             volume->journal_failed = TRUE;
             volume->timestamps = FALSE;
@@ -4303,7 +4290,7 @@ prepare_index:
     update = NTFSGet16(record + NTFSGet16(record + 4));
     if (!sequence)
         sequence = 1;
-    InitWritableMFTRecord(record, bytes, id);
+    NTFSInitEmptyFileRecord(record, bytes, id);
     NTFSPut16(record + 16, sequence);
     NTFSPut16(record + 18, 1);
     NTFSPut16(record + 22, FILERECORD_SEGMENT_IN_USE |
@@ -7005,7 +6992,7 @@ LONG ReadBootSector(struct FSData *fs_data )
         if (err)
             goto cleanup;
         if (replay.grows_mft) {
-            err = RefreshJournalMFT(fs_data);
+            err = RefreshMFT(fs_data, TRUE);
             if (err)
                 goto cleanup;
         }

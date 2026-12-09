@@ -5005,6 +5005,7 @@ enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *imag
     struct DataStream *bitmap = malloc(sizeof(*bitmap));
     uint8_t sector[BOOT_SECTOR_BYTES];
     uint64_t at, reference, limit;
+    int invalid_free_slot = 0;
     enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
 
     if (!bitmap || !LoadRecordBitmap(image, bitmap, &reference) || (records + 7) / 8 > bitmap->size)
@@ -5027,14 +5028,18 @@ enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *imag
                 goto done;
             if ((memcmp(record, blank, sizeof(blank)) &&
                  NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") != NTFS_RECORD_OK) ||
-                !FreeCreateRecord(record, number))
+                !FreeCreateRecord(record, number)) {
+                invalid_free_slot = 1;
                 continue;
+            }
             *id = number;
             result = NTFS_NATIVE_CREATE_COMPLETE;
             goto done;
         }
     }
-    result = NTFS_NATIVE_CREATE_NO_SPACE;
+    /* An invalid record marked free needs repair. Extending the table
+     * would let creation bypass that inconsistency. */
+    result = invalid_free_slot ? NTFS_NATIVE_CREATE_NO_SPACE : NTFS_NATIVE_CREATE_MFT_FULL;
 done:
     free(bitmap);
     return result;
@@ -7114,4 +7119,268 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
         return NTFSLogImageFlush(image) && NTFSLogImagePublishRestarts(image, restart);
     return WriteStream(image, &image->log, 0, restart, NTFS_WRITE_LOG_PAGE) &&
         WriteStream(image, &image->log, NTFS_WRITE_LOG_PAGE, restart, NTFS_WRITE_LOG_PAGE);
+}
+
+/* The bootstrap record and its mirror must be independently readable
+ * before and after publishing either first sector. */
+int NTFSLogImageMFTMirrorHome(const struct NTFSLogImage *image, uint64_t physical)
+{
+    return physical == image->mirror * image->geometry.cluster_bytes &&
+        ImageBounds(image, physical, FILE_RECORD_BYTES) &&
+        !OverlapsStream(image, &image->mft, physical, FILE_RECORD_BYTES) &&
+        !OverlapsStream(image, &image->log, physical, FILE_RECORD_BYTES);
+}
+
+#define NATIVE_MFT_GROW_CLUSTERS 16u
+
+struct NativeMFTStreams {
+    struct DataStream record_bitmap, volume_bitmap, mirror;
+    uint64_t bitmap_reference;
+};
+
+/* Read the bootstrap attributes from the logged preimage during replay.
+ * Record zero on disk may already describe the larger stream by then. */
+static int NativeMFTAttributes(const struct NTFSLogImage *image, const uint8_t *record,
+                               struct DataStream *data, struct DataStream *bitmap,
+                               unsigned *data_at, unsigned *bitmap_at)
+{
+    unsigned pos, used, len;
+
+    *data_at = *bitmap_at = 0;
+    if (!FileBounds(record, &pos, &used) || used > BOOT_SECTOR_BYTES - 2 ||
+        !FileRecordNumberMatches(record, 0) || !NTFSGet16(record + 16) ||
+        NTFSGet16(record + 22) != 1 || NTFSGet64(record + 32))
+        return 0;
+    for (; (len = AttributeSize(record + pos, used - pos)) != 0; pos += len) {
+        const uint8_t *attr = record + pos;
+        unsigned type = NTFSGet32(attr);
+
+        if (type == ATTRIBUTE_LIST)
+            return 0;
+        if (type == ATTRIBUTE_DATA || type == ATTRIBUTE_BITMAP) {
+            unsigned *location = type == ATTRIBUTE_DATA ? data_at : bitmap_at;
+            struct DataStream *stream = type == ATTRIBUTE_DATA ? data : bitmap;
+
+            if (*location || attr[9] || !attr[8] || NTFSGet16(attr + 12) ||
+                !DecodeStream(attr, len, image, stream))
+                return 0;
+            *location = pos;
+        }
+    }
+    return used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX &&
+        *data_at && *bitmap_at;
+}
+
+/* Grow across a clear part of an already allocated record bitmap. The
+ * initialized bitmap tail stays unchanged until the create transaction. */
+static int NativeMFTBitmapClear(const struct NTFSLogImage *image, struct DataStream *bitmap,
+                                uint64_t bitmap_allocated, uint64_t first, uint64_t end)
+{
+    uint8_t sector[BOOT_SECTOR_BYTES];
+    uint64_t at, done;
+    const uint64_t bits = sizeof(sector) * 8u;
+
+    bitmap->size = bitmap_allocated;
+    for (at = first / bits * bits; at < end; at += bits) {
+        uint64_t bit = first > at ? first - at : 0;
+
+        if (!ReadStream(image, bitmap, at / 8, sector, sizeof(sector)))
+            return 0;
+        done = end - at < bits ? end - at : bits;
+        for (; bit < done; ++bit)
+            if (sector[bit / 8] & (1u << (bit % 8)))
+                return 0;
+    }
+    return 1;
+}
+
+static int NativeMFTAdjacent(const struct NTFSLogImage *image, const struct NativeMFTStreams *streams,
+                             uint64_t lcn, unsigned wanted, uint64_t *clusters)
+{
+    const unsigned cluster = image->geometry.cluster_bytes, bits = cluster * 8;
+    unsigned bit = lcn % bits, count = 0;
+    uint8_t page[LOG_INDEX_BYTES];
+
+    *clusters = 0;
+    if (wanted > bits - bit)
+        wanted = bits - bit;
+    if (!AllocationRange(image, &streams->volume_bitmap, lcn, wanted) ||
+        OverlapsStream(image, &streams->record_bitmap, lcn * cluster, wanted * cluster))
+        return 1;
+    if (!ReadStream(image, &streams->volume_bitmap, lcn / bits * cluster, page, cluster))
+        return 0;
+    while (count < wanted && !(page[(bit + count) / 8] & (1u << ((bit + count) % 8))))
+        ++count;
+    *clusters = count;
+    return 1;
+}
+
+enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image,
+                                               struct NTFSNativeFileEdit *edit,
+                                               struct NTFSNativeAllocation *allocation,
+                                               struct NTFSNativeBitmaps *bitmaps,
+                                               const uint8_t *logged_after)
+{
+    struct NTFSLogImage *old = malloc(sizeof(*old));
+    struct NativeMFTStreams *streams = malloc(sizeof(*streams));
+    struct NTFSNativeAllocation table = {0};
+    uint8_t mirror[FILE_RECORD_BYTES];
+    uint8_t *before = edit->before[0], *after = edit->after[0];
+    const unsigned cluster = image->geometry.cluster_bytes;
+    uint64_t lcn, clusters, max_records, old_records, new_records, bitmap_bytes;
+    uint64_t preferred, bitmap_allocated, mirror_at = image->mirror * cluster;
+    unsigned first, used, data, bitmap, i, old_size;
+    enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
+
+    if (!old || !streams || cluster != LOG_INDEX_BYTES ||
+        (!logged_after && !ReadSystemRecord(image, 0, before, &first, &used)))
+        goto done;
+    *old = *image;
+    if (!NativeMFTAttributes(image, before, &old->mft, &streams->record_bitmap, &data, &bitmap) ||
+        old->mft.count > NTFS_NATIVE_DATA_RUNS || old->mft.size % cluster ||
+        old->mft.size != NTFSGet64(before + data + 40) ||
+        !StreamPlacement(image, &old->mft, 0, old->mft.runs[0].lcn * cluster, 4 * FILE_RECORD_BYTES) ||
+        old->mft.runs[0].lcn != image->mft.runs[0].lcn ||
+        !LoadVolumeBitmap(old, &streams->volume_bitmap, &streams->bitmap_reference) ||
+        !ReadStream(old, &old->mft, FILE_RECORD_BYTES, mirror, sizeof(mirror)) ||
+        !FindData(mirror, old, &streams->mirror) || !NTFSGet16(mirror + 16) ||
+        !FileRecordNumberMatches(mirror, 1) ||
+        !StreamPlacement(old, &streams->mirror, 0, mirror_at, 4 * FILE_RECORD_BYTES) ||
+        !NTFSLogImageMFTMirrorHome(image, mirror_at))
+        goto done;
+
+    table.size = old->mft.size;
+    table.clusters = table.size / cluster;
+    table.count = old->mft.count;
+    for (i = 0; i < table.count; ++i)
+        table.runs[i] = (struct NTFSNativeDataRun){old->mft.runs[i].lcn, old->mft.runs[i].clusters};
+    preferred = table.runs[i - 1].lcn + table.runs[i - 1].clusters;
+    old_records = table.size / FILE_RECORD_BYTES;
+    bitmap_allocated = NTFSGet64(before + bitmap + 40);
+    max_records = bitmap_allocated > UINT32_MAX / 8u ? UINT32_MAX : bitmap_allocated * 8u;
+    if (max_records <= old_records ||
+        (clusters = (max_records - old_records) / (cluster / FILE_RECORD_BYTES)) == 0) {
+        result = NTFS_NATIVE_CREATE_NO_SPACE;
+        goto done;
+    }
+    if (clusters > NATIVE_MFT_GROW_CLUSTERS)
+        clusters = NATIVE_MFT_GROW_CLUSTERS;
+
+    if (logged_after) {
+        struct DataStream *updated = &streams->mirror;
+        unsigned changed_data, changed_bitmap;
+        uint64_t bytes, tail_clusters;
+
+        /* The exact new record is rebuilt below, so a log cannot change
+         * an existing run or the mapping of another attribute. */
+        if (!NativeMFTAttributes(image, logged_after, updated, &streams->volume_bitmap,
+                                &changed_data, &changed_bitmap) ||
+            updated->size <= table.size || updated->size % cluster ||
+            updated->size - table.size > clusters * cluster)
+            goto done;
+        bytes = updated->size - table.size;
+        clusters = bytes / cluster;
+        tail_clusters = updated->runs[updated->count - 1].clusters;
+        if (tail_clusters < clusters)
+            goto done;
+        lcn = updated->runs[updated->count - 1].lcn + tail_clusters - clusters;
+        if (!LoadVolumeBitmap(old, &streams->volume_bitmap, &streams->bitmap_reference))
+            goto done;
+    } else {
+        uint64_t count;
+
+        lcn = preferred;
+        if (!NativeMFTAdjacent(old, streams, lcn, clusters, &count))
+            goto done;
+        if (!count && !ChooseAllocation(old, &streams->volume_bitmap, allocation, clusters,
+                                       NULL, streams->bitmap_reference, &lcn, &count))
+            goto done;
+        if (!count) {
+            result = NTFS_NATIVE_CREATE_NO_SPACE;
+            goto done;
+        }
+        clusters = count;
+    }
+    if (OverlapsStream(old, &streams->record_bitmap, lcn * cluster, clusters * cluster) ||
+        !VolumeBitmapRange(old, &streams->volume_bitmap, streams->bitmap_reference,
+                           lcn, clusters, 1, &bitmaps->maps[0]))
+        goto done;
+
+    table.clusters += clusters;
+    table.size = table.clusters * cluster;
+    if (lcn == preferred)
+        table.runs[table.count - 1].clusters += clusters;
+    else {
+        if (table.count == NTFS_NATIVE_DATA_RUNS)
+            goto done;
+        table.runs[table.count++] = (struct NTFSNativeDataRun){lcn, clusters};
+    }
+    new_records = table.size / FILE_RECORD_BYTES;
+    bitmap_bytes = ((new_records + 63) / 64) * 8;
+    if (!NativeMFTBitmapClear(old, &streams->record_bitmap, bitmap_allocated, old_records, bitmap_bytes * 8))
+        goto done;
+    memcpy(after, before, FILE_RECORD_BYTES);
+    if (bitmap_bytes > NTFSGet64(after + bitmap + 48)) {
+        NTFSPut64(after + bitmap + 48, bitmap_bytes);
+        NTFSPut64(after + bitmap + 56, bitmap_bytes);
+    }
+    old_size = NTFSGet32(before + data + 4);
+    if (!ReplaceAllocationAttribute(after, data, old_size, &table, cluster) ||
+        NTFSGet32(after + 24) > BOOT_SECTOR_BYTES - 2 ||
+        memcmp(before + BOOT_SECTOR_BYTES - 2, after + BOOT_SECTOR_BYTES - 2,
+               FILE_RECORD_BYTES - BOOT_SECTOR_BYTES + 2) ||
+        !DescribeLogFileRecord(old, &edit->changes[0], before, 0))
+        goto done;
+    edit->changes[0].after_record = after;
+    edit->changes[0].raw_file = 1;
+    edit->changes[1] = edit->changes[0];
+    edit->changes[1].reference = 1 | (uint64_t)NTFSGet16(mirror + 16) << 48;
+    edit->changes[1].lcn = image->mirror;
+    edit->changes[1].mft_mirror = 1;
+    *allocation = (struct NTFSNativeAllocation){
+        .old_size = old->mft.size, .clusters = clusters, .count = 1,
+        .runs = {{lcn, clusters}}
+    };
+    bitmaps->count = 1;
+    result = NTFS_NATIVE_CREATE_COMPLETE;
+done:
+    free(streams);
+    free(old);
+    return result;
+}
+
+/* These records have no published references until the extension
+ * commits. A replay checks the same templates before publishing it. */
+int NTFSLogImageInitMFTGrowth(const struct NTFSLogImage *image, const struct NTFSNativeAllocation *allocation,
+                             int replay)
+{
+    const unsigned cluster = image->geometry.cluster_bytes;
+    uint8_t *blocks = malloc(2 * cluster);
+    uint8_t file[FILE_RECORD_BYTES];
+    uint64_t number = allocation->old_size / FILE_RECORD_BYTES;
+    unsigned i, offset;
+    int ok = 0;
+
+    if (!blocks)
+        return 0;
+    for (i = 0; i < allocation->clusters; ++i) {
+        uint64_t physical = (allocation->runs[0].lcn + i) * cluster;
+
+        for (offset = 0; offset < cluster; offset += FILE_RECORD_BYTES) {
+            NTFSInitEmptyFileRecord(file, sizeof(file), number++);
+            if (NTFSEncodeRecord(file, blocks + offset, sizeof(file), "FILE") != NTFS_RECORD_OK)
+                goto done;
+        }
+        if (replay) {
+            if (!NTFSLogImageRead(image, physical, blocks + cluster, cluster) ||
+                memcmp(blocks, blocks + cluster, cluster))
+                goto done;
+        } else if (!NTFSLogImageWrite(image, physical, blocks, cluster)) {
+            goto done;
+        }
+    }
+    ok = replay || NTFSLogImageFlush(image);
+done:
+    free(blocks);
+    return ok;
 }

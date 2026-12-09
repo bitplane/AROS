@@ -142,3 +142,19 @@ int NTFSOrderFileNames(uint8_t *record, uint8_t *scratch, uint32_t bytes)
     }
     return 0;
 }
+
+void NTFSInitEmptyFileRecord(uint8_t *record, unsigned bytes, uint32_t number)
+{
+    unsigned fixups = bytes / 512 + 1;
+    unsigned first = (48 + 2 * fixups + 7) & ~7u;
+
+    memset(record, 0, bytes);
+    memcpy(record, "FILE", 4);
+    NTFSPut16(record + 4, 48);
+    NTFSPut16(record + 6, fixups);
+    NTFSPut16(record + 20, first);
+    NTFSPut32(record + 24, first + 8);
+    NTFSPut32(record + 28, bytes);
+    NTFSPut32(record + 44, number);
+    NTFSPut32(record + first, UINT32_MAX);
+}

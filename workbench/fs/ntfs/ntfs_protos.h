@@ -79,6 +79,7 @@ LONG FillFIB(struct ExtFileLock *, struct FileInfoBlock *);
 LONG SetDirEntryName(struct DirEntry *, STRPTR, ULONG);
 
 /* ntfs.c */
+LONG RefreshMFT(struct FSData *, BOOL);
 LONG ReadBootSector (struct FSData *);
 void FreeBootSector(struct FSData *);
 ULONG NTFSRestoreRecord(void *record, ULONG bytes, const char *magic);
