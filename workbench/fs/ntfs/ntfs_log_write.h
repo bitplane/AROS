@@ -156,7 +156,8 @@ enum NTFSNativeDelete {
     NTFS_NATIVE_DELETE_UNSUPPORTED,
     NTFS_NATIVE_DELETE_COMPLETE,
     NTFS_NATIVE_DELETE_NOT_EMPTY,
-    NTFS_NATIVE_DELETE_STALE
+    NTFS_NATIVE_DELETE_STALE,
+    NTFS_NATIVE_DELETE_REPACK
 };
 
 struct NTFSNativeName {
@@ -213,7 +214,7 @@ int NTFSLogImageCheckIndexMount(const struct NTFSLogImage *, const struct NTFSNa
 struct NTFSLogImage *NTFSOpenNativeLogImage(const struct NTFSNativeIO *);
 enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *, uint64_t, uint16_t,
                                              uint64_t, uint64_t, const uint8_t *, uint8_t *, int64_t *);
-int NTFSLogImageLoadFileAndParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t);
+int NTFSLogImageLoadFileAndParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, int);
 int NTFSLogImageLoadParentLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                struct NTFSNativeIndexEdit **, const uint8_t *, unsigned);
 int NTFSLogImageLoadResizeIndex(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,

@@ -1674,7 +1674,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         goto done;
     resize = malloc(sizeof(*resize));
     home = malloc(NTFS_RESIZE_RECORDS * NTFS_NATIVE_FILE_BYTES);
-    if (!resize || !home || !NTFSLogImageLoadFileAndParent(image, resize, id) ||
+    if (!resize || !home || !NTFSLogImageLoadFileAndParent(image, resize, id, 0) ||
         NTFSGet16(resize->before[0] + 16) != sequence ||
         !NTFSLogImageLoadResizeIndex(image, resize, id, &index, NULL, 0))
         goto done;
@@ -1748,7 +1748,7 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
         goto done;
     edit = malloc(sizeof(*edit));
     home = malloc(NTFS_NATIVE_RECORDS * NTFS_NATIVE_FILE_BYTES);
-    if (!edit || !home || !NTFSLogImageLoadFileAndParent(image, edit, id) ||
+    if (!edit || !home || !NTFSLogImageLoadFileAndParent(image, edit, id, 0) ||
         NTFSGet16(edit->before[0] + 16) != sequence ||
         !NTFSLogImageLoadRenameParent(image, edit, parent & 0xffffffffffffULL, &target.parent))
         goto done;
@@ -1855,7 +1855,7 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
     if (!image || !io->image.write || !io->image.flush || !NTFSLogImageCanRecover(image))
         goto done;
     edit = malloc(sizeof(*edit));
-    if (!edit || !NTFSLogImageLoadFileAndParent(image, edit, id))
+    if (!edit || !NTFSLogImageLoadFileAndParent(image, edit, id, 1))
         goto done;
     if (NTFSGet16(edit->before[0] + 16) != sequence) {
         result = NTFS_NATIVE_DELETE_STALE;
@@ -1876,6 +1876,12 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
     if (!home)
         goto done;
     result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, index, &rewrite, NULL, NULL);
+    if (result == NTFS_NATIVE_DELETE_REPACK) {
+        /* A DOS alias can sit in another leaf or in a separator. */
+        free(index);
+        index = NULL;
+        result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, NULL, &rewrite, NULL, NULL);
+    }
     if (result == NTFS_NATIVE_DELETE_COMPLETE && index && NTFSLogImageCompactAfterDelete(edit, index)) {
         /* The planner rebuilds the FILE images and bitmap edits each time.
          * Keep the usual leaf deletion if repacking cannot save space. */
