@@ -4631,6 +4631,21 @@ static enum NTFSNativeRename RewriteNativeIndex(const struct NTFSLogImage *image
     return result;
 }
 
+static int ReadIndexAllocation(const struct NTFSLogImage *, const uint8_t *, uint64_t,
+                                struct NTFSNativeAllocation *);
+
+static enum NTFSNativeRename DeleteNativeSeparator(const struct NTFSLogImage *, uint8_t *, const uint8_t *,
+                                                      unsigned, uint64_t, struct NTFSNativeIndexReplacement **,
+                                                      const struct NTFSNativeIndexPreimage *);
+
+int NTFSLogImageLoadDeleteParent(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit)
+{
+    unsigned bytes, first, used;
+    const uint8_t *name = SingleFileName(edit->before[0], &bytes, NULL);
+
+    return name && ReadFileRecord(image, NTFSGet64(name), edit->before[1], &first, &used);
+}
+
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                              uint64_t id, struct NTFSNativeBitmaps *bitmaps, int replay,
                                              struct NTFSNativeIndexEdit *leaf,
@@ -4703,14 +4718,32 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
         status = retained ? NTFS_NATIVE_RENAME_NO_SPACE :
             RewriteNativeIndex(image, parent, name, bytes, reference, bitmaps, rewrite, saved_parent, NULL, NULL, NULL);
         if (status == NTFS_NATIVE_RENAME_NO_SPACE && (!saved_parent || retained)) {
+            struct NTFSNativeAllocation saved = {0};
+
             if (*rewrite)
                 free((*rewrite)->positions);
             free(*rewrite);
             *rewrite = NULL;
             bitmaps->count = bitmap_count;
             memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
-            status = RewriteNativeTree(image, parent, name, bytes, reference, bitmaps, rewrite, saved_parent,
-                                       NULL, NULL, NULL, retained ? retained : &no_workspace);
+            /* A retained merge publishes a one-block mapping. The
+             * separator substitution keeps the old stream in place. */
+            if (!retained || (!retained->second && saved_parent &&
+                ReadIndexAllocation(image, saved_parent, parent_ref, &saved) && saved.clusters == 1)) {
+                status = RewriteNativeTree(image, parent, name, bytes, reference, bitmaps, rewrite, saved_parent,
+                                           NULL, NULL, NULL, retained ? retained : &no_workspace);
+            }
+            if (status != NTFS_NATIVE_RENAME_COMPLETE) {
+                if (*rewrite) {
+                    free((*rewrite)->in_place);
+                    free((*rewrite)->positions);
+                }
+                free(*rewrite);
+                *rewrite = NULL;
+                bitmaps->count = bitmap_count;
+                memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
+                status = DeleteNativeSeparator(image, parent, name, bytes, reference, rewrite, retained);
+            }
         }
         if (status != NTFS_NATIVE_RENAME_COMPLETE)
             return NTFS_NATIVE_DELETE_UNSUPPORTED;
@@ -5652,6 +5685,21 @@ static uint64_t IndexCluster(const struct NTFSNativeAllocation *plan, uint64_t v
     return 0;
 }
 
+static int ReadTreeIndex(const struct NativeTree *tree, uint64_t vcn, uint8_t *page)
+{
+    const struct NTFSNativeIndexPreimage *saved = tree->retained;
+    uint64_t lcn = IndexCluster(&tree->retired, vcn);
+
+    if (!lcn || !NTFSLogImageRead(tree->image, lcn * NTFS_NATIVE_INDEX_BYTES, page, NTFS_NATIVE_INDEX_BYTES) ||
+        NTFSDecodeRecord(page, NTFS_NATIVE_INDEX_BYTES, "INDX") != NTFS_RECORD_OK)
+        return 0;
+    if (saved && saved->data && NTFSGet64(saved->data + 16) == vcn)
+        memcpy(page, saved->data, saved->bytes);
+    else if (saved && saved->second && NTFSGet64(saved->second + 16) == vcn)
+        memcpy(page, saved->second, saved->second_bytes);
+    return NTFSGet64(page + 16) == vcn;
+}
+
 static int CollectNativeTreeNode(struct NativeTree *, uint8_t *, unsigned, unsigned, unsigned);
 
 static int CollectNativeTreeKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
@@ -5662,7 +5710,7 @@ static int CollectNativeTreeKey(void *context, const uint8_t *key, unsigned byte
     unsigned length;
 
     if (child) {
-        uint64_t vcn = NTFSGet64(child), lcn;
+        uint64_t vcn = NTFSGet64(child);
         unsigned mask;
         uint8_t *page;
         int ok;
@@ -5671,17 +5719,13 @@ static int CollectNativeTreeKey(void *context, const uint8_t *key, unsigned byte
             return 0;
         mask = 1u << (vcn % 8);
         if (vcn / 8 >= tree->slot_bytes || !(tree->slots[vcn / 8] & mask) ||
-            (tree->visited[vcn / 8] & mask) || !(lcn = IndexCluster(&tree->retired, vcn)))
+            (tree->visited[vcn / 8] & mask))
             return 0;
         tree->visited[vcn / 8] |= mask;
         page = malloc(NTFS_NATIVE_INDEX_BYTES);
         if (!page)
             return 0;
-        ok = NTFSLogImageRead(tree->image, lcn * NTFS_NATIVE_INDEX_BYTES, page, NTFS_NATIVE_INDEX_BYTES) &&
-            NTFSDecodeRecord(page, NTFS_NATIVE_INDEX_BYTES, "INDX") == NTFS_RECORD_OK;
-        if (ok && !vcn && tree->retained && tree->retained->data)
-            memcpy(page, tree->retained->data, tree->retained->bytes);
-        ok = ok && NTFSGet64(page + 16) == vcn &&
+        ok = ReadTreeIndex(tree, vcn, page) &&
             CollectNativeTreeNode(tree, page, NTFS_NATIVE_INDEX_BYTES, node->depth + 1, vcn + 1);
         free(page);
         if (!ok)
@@ -6006,11 +6050,8 @@ static int PrepareRetainedIndex(struct NativeTree *tree, struct NTFSNativeIndexR
         !CheckAllocationRuns(image, bitmap, &tree->retired) ||
         AllocationBits(image, bitmap, lcn, 1, 1) != 1 ||
         !ChangeAllocationTail(image, bitmap, bitmap_ref, &tree->retired, 1, 0, bitmaps) ||
-        !NTFSLogImageRead(image, lcn * NTFS_NATIVE_INDEX_BYTES, change->before, sizeof(change->before)) ||
-        NTFSDecodeRecord(change->before, sizeof(change->before), "INDX") != NTFS_RECORD_OK)
+        !ReadTreeIndex(tree, 0, change->before))
         goto done;
-    if (tree->retained->data)
-        memcpy(change->before, tree->retained->data, tree->retained->bytes);
     if (NTFSGet32(change->before + 4) != (40u | 9u << 16) ||
         !NTFSGet16(change->before + 40) || NTFSGet16(change->before + 40) == UINT16_MAX ||
         NTFSGet64(change->before + 16) || !NTFSLogValidateIndex(change->before, sizeof(change->before)))
@@ -6267,6 +6308,181 @@ static enum NTFSNativeRename RewriteNativeTree(const struct NTFSLogImage *image,
     result = NTFS_NATIVE_RENAME_COMPLETE;
 done:
     FreeNativeTree(tree);
+    return result;
+}
+
+static int OpenDeleteIndex(const struct NativeTree *tree, unsigned block, struct NTFSNativeIndexEdit *change)
+{
+    unsigned used;
+
+    if (!block || !ReadTreeIndex(tree, block - 1, change->before) ||
+        NTFSGet32(change->before + 4) != (40u | 9u << 16) ||
+        !NTFSGet16(change->before + 40) || NTFSGet16(change->before + 40) == UINT16_MAX ||
+        !NTFSLogValidateIndex(change->before, sizeof(change->before)))
+        return 0;
+    used = NTFSGet32(change->before + 28);
+    if (used > NTFS_NATIVE_INDEX_PREFIX - 24)
+        return 0;
+    change->bytes = 24 + used;
+    change->reference = tree->reference;
+    change->vcn = block - 1;
+    change->physical = IndexCluster(&tree->retired, change->vcn) * NTFS_NATIVE_INDEX_BYTES;
+    change->bitmap_first = 1;
+    memcpy(change->after, change->before, sizeof(change->after));
+    return 1;
+}
+
+static int ReplaceSeparatorKey(uint8_t *parent, uint8_t *index, int allocated, uint8_t *old, const uint8_t *source)
+{
+    uint8_t entry[24 + ((FILE_NAME_BYTES + 2 * 255 + 7) & ~7u)];
+    unsigned old_bytes = NTFSGet16(old + 8), bytes = NTFSGet16(source + 8), used;
+
+    if (!(NTFSGet16(old + 12) & 1) || bytes > sizeof(entry) - 8)
+        return 0;
+    if (allocated) {
+        used = NTFSGet32(index + 28);
+        if (24 + used - old_bytes + bytes + 8 > NTFS_NATIVE_INDEX_PREFIX)
+            return 0;
+    } else if (NTFSGet32(parent + 24) - old_bytes + bytes + 8 > FILE_RECORD_BYTES) {
+        return 0;
+    }
+
+    memcpy(entry, source, bytes);
+    memcpy(entry + bytes, old + old_bytes - 8, 8);
+    NTFSPut16(entry + 8, bytes + 8);
+    NTFSPut16(entry + 12, 1);
+    if (!PatchDirectoryEntry(parent, index, allocated, old, NULL, 0) ||
+        !PatchDirectoryEntry(parent, index, allocated, old, entry, bytes + 8))
+        return -1;
+    return 1;
+}
+
+static int DescribeSeparatorDeletion(struct NativeTree *tree, struct NTFSNativeIndexReplacement *staged,
+                                      unsigned removed, unsigned promoted)
+{
+    const struct NativeTreeKey *from = &tree->locations[removed];
+    unsigned previous = tree->locations[promoted].old_ordinal, i;
+
+    for (i = 0; i < tree->count; ++i) {
+        struct NativeTreeKey *key = &tree->locations[i];
+        const struct NativeTreeKey *location = i == promoted ? from : key;
+
+        if (key->old_ordinal == UINT32_MAX)
+            continue;
+        key->ordinal = i == removed ? UINT32_MAX :
+            location->old_ordinal - (location->old_ordinal > previous);
+        key->vcn = i == removed || !location->old_block ? UINT32_MAX : location->old_block - 1;
+    }
+    return DescribeTreePositions(tree, staged);
+}
+
+/* Removing a separator need only promote its neighbour. Keep both
+ * blocks at their current locations when the volume has no spare run. */
+static enum NTFSNativeRename DeleteNativeSeparator(const struct NTFSLogImage *image, uint8_t *parent, const uint8_t *name,
+                                                      unsigned bytes, uint64_t reference,
+                                                      struct NTFSNativeIndexReplacement **replacement,
+                                                      const struct NTFSNativeIndexPreimage *retained)
+{
+    struct NativeTree *tree = calloc(1, sizeof(*tree));
+    struct NTFSNativeIndexEdit *branch = malloc(sizeof(*branch)), *leaf = malloc(sizeof(*leaf));
+    struct NTFSNativeIndexReplacement *staged;
+    uint8_t *index, *key;
+    unsigned slot, block, side, choice;
+    enum NTFSNativeRename result = NTFS_NATIVE_RENAME_UNSUPPORTED;
+
+    if (!tree || !branch || !leaf || image->geometry.cluster_bytes != NTFS_NATIVE_INDEX_BYTES ||
+        (retained && ((retained->data && (retained->bytes < 24 || retained->bytes > NTFS_NATIVE_INDEX_PREFIX)) ||
+                      (retained->second && (retained->second_bytes < 24 ||
+                                            retained->second_bytes > NTFS_NATIVE_INDEX_PREFIX)))))
+        goto done;
+    tree->image = image;
+    tree->reference = NTFSGet64(name);
+    tree->retained = retained;
+    if (!LoadNativeTree(tree, parent, 0, 0))
+        goto done;
+    for (slot = 0; slot < tree->count; ++slot) {
+        const uint8_t *entry = tree->keys + tree->locations[slot].offset;
+        if (NTFSGet64(entry) == reference && NTFSGet16(entry + 10) == bytes &&
+            !memcmp(entry + 16 + 64, name + 64, bytes - 64))
+            break;
+    }
+    if (slot == tree->count || tree->locations[slot].old_ordinal == UINT32_MAX)
+        goto done;
+    block = tree->locations[slot].old_block;
+    if (block) {
+        if (!OpenDeleteIndex(tree, block, branch) || !branch->after[INDEX_NODE_FLAGS])
+            goto done;
+        index = branch->after;
+        key = FindAllocatedKey(branch, name, bytes, reference, 1);
+    } else {
+        index = tree->index;
+        key = FindDirectoryKey(index, name, bytes, reference, 1);
+    }
+    if (!key)
+        goto done;
+    for (side = 0; side < 2; ++side) {
+        const struct NativeTreeKey *location;
+        const uint8_t *entry;
+        uint8_t *found;
+        int patched;
+
+        if (side ? slot + 1 == tree->count : !slot)
+            continue;
+        choice = side ? slot + 1 : slot - 1;
+        location = &tree->locations[choice];
+        entry = tree->keys + location->offset;
+        if (location->old_ordinal == UINT32_MAX || location->old_block == block ||
+            !OpenDeleteIndex(tree, location->old_block, leaf) || leaf->after[INDEX_NODE_FLAGS])
+            continue;
+        /* Either edited block may precede the other in the log.
+         * At least one must fit in an early-page backup. */
+        if (block && leaf->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX &&
+            (branch->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX ||
+             24 + NTFSGet32(branch->after + 28) - NTFSGet16(key - 8) +
+                NTFSGet16(entry + 8) + 8 > NTFS_NATIVE_EARLY_INDEX_PREFIX))
+            continue;
+        found = FindAllocatedKey(leaf, entry + 16, NTFSGet16(entry + 10), NTFSGet64(entry), 0);
+        if (!found || !PatchDirectoryEntry(NULL, leaf->after, 1, found - 16, NULL, 0))
+            goto done;
+        patched = ReplaceSeparatorKey(parent, index, block != 0, key - 16, entry);
+        if (patched < 0)
+            goto done;
+        if (patched)
+            break;
+    }
+    if (side == 2)
+        goto done;
+    if (block) {
+        unsigned used = 24 + NTFSGet32(branch->after + 28);
+
+        if (used > branch->bytes)
+            branch->bytes = used;
+    }
+    staged = calloc(1, sizeof(*staged));
+    if (!staged)
+        goto done;
+    *replacement = staged;
+    staged->old_pivot = staged->pivot_ordinal = UINT32_MAX;
+    if ((!retained || !retained->data) && !DescribeSeparatorDeletion(tree, staged, slot, choice))
+        goto done;
+    if (block && leaf->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX) {
+        staged->in_place = branch;
+        staged->second_in_place = leaf;
+        branch = leaf = NULL;
+    } else {
+        staged->in_place = leaf;
+        leaf = NULL;
+        if (block) {
+            staged->second_in_place = branch;
+            branch = NULL;
+        }
+    }
+    result = NTFS_NATIVE_RENAME_COMPLETE;
+done:
+    free(branch);
+    free(leaf);
+    if (tree)
+        FreeNativeTree(tree);
     return result;
 }
 

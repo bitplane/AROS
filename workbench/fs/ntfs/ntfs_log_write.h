@@ -28,6 +28,7 @@ static inline unsigned NTFSNativeLogTail(unsigned major, unsigned copy)
 #define NTFS_NATIVE_RECORDS 3u
 #define NTFS_NATIVE_INDEX_BYTES 4096u
 #define NTFS_NATIVE_INDEX_PREFIX 1536u
+#define NTFS_NATIVE_EARLY_INDEX_PREFIX 1344u
 #define NTFS_NATIVE_INDEX_MAX_BLOCKS 512u
 #define NTFS_NATIVE_INDEX_BITMAPS 2u
 
@@ -90,14 +91,14 @@ struct NTFSNativeIndexPositions {
 };
 
 struct NTFSNativeIndexPreimage {
-    const uint8_t *data;
-    unsigned bytes;
+    const uint8_t *data, *second;
+    unsigned bytes, second_bytes;
 };
 
 struct NTFSNativeIndexReplacement {
     struct NTFSNativeAllocation allocation;
     struct NTFSNativeIndexPositions *positions;
-    struct NTFSNativeIndexEdit *in_place;
+    struct NTFSNativeIndexEdit *in_place, *second_in_place;
     unsigned replaced;
     unsigned pivot_ordinal;
     unsigned old_pivot;
@@ -196,6 +197,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *, st
 enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *, uint64_t, uint16_t, int64_t *,
                                        unsigned *, unsigned *, struct NTFSNativeIndexPositions **);
 unsigned NTFSLogImageDeleteRecordCount(const uint8_t *);
+int NTFSLogImageLoadDeleteParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *);
 int NTFSLogImageCompactAfterDelete(struct NTFSNativeFileEdit *, const struct NTFSNativeIndexEdit *);
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                              uint64_t, struct NTFSNativeBitmaps *, int, struct NTFSNativeIndexEdit *,
