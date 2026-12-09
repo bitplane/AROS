@@ -4667,6 +4667,35 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
     return NTFS_NATIVE_DELETE_COMPLETE;
 }
 
+/* Repack the tree when a deletion empties a leaf. With a single
+ * allocated leaf, also check whether the remaining keys fit in FILE. */
+int NTFSLogImageCompactAfterDelete(struct NTFSNativeFileEdit *edit, const struct NTFSNativeIndexEdit *leaf)
+{
+    uint8_t *parent = edit->after[1], *index, *root, *allocation, *bitmap;
+    unsigned end = NTFSGet32(leaf->after + 28), first = NTFSGet32(leaf->after + 24);
+    unsigned used = NTFSGet32(parent + 24), bytes, length;
+
+    if (end > NTFS_NATIVE_INDEX_PREFIX - 24 || first > end || end - first < 16)
+        return 0;
+    if (end - first == 16)
+        return 1;
+    if (leaf->vcn ||
+        !(index = DirectoryIndexRoot(parent, leaf->reference, 1)) ||
+        !(root = DirectoryRootValue(index, NTFSGet32(index + 4), &bytes)) ||
+        root[28] != 1 || NTFSGet32(root + 20) != 40)
+        return 0;
+
+    allocation = index + NTFSGet32(index + 4);
+    length = AttributeSize(allocation, parent + used - allocation);
+    if (length < 64 || NTFSGet32(allocation) != ATTRIBUTE_INDEX_ALLOCATION ||
+        !allocation[8] || NTFSGet64(allocation + 48) != NTFS_NATIVE_INDEX_BYTES)
+        return 0;
+    bitmap = allocation + length;
+    length = AttributeSize(bitmap, parent + used - bitmap);
+    return length && NTFSGet32(bitmap) == ATTRIBUTE_BITMAP &&
+        80 + (end - first - 16) <= FILE_RECORD_BYTES - (used - (bitmap + length - index));
+}
+
 static enum NTFSNativeRename CheckNativeMove(const struct NTFSLogImage *image, const struct NTFSNativeFileEdit *edit,
                                             uint64_t id, uint64_t from, uint64_t target)
 {

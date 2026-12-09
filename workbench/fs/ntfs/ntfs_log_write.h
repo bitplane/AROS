@@ -196,6 +196,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *, st
 enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *, uint64_t, uint16_t, int64_t *,
                                        unsigned *, unsigned *, struct NTFSNativeIndexPositions **);
 unsigned NTFSLogImageDeleteRecordCount(const uint8_t *);
+int NTFSLogImageCompactAfterDelete(struct NTFSNativeFileEdit *, const struct NTFSNativeIndexEdit *);
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                              uint64_t, struct NTFSNativeBitmaps *, int, struct NTFSNativeIndexEdit *,
                                              struct NTFSNativeIndexReplacement **, const uint8_t *,

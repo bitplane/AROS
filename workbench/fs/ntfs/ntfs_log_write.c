@@ -1599,17 +1599,36 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
     }
     if (index && count != 2)
         goto done;
-    if (index)
-        count = 1;
     home = malloc(count * NTFS_NATIVE_FILE_BYTES);
     if (!home)
         goto done;
     result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, index, &rewrite, NULL, NULL);
+    if (result == NTFS_NATIVE_DELETE_COMPLETE && index && NTFSLogImageCompactAfterDelete(edit, index)) {
+        /* The planner rebuilds the FILE images and bitmap edits each time.
+         * Keep the usual leaf deletion if repacking cannot save space. */
+        result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, NULL, &rewrite, NULL, NULL);
+        if (result == NTFS_NATIVE_DELETE_COMPLETE && rewrite && !rewrite->in_place &&
+            rewrite->allocation.clusters < rewrite->replaced) {
+            free(index);
+            index = NULL;
+        } else {
+            if (rewrite) {
+                free(rewrite->in_place);
+                free(rewrite->positions);
+                free(rewrite);
+                rewrite = NULL;
+            }
+            memcpy(index->after, index->before, sizeof(index->after));
+            result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, index, NULL, NULL, NULL);
+        }
+    }
+    if (index)
+        count = 1;
     if (result == NTFS_NATIVE_DELETE_COMPLETE) {
         if (rewrite && rewrite->in_place) {
             index = rewrite->in_place;
             rewrite->in_place = NULL;
-        } else if (rewrite) {
+        } else if (rewrite && rewrite->allocation.clusters) {
             allocation.plan = &rewrite->allocation;
             allocation.data = rewrite->blocks;
         }
