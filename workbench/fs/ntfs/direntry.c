@@ -495,11 +495,32 @@ static LONG TrackListedName(struct DirHandle *dir, const struct DirEntry *entry,
     return 0;
 }
 
+/* Only the compact native indexes can change enumeration order.
+ * Avoid a bitmap sized to the whole MFT for these small listings. */
+static BOOL TracksNativeIndexOrder(const struct DirHandle *dir)
+{
+    const struct FSData *volume = dir->ioh.data;
+    UQUAD i;
+
+    if (!volume->native_logging || !volume->overwrite)
+        return FALSE;
+    if (!dir->ioh.bitmap || dir->listing_reordered)
+        return TRUE;
+    if (!dir->ioh.bitmap_len || dir->ioh.bitmap_len > 8 ||
+        (dir->ioh.bitmap[0] != 1 && dir->ioh.bitmap[0] != 3))
+        return FALSE;
+    for (i = 1; i < dir->ioh.bitmap_len; ++i)
+        if (dir->ioh.bitmap[i])
+            return FALSE;
+    return TRUE;
+}
+
 LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
 {
     LONG err;
 
     struct FSData *volume = dh->ioh.data;
+    BOOL track_native = skipsys && TracksNativeIndexOrder(dh);
 
     D(bug("[NTFS] %s: looking for next entry after #%ld\n", __func__, dh->cur_no));
 
@@ -560,10 +581,20 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
 
         D(bug("[NTFS] %s: returning entry #%u\n", __func__, dh->cur_no));
 
-        if (skipsys && dh->listed_records) {
+        if (track_native || (skipsys && dh->listed_records)) {
             BOOL seen;
 
-            err = TrackListedName(dh, de, &seen);
+            if (track_native) {
+                struct ListedName name = {
+                    .reference = de->entry->mftrec_no | ((UQUAD)de->entry->indexed_sequence << 48)
+                };
+
+                if (NTFSGet16(de->entry->buf + 18) > 1 && !GetIndexNameInstance(dh, de, &name.instance))
+                    return 0;
+                err = RememberListedName(dh, name, &seen);
+            } else {
+                err = TrackListedName(dh, de, &seen);
+            }
             if (err)
                 return err;
             if (dh->listing_reordered && seen)

@@ -3662,6 +3662,55 @@ static void RestartIndexListing(struct DirHandle *dir, UQUAD parent)
     dir->listing_reordered = TRUE;
 }
 
+/* DOS lists a separator before both children. Map the two possible
+ * separator positions to sorted ordinals around the namespace edit. */
+static void PublishNativeRepackedIndex(struct FSData *volume, struct GlobalLock *edited, ULONG ordinal,
+                                        ULONG old_pivot, ULONG new_pivot)
+{
+    UQUAD parent = edited->dir_cluster;
+    BOOL deleting = ordinal == ~(ULONG)0;
+    ULONG insertion = new_pivot == ~(ULONG)0 ? ordinal :
+        ordinal == 0 ? new_pivot : ordinal <= new_pivot ? ordinal - 1 : ordinal;
+    struct GlobalLock *global_lock;
+    struct MinNode *node;
+
+    ForeachNode(&volume->info->root_lock.locks, node)
+        RestartIndexListing(LOCKFROMNODE(node)->dir, parent);
+    ForeachNode(&volume->info->locks, global_lock) {
+        BOOL sibling = global_lock->dir_cluster == parent && global_lock->dir_entry != ~(ULONG)0;
+
+        if (global_lock == edited) {
+            global_lock->dir_entry = ordinal;
+        } else if (sibling) {
+            ULONG old = global_lock->dir_entry;
+            ULONG position = old;
+
+            if (old_pivot != ~(ULONG)0) {
+                position = old == 0 ? old_pivot : old - (old <= old_pivot);
+                position -= position > old_pivot;
+            }
+            if (!deleting)
+                position += position >= insertion;
+            if (new_pivot != ~(ULONG)0)
+                position = position == new_pivot ? 0 : position + (position < new_pivot);
+            global_lock->dir_entry = position;
+        }
+        ForeachNode(&global_lock->locks, node) {
+            struct ExtFileLock *peer = LOCKFROMNODE(node);
+
+            if ((sibling || global_lock == edited) && peer->entry) {
+                ULONG position = global_lock->dir_entry;
+
+                peer->entry->no = position;
+                if (peer->entry->entry && position != ~(ULONG)0)
+                    peer->entry->entry->index_vcn = new_pivot == ~(ULONG)0 ? 0 :
+                        position == 0 ? ~(UQUAD)0 : position <= new_pivot ? 0 : 1;
+            }
+            RestartIndexListing(peer->dir, parent);
+        }
+    }
+}
+
 static const struct IndexLocation *RepackedLocation(const struct DirectoryGrowth *growth,
                                                     const struct GlobalLock *lock)
 {
@@ -4948,7 +4997,7 @@ LONG CreateNativeEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     struct ExtFileLock *created;
     UBYTE filename[NTFS_MAX_UTF8_NAME + 1], encoded[2 * NTFS_MAX_NAME_UNITS];
     UQUAD parent = MFT_REC_ROOT, reference;
-    unsigned ordinal, units;
+    unsigned ordinal, units, pivot_ordinal;
     BOOL promoted;
     LONG err;
 
@@ -4974,10 +5023,13 @@ LONG CreateNativeEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     memcpy(filename, name, length);
     filename[length] = 0;
     err = CreateNativeFileRecord(volume, reference, encoded, units, (const char *)filename,
-                                 is_directory, &created, &ordinal, &promoted);
+                                 is_directory, &created, &ordinal, &promoted, &pivot_ordinal);
     if (err)
         return err;
-    PublishIndexEdit(volume, created->gl->dir_cluster, created->gl, ordinal, TRUE, promoted);
+    if (pivot_ordinal != UINT32_MAX)
+        PublishNativeRepackedIndex(volume, created->gl, ordinal, UINT32_MAX, pivot_ordinal);
+    else
+        PublishIndexEdit(volume, created->gl->dir_cluster, created->gl, ordinal, TRUE, promoted);
     created->can_overwrite = !is_directory;
     NotifyNameChanged(volume, created->entry->entry->mftrec_no, parent);
     *result = created;
@@ -4988,15 +5040,19 @@ LONG DeleteNativeEntry(struct ExtFileLock *lock)
 {
     struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;
     LONG err;
+    unsigned old_pivot, new_pivot;
 
     if (!entry || entry->mftrec_no < MFT_FIRST_USER_RECORD ||
         (lock->gl->attr & ATTR_SYSTEM) || (lock->gl->protection & FIBF_DELETE))
         return ERROR_DELETE_PROTECTED;
     if (lock->fl_Access != EXCLUSIVE_LOCK)
         return ERROR_OBJECT_IN_USE;
-    err = DeleteNativeFileRecord(entry);
+    err = DeleteNativeFileRecord(entry, &old_pivot, &new_pivot);
     if (!err) {
-        PublishIndexEdit(lock->data, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE, FALSE);
+        if (old_pivot != UINT32_MAX)
+            PublishNativeRepackedIndex(lock->data, lock->gl, UINT32_MAX, old_pivot, new_pivot);
+        else
+            PublishIndexEdit(lock->data, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE, FALSE);
         NotifyEntryRemoved(lock);
     }
     return err;
@@ -5066,7 +5122,7 @@ LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, c
     ULONG units, visible;
     UQUAD old_parent, parent;
     UWORD parent_sequence = 0;
-    unsigned ordinal;
+    unsigned ordinal, old_pivot, new_pivot;
     BOOL changed, directory = (lock->gl->attr & ATTR_DIRECTORY) != 0;
     LONG err;
 
@@ -5094,13 +5150,19 @@ LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, c
         if (!parent_sequence)
             return ERROR_DEVICE_NOT_MOUNTED;
     }
-    err = RenameNativeFileRecord(entry, parent | ((UQUAD)parent_sequence << 48), encoded, units, &ordinal, &changed);
+    err = RenameNativeFileRecord(entry, parent | ((UQUAD)parent_sequence << 48), encoded, units, &ordinal, &changed, &old_pivot, &new_pivot);
     if (err || !changed)
         return err;
 
-    PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE, FALSE);
+    if (old_pivot != UINT32_MAX) {
+        PublishNativeRepackedIndex(volume, lock->gl, old_parent == parent ? ordinal : UINT32_MAX,
+                                   old_pivot, new_pivot);
+    } else {
+        PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE, FALSE);
+    }
     lock->gl->dir_cluster = parent * volume->mft_size;
-    PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, ordinal, TRUE, FALSE);
+    if (old_pivot == UINT32_MAX || old_parent != parent)
+        PublishIndexEdit(volume, lock->gl->dir_cluster, lock->gl, ordinal, TRUE, FALSE);
     lock->entry->cluster = lock->gl->dir_cluster;
     lock->entry->no = ordinal;
     visible = NTFSNamePrefix(volume, (const char *)name, length, sizeof(lock->gl->name) - 1);

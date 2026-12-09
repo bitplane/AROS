@@ -1337,8 +1337,8 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
     NTFSPut16(scratch + NTFSGet16(scratch + 4), old_tag);
     if (NTFSEncodeRecord(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE, "RSTR") != NTFS_RECORD_OK ||
         !NTFSLogImageNativePlacement(image) ||
-        (allocation && !WriteAllocationData(image, allocation)) ||
-        (repaired.page && !PublishClosedRestartPair(image, &repaired)) || !PublishLogSectors(image, header) ||
+        (repaired.page && !PublishClosedRestartPair(image, &repaired)) ||
+        (allocation && !WriteAllocationData(image, allocation)) || !PublishLogSectors(image, header) ||
         !NTFSLogImageWriteLog(image, scratch + NTFS_WRITE_LOG_PAGE, page, writer.count, previous, preceding, 0))
         goto done;
 
@@ -1447,11 +1447,14 @@ done:
 
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
                                        uint64_t parent, const uint8_t *text, unsigned units, unsigned *ordinal,
-                                       uint64_t *vcn)
+                                       uint64_t *vcn, unsigned *old_pivot, unsigned *new_pivot, int64_t *cluster_delta)
 {
     struct NTFSLogImage *image = NULL;
     struct NTFSNativeFileEdit *edit = NULL;
     struct NTFSNativeIndexEdit *source = NULL, *destination = NULL;
+    struct NTFSNativeIndexReplacement *rewrite = NULL;
+    struct NTFSNativeBitmaps bitmaps = {0};
+    struct AllocationWrite allocation = {0};
     struct NTFSNativeName target = { .text = text, .units = units };
     uint8_t *home = NULL;
     unsigned count;
@@ -1470,37 +1473,59 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
         result = NTFS_NATIVE_RENAME_STALE;
         goto done;
     }
-    result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, NULL, NULL);
+    result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, NULL, NULL, NULL, NULL, NULL);
     if (result == NTFS_NATIVE_RENAME_UNSUPPORTED) {
-        if (!NTFSLogImageLoadRenameLeaves(image, edit, &target, &source, &destination) ||
-            (!source && !destination))
-            goto done;
-        result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, source, destination);
+        if (NTFSLogImageLoadRenameLeaves(image, edit, &target, &source, &destination) &&
+            (source || destination))
+            result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, source, destination,
+                                            NULL, NULL, NULL);
+        if (result == NTFS_NATIVE_RENAME_UNSUPPORTED)
+            result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, NULL, NULL,
+                                            &bitmaps, &rewrite, NULL);
     }
     if (result == NTFS_NATIVE_RENAME_COMPLETE) {
         struct NTFSNativeIndexEdit *first = source ? source : destination;
         struct NTFSNativeIndexEdit *second = source && source != destination ? destination : NULL;
 
-        if (!CommitResidentRecords(image, edit->changes, count, home, NULL, NULL, first, second))
+        if (rewrite) {
+            first = second = NULL;
+            allocation.plan = &rewrite->allocation;
+            allocation.data = rewrite->blocks;
+        }
+        if (!CommitResidentRecords(image, edit->changes, count, home, &bitmaps,
+                                   rewrite ? &allocation : NULL, first, second)) {
             result = NTFS_NATIVE_RENAME_UNSUPPORTED;
-        else if (vcn)
-            *vcn = destination ? destination->vcn : UINT64_MAX;
+        } else {
+            if (vcn)
+                *vcn = rewrite ? (count == 2 ? rewrite->vcn : UINT64_MAX) :
+                    destination ? destination->vcn : UINT64_MAX;
+            if (old_pivot)
+                *old_pivot = rewrite ? rewrite->old_pivot : UINT32_MAX;
+            if (new_pivot)
+                *new_pivot = rewrite ? rewrite->pivot_ordinal : UINT32_MAX;
+            if (cluster_delta)
+                *cluster_delta = rewrite ? (int64_t)rewrite->allocation.clusters - rewrite->replaced : 0;
+        }
     }
 done:
     if (destination != source)
         free(destination);
     free(source);
+    free(rewrite);
     free(home);
     free(edit);
     NTFSCloseLogImage(image);
     return result;
 }
 
-enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence, uint64_t *released)
+enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence, uint64_t *released,
+                                       unsigned *old_pivot, unsigned *new_pivot)
 {
     struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
     struct NTFSNativeFileEdit *edit = NULL;
     struct NTFSNativeIndexEdit *index = NULL;
+    struct NTFSNativeIndexReplacement *rewrite = NULL;
+    struct AllocationWrite allocation = {0};
     uint8_t *home = NULL;
     struct NTFSNativeBitmaps bitmaps = { .count = 1 };
     unsigned count;
@@ -1516,26 +1541,49 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
         goto done;
     }
     count = NTFSLogImageDeleteRecordCount(edit->before[0]);
-    if (!count || !NTFSLogImageLoadParentLeaf(image, edit, &index, NULL, 0) || (index && count != 2))
+    if (!count)
+        goto done;
+    if (!NTFSLogImageLoadParentLeaf(image, edit, &index, NULL, 0)) {
+        if (count != 2)
+            goto done;
+        free(index);
+        index = NULL;
+    }
+    if (index && count != 2)
         goto done;
     if (index)
         count = 1;
     home = malloc(count * NTFS_NATIVE_FILE_BYTES);
     if (!home)
         goto done;
-    result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, index);
+    result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, index, &rewrite, NULL);
+    if (rewrite) {
+        allocation.plan = &rewrite->allocation;
+        allocation.data = rewrite->blocks;
+    }
     if (result == NTFS_NATIVE_DELETE_COMPLETE) {
-        if (!CommitResidentRecords(image, edit->changes, count, home, &bitmaps, NULL, index, NULL))
+        if (!CommitResidentRecords(image, edit->changes, count, home, &bitmaps,
+                                   rewrite ? &allocation : NULL, index, NULL)) {
             result = NTFS_NATIVE_DELETE_UNSUPPORTED;
-        else if (released) {
-            unsigned i;
+        } else {
+            if (released) {
+                unsigned i;
 
-            *released = 0;
-            for (i = 1; i < bitmaps.count; ++i)
-                *released += bitmaps.maps[i].count;
+                *released = 0;
+                for (i = 1; i < bitmaps.count; ++i)
+                    if (!bitmaps.maps[i].allocate)
+                        *released += bitmaps.maps[i].count;
+                if (rewrite)
+                    *released -= rewrite->allocation.clusters;
+            }
+            if (old_pivot)
+                *old_pivot = rewrite ? rewrite->old_pivot : UINT32_MAX;
+            if (new_pivot)
+                *new_pivot = rewrite ? rewrite->pivot_ordinal : UINT32_MAX;
         }
     }
 done:
+    free(rewrite);
     free(index);
     free(home);
     free(edit);
@@ -1544,12 +1592,13 @@ done:
 }
 
 enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *io, const struct NTFSNativeNewFile *file,
-                                      NTFSReserveCreated reserve, void *context, uint8_t *committed, unsigned *index_clusters)
+                                      NTFSReserveCreated reserve, void *context, uint8_t *committed, unsigned *index_clusters,
+                                      unsigned *pivot_ordinal)
 {
     struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
     struct NTFSNativeFileEdit *edit = NULL;
     struct NTFSNativeIndexEdit *index = NULL;
-    struct NTFSNativeIndexPromotion *promotion = NULL;
+    struct NTFSNativeIndexReplacement *promotion = NULL;
     struct NTFSNativeBitmaps bitmaps = { .count = 1 };
     struct NTFSNativeNewFile request = *file;
     struct AllocationWrite allocation = {0};
@@ -1573,22 +1622,38 @@ enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *io, const stru
             goto done;
         result = NTFSLogImagePlanIndexCreate(image, edit, id, &request, &bitmaps.maps[0], &ordinal, index, NULL, 0);
         count = 1;
+        if (result == NTFS_NATIVE_CREATE_UNSUPPORTED || result == NTFS_NATIVE_CREATE_NO_SPACE) {
+            enum NTFSNativeCreate split = NTFSLogImagePlanSplitCreate(image, edit, id, &request, &bitmaps,
+                                                                      &ordinal, &promotion, NULL);
+
+            if (split != NTFS_NATIVE_CREATE_UNSUPPORTED)
+                result = split;
+            if (split == NTFS_NATIVE_CREATE_COMPLETE) {
+                free(index);
+                index = NULL;
+                count = 2;
+            }
+        }
     }
     if (result != NTFS_NATIVE_CREATE_COMPLETE)
         goto done;
-    if (reserve && !reserve(context, id, ordinal, index ? index->vcn : promotion ? 0 : UINT64_MAX, edit->after[0])) {
+    if (reserve && !reserve(context, id, ordinal, index ? index->vcn : promotion ? promotion->vcn : UINT64_MAX, edit->after[0])) {
         result = NTFS_NATIVE_CREATE_CANCELLED;
         goto done;
     }
     if (promotion) {
         allocation.plan = &promotion->allocation;
-        allocation.data = promotion->block;
+        allocation.data = promotion->blocks;
     }
     if (!CommitResidentRecords(image, edit->changes, count, committed, &bitmaps,
                                promotion ? &allocation : NULL, index, NULL))
         result = NTFS_NATIVE_CREATE_UNSUPPORTED;
-    else if (index_clusters)
-        *index_clusters = promotion ? promotion->allocation.clusters : 0;
+    else {
+        if (index_clusters)
+            *index_clusters = promotion ? promotion->allocation.clusters - promotion->replaced : 0;
+        if (pivot_ordinal)
+            *pivot_ordinal = promotion ? promotion->pivot_ordinal : UINT32_MAX;
+    }
 done:
     free(promotion);
     free(index);
@@ -1942,7 +2007,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
     struct NTFSLogUpdate update;
     struct NTFSResidentWrite change;
     struct NTFSNativeFileEdit *edit = NULL;
-    struct NTFSNativeIndexPromotion *promotion = NULL;
+    struct NTFSNativeIndexReplacement *promotion = NULL;
     const uint8_t *saved_parent = NULL;
     const struct NTFSResidentWrite *changes = &change;
     unsigned next, operation, count = 1, ok = 0;
@@ -2028,13 +2093,13 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                 if (raw_parent &&
                     NTFSDecodeRecord(edit->before[i], NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
                     goto done;
-                if (creating && raw_parent) {
-                    /* Create writes at most two FILE records. Use the spare
-                     * slot to verify any new extent in the parent's redo. */
-                    memcpy(edit->after[2], update.redo_data, NTFS_NATIVE_FILE_BYTES);
-                    if (NTFSDecodeRecord(edit->after[2], NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
+                if (i == 1 && raw_parent && ((creating || deleting) ? expected == 2 : rename)) {
+                    /* Reuse the restart buffer until transaction verification
+                     * finishes. A redo may name staged index blocks. */
+                    memcpy(work->clean, update.redo_data, NTFS_NATIVE_FILE_BYTES);
+                    if (NTFSDecodeRecord(work->clean, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
                         goto done;
-                    saved_parent = edit->after[2];
+                    saved_parent = work->clean;
                 }
                 continue;
             }
@@ -2088,16 +2153,26 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         }
         if (creating) {
             work->bitmaps.count = 1;
-            if (!work->index &&
-                NTFSLogImagePlanCreate(image, edit, id, &created, &work->bitmaps, &ordinal,
-                                       saved_parent ? &promotion : NULL, saved_parent) != NTFS_NATIVE_CREATE_COMPLETE)
-                goto done;
+            if (!work->index) {
+                enum NTFSNativeCreate result = NTFSLogImagePlanCreate(image, edit, id, &created, &work->bitmaps, &ordinal,
+                                                                     saved_parent ? &promotion : NULL, saved_parent);
+
+                /* A parent with allocation cannot enter resident
+                 * promotion. Its redo can describe a two-leaf split. */
+                if (result == NTFS_NATIVE_CREATE_UNSUPPORTED && saved_parent && !promotion)
+                    result = NTFSLogImagePlanSplitCreate(image, edit, id, &created, &work->bitmaps,
+                                                         &ordinal, &promotion, saved_parent);
+                if (result != NTFS_NATIVE_CREATE_COMPLETE)
+                    goto done;
+            }
         } else if (deleting) {
-            if (NTFSLogImagePlanDelete(image, edit, id, &work->bitmaps, 1, work->index) != NTFS_NATIVE_DELETE_COMPLETE)
+            if (NTFSLogImagePlanDelete(image, edit, id, &work->bitmaps, 1, work->index,
+                                       saved_parent ? &promotion : NULL, saved_parent) != NTFS_NATIVE_DELETE_COMPLETE)
                 goto done;
         } else if (rename) {
-            if (NTFSLogImagePlanRename(image, edit, id, &target, &planned, &ordinal, from, to) != NTFS_NATIVE_RENAME_COMPLETE ||
-                planned != expected)
+            if (NTFSLogImagePlanRename(image, edit, id, &target, &planned, &ordinal, from, to,
+                                        &work->bitmaps, saved_parent && !work->index ? &promotion : NULL,
+                                        saved_parent) != NTFS_NATIVE_RENAME_COMPLETE || planned != expected)
                 goto done;
         } else if (NTFSLogImageAllocationEdit(edit->before[0], work->scratch)) {
             struct NTFSNativeAllocation plan;
