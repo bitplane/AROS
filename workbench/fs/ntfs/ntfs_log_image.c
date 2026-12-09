@@ -39,7 +39,7 @@
 #define NTFS_REFERENCE_RECORD 0xffffffffffffULL
 #define NTFS_RECORD_IN_USE 0x01u
 #define NTFS_RECORD_DIRECTORY 0x02u
-#define NTFS_FLAG_ALLOWED 0x0081u
+#define NTFS_FLAG_ALLOWED (NTFS_VOLUME_FLAG_WINDOWS | 0x0001u)
 #define CHECK_BUFFER_BYTES 32768u
 #define ATTRIBUTE_LIST_ENTRY_BYTES 26u
 #define ATTRIBUTE_LIST_MAX_BYTES (256u * 1024u)
@@ -1336,7 +1336,7 @@ static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buff
                 }
                 if (type == ATTRIBUTE_VOLUME_INFO) {
                     if (bytes < 12 || value[8] != 3 || value[9] != 1 ||
-                        (NTFSGet16(value + 10) & ~(scan ? 0x80u : NTFS_FLAG_ALLOWED)))
+                        (NTFSGet16(value + 10) & ~(scan ? NTFS_VOLUME_FLAG_WINDOWS : NTFS_FLAG_ALLOWED)))
                         return 0;
                     version = 1;
                 }
@@ -2294,7 +2294,7 @@ int NTFSLogImageCheckMount(const struct NTFSLogImage *image)
 
 int NTFSLogImageCheckWritableMount(const struct NTFSLogImage *image, const uint8_t *saved_root)
 {
-    return CheckMountVolume(image, 0, saved_root);
+    return CheckMountVolume(image, NTFS_VOLUME_FLAG_WINDOWS, saved_root);
 }
 
 int NTFSLogImageCheckRecovery(const struct NTFSLogImage *image)

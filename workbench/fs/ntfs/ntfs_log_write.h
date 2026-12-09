@@ -266,6 +266,7 @@ int NTFSLogImageDescribeResident(const struct NTFSLogImage *, struct NTFSResiden
                                  const uint8_t *, uint64_t);
 int NTFSLogImageResidentWrite(const struct NTFSLogImage *, struct NTFSResidentWrite *,
                              uint8_t *, uint64_t, unsigned, const uint8_t *, unsigned);
+int NTFSValidateCleanWriteLog(const struct NTFSLogSource *, const struct NTFSLogRestart *);
 int NTFSLogImageWriteLSN(const struct NTFSLogImage *, uint64_t *);
 int NTFSLogImageWriteLog(const struct NTFSLogImage *, const uint8_t *, uint8_t *, unsigned,
                          const uint8_t *, unsigned, unsigned, int);

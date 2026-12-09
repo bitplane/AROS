@@ -674,7 +674,7 @@ LONG OverwriteNativeExtents(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *data, UL
     return CheckWriteMedia(volume) ? ERROR_NOT_IMPLEMENTED : ERROR_DEVICE_NOT_MOUNTED;
 }
 
-BOOL CheckNativeLogClean(struct FSData *volume, const struct NTFSLogSource *source)
+BOOL CheckNativeLogClean(struct FSData *volume, const struct NTFSLogSource *source, BOOL windows_flags)
 {
     struct NativeWrite write;
     struct NTFSLogImage *image = NULL;
@@ -699,10 +699,12 @@ BOOL CheckNativeLogClean(struct FSData *volume, const struct NTFSLogSource *sour
     bytes = NTFSLogScratchBytes(header);
     if (!bytes || !(scratch = AllocVec(bytes, MEMF_ANY)))
         goto done;
-    if (source->size > NTFS_MOUNT_LOG_BYTES && !memcmp(header, "RSTR", 4)) {
+    if ((volume->native_logging || source->size > NTFS_MOUNT_LOG_BYTES) && !memcmp(header, "RSTR", 4)) {
         struct NTFSLogRestart restart;
 
-        clean = NTFSSelectLogRestart(source, header, scratch, bytes, &restart) == 1 && restart.clean;
+        clean = NTFSSelectLogRestart(source, header, scratch, bytes, &restart) == 1 && restart.clean &&
+            (!volume->native_logging || (!windows_flags && !restart.ntfs_client) ||
+             NTFSValidateCleanWriteLog(source, &restart));
     } else {
         clean = NTFSInspectLog(source, header, scratch, bytes) == NTFS_LOG_CLEAN;
     }

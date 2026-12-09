@@ -789,14 +789,23 @@ done:
     return ok;
 }
 
-static int IsClosedNativeRestart(const struct NTFSLogRestart *restart, uint64_t size)
+static int IsCleanNativeRestart(const struct NTFSLogRestart *restart, uint64_t size)
 {
-    return restart->clean && restart->client == UINT16_MAX &&
+    return restart->clean && (restart->client == UINT16_MAX ||
+        (restart->client == 0 && restart->ntfs_client && restart->client_count == 1 &&
+         restart->free_client == UINT16_MAX && restart->checkpoint <= restart->lsn &&
+         restart->oldest <= restart->lsn)) &&
         (restart->major == 1 || restart->major == 2) &&
         size >= NTFSNativeLogHome(restart->major) + 2 * NTFS_WRITE_LOG_PAGE &&
         restart->size == size && restart->system_page == NTFS_WRITE_LOG_PAGE &&
         restart->record_page == NTFS_WRITE_LOG_PAGE && restart->record_header == LOG_HEADER &&
         restart->page_data == LOG_DATA && restart->sequence_bits == 64 - LogOffsetBits(size);
+}
+
+int NTFSValidateCleanWriteLog(const struct NTFSLogSource *source, const struct NTFSLogRestart *restart)
+{
+    return source->size <= NTFS_NATIVE_LOG_BYTES && IsCleanNativeRestart(restart, source->size) &&
+        CheckLogBody(source, restart, restart->lsn, 0, 0);
 }
 
 static int KnownClosedLog(const struct NTFSNativeWriteState *state, const struct NTFSLogSource *source,
@@ -817,7 +826,7 @@ static int CleanWriteLogFloor(const struct NTFSLogSource *source, const uint8_t 
     if (NTFSSelectLogRestart(source, header, scratch, scratch_bytes, &restart) != 1 ||
         restart.size != source->size || restart.size % NTFS_WRITE_LOG_PAGE ||
         restart.system_page != NTFS_WRITE_LOG_PAGE || restart.record_page != NTFS_WRITE_LOG_PAGE ||
-        (durable && !IsClosedNativeRestart(&restart, source->size)))
+        (durable && !IsCleanNativeRestart(&restart, source->size)))
         return 0;
     if (!KnownClosedLog(state, source, restart.lsn, header) && !CheckLogBody(source, &restart, restart.lsn, 0, 0))
         return 0;
@@ -1137,6 +1146,19 @@ static int PrepareLogSector(uint8_t *sector, uint64_t prior, uint64_t empty, uns
     if (!area ||
         memcmp(sector + LOG_PREPARE_OFFSET, (const uint8_t [LOG_PREPARE_BYTES]){0}, LOG_PREPARE_BYTES))
         return 0;
+    /* Windows keeps its NTFS client registered after a clean dismount.
+     * Both copies drop that checkpoint before any log-record writes. */
+    if (NTFSGet16(sector + area + 12) != UINT16_MAX) {
+        uint8_t *client = sector + area + NTFSGet16(sector + area + 22);
+
+        if (NTFSGet16(sector + area + 8) != 1 || NTFSGet16(sector + area + 10) != UINT16_MAX ||
+            NTFSGet16(sector + area + 12) != 0)
+            return 0;
+        NTFSPut16(sector + area + 10, 0);
+        NTFSPut16(sector + area + 12, UINT16_MAX);
+        NTFSPut64(client, 0);
+        NTFSPut64(client + 8, 0);
+    }
     NTFSPut64(sector + area, empty);
     NTFSPut16(sector + area + 14, NTFSGet16(sector + area + 14) | LOG_CLEAN_DISMOUNT);
     NTFSPut32(sector + area + 32, 0);
@@ -1221,7 +1243,7 @@ static int MatchesPendingPeer(const uint8_t *closed, const uint8_t *peer, uint64
 }
 
 static int PlanClosedRestartPair(const struct NTFSLogSource *source, const uint8_t *primary, const uint8_t *secondary,
-                                 uint8_t *scratch, uint8_t *encoded, struct ClosedRestartPair *plan)
+                                 uint8_t *scratch, uint8_t *encoded, struct ClosedRestartPair *plan, int repair_only)
 {
     const uint8_t *pages[] = {primary, secondary};
     unsigned copy;
@@ -1234,13 +1256,21 @@ static int PlanClosedRestartPair(const struct NTFSLogSource *source, const uint8
 
         memcpy(scratch, closed, NTFS_WRITE_LOG_PAGE);
         if (NTFSDecodeLogRestart(scratch, NTFS_WRITE_LOG_PAGE, source->size, &restart) != 1 ||
-            !IsClosedNativeRestart(&restart, source->size) || !PreparationArea(closed) ||
+            !IsCleanNativeRestart(&restart, source->size) || !PreparationArea(closed) ||
             memcmp(closed + LOG_PREPARE_OFFSET, (const uint8_t [LOG_PREPARE_BYTES]){0}, LOG_PREPARE_BYTES))
             continue;
         pending = !MatchesRestartTags(closed, peer);
         if (pending && !MatchesPendingPeer(closed, peer, source->size, &restart, scratch, encoded))
             continue;
-        if (!CheckLogBody(source, &restart, restart.lsn, 0, 0))
+        if (repair_only && !pending && restart.ntfs_client) {
+            struct NTFSLogRestart other = {0};
+
+            /* Differing tags are normal for a healthy Windows pair. */
+            memcpy(scratch, peer, NTFS_WRITE_LOG_PAGE);
+            if (NTFSDecodeLogRestart(scratch, NTFS_WRITE_LOG_PAGE, source->size, &other) == 1)
+                return 0;
+        }
+        if (!NTFSValidateCleanWriteLog(source, &restart))
             return 0;
         *plan = (struct ClosedRestartPair){ .page = closed, .lsn = restart.lsn, .peer = copy ^ 1u,
             .peer_tag = NTFSGet16(peer + NTFSGet16(closed + 4)), .pending_peer = pending };
@@ -1491,7 +1521,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
     memcpy(header, scratch, sizeof(header));
     if (memcmp(scratch, scratch + NTFS_WRITE_LOG_PAGE, NTFS_WRITE_LOG_PAGE)) {
         if (!NTFSLogImageNativePlacement(image) ||
-            !PlanClosedRestartPair(source, scratch, scratch + NTFS_WRITE_LOG_PAGE, previous, page, &repaired) ||
+            !PlanClosedRestartPair(source, scratch, scratch + NTFS_WRITE_LOG_PAGE, previous, page, &repaired, 0) ||
             NTFSLogImageCheckWritableMount(image, NULL) != 1)
             goto done;
         log_lsn = repaired.lsn;
@@ -2702,7 +2732,7 @@ static unsigned ReadPreparation(const uint8_t *raw, uint8_t *scratch, uint64_t s
         return 0;
     memcpy(scratch, raw, NTFS_WRITE_LOG_PAGE);
     if (NTFSDecodeLogRestart(scratch, NTFS_WRITE_LOG_PAGE, size, restart) != 1 ||
-        !IsClosedNativeRestart(restart, size) ||
+        !IsCleanNativeRestart(restart, size) || restart->client != UINT16_MAX ||
         (restart->lsn & (step - 1)) || restart->lsn <= NTFSGet64(receipt + 8))
         return 0;
     area = PreparationArea(scratch);
@@ -2736,7 +2766,7 @@ static enum NTFSResidentRecovery RecoverPreparation(const struct NTFSLogImage *i
          * not touch the body. Restore just the changed sector. */
         memcpy(work->scratch, peer, NTFS_WRITE_LOG_PAGE);
         if (NTFSDecodeLogRestart(work->scratch, NTFS_WRITE_LOG_PAGE, source->size, &old) != 1 ||
-            !IsClosedNativeRestart(&old, source->size) ||
+            !IsCleanNativeRestart(&old, source->size) ||
             old.lsn != prior)
             return NTFS_RESIDENT_RECOVERY_NONE;
         memcpy(work->scratch, peer, NTFS_LOG_SECTOR_BYTES);
@@ -3041,7 +3071,7 @@ done:
         memcmp(work->restarts[0], work->restarts[1], NTFS_WRITE_LOG_PAGE)) {
         struct ClosedRestartPair repaired;
 
-        if (PlanClosedRestartPair(source, work->restarts[0], work->restarts[1], work->scratch, work->clean, &repaired) &&
+        if (PlanClosedRestartPair(source, work->restarts[0], work->restarts[1], work->scratch, work->clean, &repaired, 1) &&
             NTFSLogImageCheckWritableMount(image, NULL) == 1)
             result = PublishClosedRestartPair(image, &repaired) ?
                 NTFS_RESIDENT_RECOVERY_COMPLETE : NTFS_RESIDENT_RECOVERY_IO_ERROR;

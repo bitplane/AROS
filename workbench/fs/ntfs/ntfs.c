@@ -785,17 +785,17 @@ static int ReadNativeLog(void *context, uint64_t offset, void *buffer, uint32_t 
                        bytes >> SECTORSIZE_SHIFT, buffer);
 }
 
-static BOOL NativeLogIsClean(struct FSData *volume)
+static BOOL NativeLogIsClean(struct FSData *volume, BOOL windows_flags)
 {
     struct JournalRun data;
     struct NativeLogStream stream = { .volume = volume };
     struct NTFSLogSource source = { .context = &stream, .read = ReadNativeLog };
 
     if (!JournalRecordRun(volume, FILE_LOGFILE, AT_DATA, "", &data))
-        return CheckNativeLogClean(volume, NULL);
+        return CheckNativeLogClean(volume, NULL, windows_flags);
     stream.sector = data.sector;
     source.size = data.size;
-    return CheckNativeLogClean(volume, &source);
+    return CheckNativeLogClean(volume, &source, windows_flags);
 }
 
 static UWORD FoldASCII(UWORD ch)
@@ -6737,7 +6737,7 @@ LONG ReadBootSector(struct FSData *fs_data )
     struct NTFSBootSector *boot;
     UQUAD volserial;
     BOOL invalid = FALSE, using_mirror = FALSE;
-    BOOL clean_volume = FALSE, hibernation_file = FALSE, known_change;
+    BOOL clean_volume = FALSE, hibernation_file = FALSE, windows_flags = FALSE, known_change;
     struct JournalReplay replay = {0};
     int i;
 
@@ -6938,9 +6938,12 @@ LONG ReadBootSector(struct FSData *fs_data )
                 struct NTFSMFTAttr info = {0};
                 if (MapMFTAttrib(&info, dir_entry.entry, AT_VOLUME_INFORMATION) &&
                     ReadMFTAttrib(&info, information, 0, sizeof(information), 0) == 0) {
+                    UWORD flags = NTFSGet16(information + 10);
+                    UWORD allowed = fs_data->native_logging ? NTFS_VOLUME_FLAG_WINDOWS : 0;
+
                     /* NTFS 3.1 major/minor and volume flags follow eight reserved bytes. */
-                    clean_volume = information[8] == 3 && information[9] == 1 &&
-                        information[10] == 0 && information[11] == 0;
+                    windows_flags = (flags & NTFS_VOLUME_FLAG_WINDOWS) != 0;
+                    clean_volume = information[8] == 3 && information[9] == 1 && !(flags & ~allowed);
                 }
                 FreeMFTAttrib(&info);
             }
@@ -6985,7 +6988,7 @@ LONG ReadBootSector(struct FSData *fs_data )
     }
 
     if (clean_volume && !hibernation_file && (fs_data->overwrite || fs_data->timestamps))
-        clean_volume = NativeLogIsClean(fs_data);
+        clean_volume = NativeLogIsClean(fs_data, windows_flags);
     fs_data->timestamps = fs_data->timestamps && clean_volume && !hibernation_file;
     if (replay.mask) {
         err = fs_data->timestamps ? ReplayJournal(fs_data, &replay) : ERROR_DISK_WRITE_PROTECTED;
