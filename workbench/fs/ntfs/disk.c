@@ -811,7 +811,8 @@ struct NativeCreateLock {
 };
 
 /* Reserve all DOS lock resources before the new name becomes durable. */
-static int ReserveNativeCreateLock(void *context, uint64_t id, unsigned ordinal, const uint8_t *record)
+static int ReserveNativeCreateLock(void *context, uint64_t id, unsigned ordinal, uint64_t vcn,
+                                   const uint8_t *record)
 {
     struct NativeCreateLock *create = context;
     struct DirEntry entry = { .data = create->volume, .cluster = create->parent * create->volume->mft_size,
@@ -827,7 +828,7 @@ static int ReserveNativeCreateLock(void *context, uint64_t id, unsigned ordinal,
     mft->data = create->volume;
     mft->mftrec_no = id;
     mft->indexed_sequence = NTFSGet16(record + 16);
-    mft->index_vcn = ~(UQUAD)0;
+    mft->index_vcn = vcn;
     mft->buf = AllocMem(NTFS_NATIVE_FILE_BYTES, MEMF_ANY);
     entry.entry = mft;
     if (mft->buf) {

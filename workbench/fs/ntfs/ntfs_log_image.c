@@ -4842,6 +4842,174 @@ done:
     return result;
 }
 
+static int SingleIndexChild(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    (void)context;
+    (void)key;
+    return !bytes && child && NTFSGet64(child) == 0;
+}
+
+/* A single allocated leaf has the same DOS enumeration ordinals as a
+ * resident leaf. A split tree will need to account for every preceding node. */
+static int ResolveCreateLeaf(const struct NTFSLogImage *image, const uint8_t *parent,
+                              uint64_t reference, uint64_t *physical)
+{
+    const uint8_t *allocation = NULL;
+    struct DataStream *runs;
+    unsigned first, used, pos, size, allocation_bytes = 0;
+    int root = 0, ok;
+
+    if (image->geometry.cluster_bytes != NTFS_NATIVE_INDEX_BYTES ||
+        !DirectoryRecordMatches(parent, reference, &first, &used))
+        return 0;
+    for (pos = first; (size = AttributeSize(parent + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = parent + pos;
+        uint32_t type = NTFSGet32(attr);
+
+        if (type == ATTRIBUTE_LIST)
+            return 0;
+        if (!HasFilenameIndexName(attr, size))
+            continue;
+        if (type == ATTRIBUTE_INDEX_ROOT) {
+            unsigned root_bytes;
+            uint8_t *value = DirectoryRootValue(attr, size, &root_bytes);
+
+            if (root || !value || value[28] != 1 ||
+                !NTFSLogVisitIndexKeys(value, root_bytes, 1, SingleIndexChild, NULL))
+                return 0;
+            root = 1;
+        } else if (type == ATTRIBUTE_INDEX_ALLOCATION) {
+            if (allocation || !attr[8])
+                return 0;
+            allocation = attr;
+            allocation_bytes = size;
+        }
+    }
+    if (!root || !allocation || used - pos < 4 || NTFSGet32(parent + pos) != UINT32_MAX ||
+        !(runs = malloc(sizeof(*runs))))
+        return 0;
+    ok = DecodeStream(allocation, allocation_bytes, image, runs) && runs->size == NTFS_NATIVE_INDEX_BYTES;
+    if (ok)
+        *physical = runs->runs[0].lcn * image->geometry.cluster_bytes;
+    free(runs);
+    return ok && NTFSLogImageOwnsIndexBlock(image, reference, 0, *physical, NTFS_NATIVE_INDEX_BYTES);
+}
+
+enum NTFSNativeCreate NTFSLogImagePlanIndexCreate(const struct NTFSLogImage *image,
+                                                  struct NTFSNativeFileEdit *edit, uint64_t id,
+                                                  const struct NTFSNativeNewFile *file,
+                                                  struct NTFSNativeBitmap *bitmap, unsigned *ordinal,
+                                                  struct NTFSNativeIndexCreate *index,
+                                                  const uint8_t *saved, unsigned saved_bytes)
+{
+    uint8_t entry[16 + ((FILE_NAME_BYTES + 2 * 255 + 7) & ~7u)] = {0};
+    struct RenameIndexScan *scan;
+    struct NTFSLogPatch patch;
+    uint16_t sequence = NTFSGet16(edit->before[0] + 16) + 1;
+    unsigned key_bytes;
+    uint8_t *key;
+    enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
+
+    index->reference = file->name.parent;
+    if (id < 24 || id > UINT32_MAX || id == (index->reference & NTFS_REFERENCE_RECORD) ||
+        id >= image->mft.size / FILE_RECORD_BYTES || !ValidRenameName(file->name.text, file->name.units) ||
+        !FreeCreateRecord(edit->before[0], id) ||
+        !ResolveCreateLeaf(image, edit->before[1], index->reference, &index->physical) ||
+        !NTFSLogImageRead(image, index->physical, index->before, sizeof(index->before)) ||
+        NTFSDecodeRecord(index->before, sizeof(index->before), "INDX") != NTFS_RECORD_OK)
+        return result;
+    if (saved) {
+        if (saved_bytes < 58 || saved_bytes > NTFS_NATIVE_INDEX_PREFIX)
+            return result;
+        memcpy(index->before, saved, saved_bytes);
+    }
+    if (NTFSGet32(index->before + 4) != (40u | 9u << 16) ||
+        !NTFSGet16(index->before + 40) || NTFSGet16(index->before + 40) == UINT16_MAX ||
+        NTFSGet64(index->before + 16) || index->before[INDEX_NODE_FLAGS])
+        return result;
+    memcpy(index->after, index->before, sizeof(index->after));
+    scan = calloc(1, sizeof(*scan));
+    if (!scan)
+        return result;
+    if (!sequence)
+        sequence = 1;
+    scan->name = &file->name;
+    scan->reference = id | (uint64_t)sequence << 48;
+    if (!InitLogCollation(&scan->collation, image) ||
+        !NTFSLogIndexNamesInOrder(index->before, sizeof(index->before), 0, 0,
+                                  NTFSLogCompareIndexKeys, &scan->collation) ||
+        !NTFSLogVisitIndexKeys(index->after, sizeof(index->after), 0, FindRenamePosition, scan)) {
+        if (scan->conflict)
+            result = NTFS_NATIVE_CREATE_EXISTS;
+        goto done;
+    }
+    key_bytes = FILE_NAME_BYTES + 2u * file->name.units;
+    key = BuildCreatedRecord(image, edit, id, file, sequence, key_bytes);
+    if (!key)
+        goto done;
+    NTFSPut64(entry, scan->reference);
+    NTFSPut16(entry + 8, (16u + key_bytes + 7u) & ~7u);
+    NTFSPut16(entry + 10, key_bytes);
+    memcpy(entry + 16, key, key_bytes);
+    patch = (struct NTFSLogPatch){
+        .operation = NTFS_LOG_INSERT_INDEX_ENTRY, .attribute_offset = scan->insert - index->after,
+        .data = entry, .bytes = NTFSGet16(entry + 8)
+    };
+    if (!NTFSLogPatchIndex(index->after, sizeof(index->after), &patch)) {
+        result = NTFS_NATIVE_CREATE_NO_SPACE;
+        goto done;
+    }
+    index->bytes = 24 + NTFSGet32(index->after + 28);
+    if (index->bytes > NTFS_NATIVE_INDEX_PREFIX || (saved && saved_bytes != index->bytes) ||
+        !DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
+        !DescribeRecordBitmap(image, id, bitmap))
+        goto done;
+    edit->changes[0].after_record = edit->after[0];
+    edit->changes[0].raw_file = 1;
+    bitmap->allocate = 1;
+    *ordinal = scan->ordinal;
+    result = NTFS_NATIVE_CREATE_COMPLETE;
+done:
+    free(scan);
+    return result;
+}
+
+struct CreateMountView {
+    const struct NTFSLogSource *source;
+    const struct NTFSNativeIndexCreate *index;
+};
+
+static int ReadCreateMount(void *context, uint64_t at, void *data, uint32_t bytes)
+{
+    const struct CreateMountView *view = context;
+    uint64_t start = view->index->physical, end = start + sizeof(view->index->original);
+    uint64_t first = at > start ? at : start;
+    uint64_t last = at + bytes < end ? at + bytes : end;
+
+    if (!ReadAt(view->source, at, data, bytes))
+        return 0;
+    if (first < last)
+        memcpy((uint8_t *)data + first - at, view->index->original + first - start, last - first);
+    return 1;
+}
+
+/* A partly installed leaf need not be readable as a tree until redo. */
+int NTFSLogImageCheckCreateMount(const struct NTFSLogImage *image, const struct NTFSNativeIndexCreate *index)
+{
+    struct NTFSLogImage *copy = malloc(sizeof(*copy));
+    struct CreateMountView view = { &image->io.volume, index };
+    int result = 0;
+
+    if (copy) {
+        *copy = *image;
+        copy->io.volume.context = &view;
+        copy->io.volume.read = ReadCreateMount;
+        result = NTFSLogImageCheckWritableMount(copy, NULL);
+        free(copy);
+    }
+    return result;
+}
+
 /* A staged image starts a new sequence. Remove inactive pages from
  * the previous log dialect before publishing the new restart pages. */
 static int ClearLogRange(const struct NTFSLogImage *image, uint64_t at, uint64_t end)

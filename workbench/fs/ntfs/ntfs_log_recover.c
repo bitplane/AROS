@@ -567,6 +567,11 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
     }
     size = kind == FILE_RECORD ? RECOVERY_FILE_BYTES : replay->geometry->index_bytes;
     raw_file = kind == FILE_RECORD && patch.operation == NTFS_LOG_UPDATE_NONRESIDENT;
+    if (raw_file) {
+        /* The raw image replaces a whole FILE at a byte offset in $MFT. */
+        at += patch.record_offset;
+        patch.record_offset = 0;
+    }
     if (NTFSGet16(body + 22) * 512u != (raw_file ? 0 : size) ||
         at + size > (uint64_t)count * replay->geometry->cluster_bytes || at % size)
         goto fail;
