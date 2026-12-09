@@ -4554,7 +4554,8 @@ static enum NTFSNativeRename RewriteNativeSeparator(const struct NTFSLogImage *,
 static enum NTFSNativeRename RewriteNativeTree(const struct NTFSLogImage *, uint8_t *, const uint8_t *,
                                                   unsigned, uint64_t, struct NTFSNativeBitmaps *,
                                                   struct NTFSNativeIndexReplacement **, const uint8_t *,
-                                                  const struct NTFSNativeName *, const uint8_t *, unsigned *);
+                                                  const struct NTFSNativeName *, const uint8_t *, unsigned *,
+                                                  const struct NTFSNativeIndexPreimage *);
 
 static enum NTFSNativeRename RewriteNativeIndex(const struct NTFSLogImage *image, uint8_t *parent, const uint8_t *name,
                                                   unsigned name_bytes, uint64_t reference,
@@ -4570,14 +4571,15 @@ static enum NTFSNativeRename RewriteNativeIndex(const struct NTFSLogImage *image
      * it owns a replacement. Only fall back from that unmodified state. */
     if (result == NTFS_NATIVE_RENAME_UNSUPPORTED && !*rewrite)
         result = RewriteNativeTree(image, parent, name, name_bytes, reference, bitmaps, rewrite,
-                                    saved_parent, target, entry, ordinal);
+                                    saved_parent, target, entry, ordinal, NULL);
     return result;
 }
 
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                              uint64_t id, struct NTFSNativeBitmaps *bitmaps, int replay,
                                              struct NTFSNativeIndexEdit *leaf,
-                                             struct NTFSNativeIndexReplacement **rewrite, const uint8_t *saved_parent)
+                                             struct NTFSNativeIndexReplacement **rewrite, const uint8_t *saved_parent,
+                                             const struct NTFSNativeIndexPreimage *retained)
 {
     uint8_t *file = edit->after[0], *parent = edit->after[1], *key, *index;
     const uint8_t *name;
@@ -4635,10 +4637,27 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
     if (key) {
         if (!PatchDirectoryEntry(parent, index, leaf != NULL, key - 16, NULL, 0))
             return NTFS_NATIVE_DELETE_UNSUPPORTED;
-    } else if (leaf || !rewrite ||
-               RewriteNativeIndex(image, parent, name, bytes, reference, bitmaps, rewrite, saved_parent,
-                                  NULL, NULL, NULL) != NTFS_NATIVE_RENAME_COMPLETE) {
-        return NTFS_NATIVE_DELETE_UNSUPPORTED;
+    } else {
+        enum NTFSNativeRename status;
+        unsigned bitmap_count = bitmaps->count;
+        const struct NTFSNativeIndexPreimage no_workspace = {0};
+
+        if (leaf || !rewrite)
+            return NTFS_NATIVE_DELETE_UNSUPPORTED;
+        status = retained ? NTFS_NATIVE_RENAME_NO_SPACE :
+            RewriteNativeIndex(image, parent, name, bytes, reference, bitmaps, rewrite, saved_parent, NULL, NULL, NULL);
+        if (status == NTFS_NATIVE_RENAME_NO_SPACE && (!saved_parent || retained)) {
+            if (*rewrite)
+                free((*rewrite)->positions);
+            free(*rewrite);
+            *rewrite = NULL;
+            bitmaps->count = bitmap_count;
+            memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
+            status = RewriteNativeTree(image, parent, name, bytes, reference, bitmaps, rewrite, saved_parent,
+                                       NULL, NULL, NULL, retained ? retained : &no_workspace);
+        }
+        if (status != NTFS_NATIVE_RENAME_COMPLETE)
+            return NTFS_NATIVE_DELETE_UNSUPPORTED;
     }
     NTFSPut16(file + 16, sequence == UINT16_MAX ? 1 : sequence + 1);
     NTFSPut16(file + 18, 0);
@@ -5488,6 +5507,7 @@ struct NativeTreeKey {
 
 struct NativeTree {
     const struct NTFSLogImage *image;
+    const struct NTFSNativeIndexPreimage *retained;
     uint64_t reference;
     struct NTFSNativeAllocation retired;
     struct NTFSLogNameCollation collation;
@@ -5542,8 +5562,10 @@ static int CollectNativeTreeKey(void *context, const uint8_t *key, unsigned byte
         if (!page)
             return 0;
         ok = NTFSLogImageRead(tree->image, lcn * NTFS_NATIVE_INDEX_BYTES, page, NTFS_NATIVE_INDEX_BYTES) &&
-            NTFSDecodeRecord(page, NTFS_NATIVE_INDEX_BYTES, "INDX") == NTFS_RECORD_OK &&
-            NTFSGet64(page + 16) == vcn &&
+            NTFSDecodeRecord(page, NTFS_NATIVE_INDEX_BYTES, "INDX") == NTFS_RECORD_OK;
+        if (ok && !vcn && tree->retained && tree->retained->data)
+            memcpy(page, tree->retained->data, tree->retained->bytes);
+        ok = ok && NTFSGet64(page + 16) == vcn &&
             CollectNativeTreeNode(tree, page, NTFS_NATIVE_INDEX_BYTES, node->depth + 1, vcn + 1);
         free(page);
         if (!ok)
@@ -5848,6 +5870,56 @@ static int DescribeTreePositions(const struct NativeTree *tree, struct NTFSNativ
     return 1;
 }
 
+/* Keep VCN 0 allocated and release only the tail of the old mapping.
+ * Both INDX images use the same fixup tag so sector-wise replay can
+ * recover the old prefix even after part of the new block was written. */
+static int PrepareRetainedIndex(struct NativeTree *tree, struct NTFSNativeIndexReplacement *staged,
+                                 struct NTFSNativeBitmaps *bitmaps)
+{
+    const struct NTFSLogImage *image = tree->image;
+    struct NTFSNativeIndexEdit *change = calloc(1, sizeof(*change));
+    struct DataStream *bitmap = malloc(sizeof(*bitmap));
+    uint64_t bitmap_ref, lcn = tree->retired.runs[0].lcn;
+    unsigned before, after;
+    int ok = 0;
+
+    staged->in_place = change;
+    if (!change || !bitmap || !LoadVolumeBitmap(image, bitmap, &bitmap_ref) ||
+        !CheckAllocationRuns(image, bitmap, &tree->retired) ||
+        AllocationBits(image, bitmap, lcn, 1, 1) != 1 ||
+        !ChangeAllocationTail(image, bitmap, bitmap_ref, &tree->retired, 1, 0, bitmaps) ||
+        !NTFSLogImageRead(image, lcn * NTFS_NATIVE_INDEX_BYTES, change->before, sizeof(change->before)) ||
+        NTFSDecodeRecord(change->before, sizeof(change->before), "INDX") != NTFS_RECORD_OK)
+        goto done;
+    if (tree->retained->data)
+        memcpy(change->before, tree->retained->data, tree->retained->bytes);
+    if (NTFSGet32(change->before + 4) != (40u | 9u << 16) ||
+        !NTFSGet16(change->before + 40) || NTFSGet16(change->before + 40) == UINT16_MAX ||
+        NTFSGet64(change->before + 16) || !NTFSLogValidateIndex(change->before, sizeof(change->before)))
+        goto done;
+    before = 24 + NTFSGet32(change->before + 28);
+    memcpy(change->after, staged->blocks, sizeof(change->after));
+    if (NTFSDecodeRecord(change->after, sizeof(change->after), "INDX") != NTFS_RECORD_OK)
+        goto done;
+    after = 24 + NTFSGet32(change->after + 28);
+    change->bytes = before > after ? before : after;
+    if (change->bytes > NTFS_NATIVE_INDEX_PREFIX ||
+        (tree->retained->data && change->bytes != tree->retained->bytes))
+        goto done;
+    memcpy(change->after + change->bytes, change->before + change->bytes, sizeof(change->before) - change->bytes);
+    NTFSPut16(change->after + 40, NTFSGet16(change->before + 40));
+    change->physical = lcn * NTFS_NATIVE_INDEX_BYTES;
+    change->reference = tree->reference;
+    change->bitmap_first = 1;
+    staged->allocation = (struct NTFSNativeAllocation){
+        .size = NTFS_NATIVE_INDEX_BYTES, .clusters = 1, .count = 1, .runs = {{lcn, 1}}
+    };
+    ok = 1;
+done:
+    free(bitmap);
+    return ok;
+}
+
 static enum NTFSNativeCreate StageNativeTree(struct NativeTree *tree, uint8_t *parent,
                                                struct NTFSNativeBitmaps *bitmaps,
                                                struct NTFSNativeIndexReplacement **replacement,
@@ -5857,7 +5929,7 @@ static enum NTFSNativeCreate StageNativeTree(struct NativeTree *tree, uint8_t *p
     struct NTFSNativeIndexReplacement *staged;
     enum NTFSNativeCreate result;
 
-    if (allow_resident && InstallResidentTree(tree, parent)) {
+    if (allow_resident && !tree->retained && InstallResidentTree(tree, parent)) {
         *replacement = calloc(1, sizeof(**replacement));
         if (!*replacement)
             return NTFS_NATIVE_CREATE_UNSUPPORTED;
@@ -5870,12 +5942,17 @@ static enum NTFSNativeCreate StageNativeTree(struct NativeTree *tree, uint8_t *p
             return NTFS_NATIVE_CREATE_UNSUPPORTED;
     }
     staged = *replacement;
-    result = AllocateIndexReplacement(tree->image, saved_parent, tree->reference, &staged->allocation, blocks,
-                                      &tree->retired, bitmaps);
-    if (result != NTFS_NATIVE_CREATE_COMPLETE)
-        return result;
+    if (tree->retained) {
+        if (blocks != 1 || !PrepareRetainedIndex(tree, staged, bitmaps))
+            return NTFS_NATIVE_CREATE_UNSUPPORTED;
+    } else {
+        result = AllocateIndexReplacement(tree->image, saved_parent, tree->reference, &staged->allocation, blocks,
+                                          &tree->retired, bitmaps);
+        if (result != NTFS_NATIVE_CREATE_COMPLETE)
+            return result;
+    }
     if ((blocks && !InstallNativeIndex(parent, tree->index, &staged->allocation, tree->allocation, tree->bitmap, NULL)) ||
-        (saved_parent && !CheckStagedIndexBlocks(tree->image, staged)) ||
+        (saved_parent && !tree->retained && !CheckStagedIndexBlocks(tree->image, staged)) ||
         !IndexAllocationDisjoint(&staged->allocation, bitmaps) || !IndexAllocationDisjoint(&tree->retired, bitmaps) ||
         (!saved_parent && !DescribeTreePositions(tree, staged)))
         return NTFS_NATIVE_CREATE_UNSUPPORTED;
@@ -5977,16 +6054,20 @@ enum NTFSNativeCreate NTFSLogImagePlanSplitCreate(const struct NTFSLogImage *ima
 static enum NTFSNativeRename RewriteNativeTree(const struct NTFSLogImage *image, uint8_t *parent, const uint8_t *name,
                                                   unsigned name_bytes, uint64_t reference, struct NTFSNativeBitmaps *bitmaps,
                                                   struct NTFSNativeIndexReplacement **rewrite, const uint8_t *saved_parent,
-                                                  const struct NTFSNativeName *target, const uint8_t *entry, unsigned *ordinal)
+                                                  const struct NTFSNativeName *target, const uint8_t *entry, unsigned *ordinal,
+                                                  const struct NTFSNativeIndexPreimage *retained)
 {
     struct NativeTree *tree;
     unsigned i, length, removed_ordinal, inserted = 0;
     enum NTFSNativeRename result = NTFS_NATIVE_RENAME_UNSUPPORTED;
     enum NTFSNativeCreate staged;
 
-    if (image->geometry.cluster_bytes != NTFS_NATIVE_INDEX_BYTES || !(tree = calloc(1, sizeof(*tree))))
+    if (image->geometry.cluster_bytes != NTFS_NATIVE_INDEX_BYTES ||
+        (retained && retained->bytes > NTFS_NATIVE_INDEX_PREFIX) ||
+        !(tree = calloc(1, sizeof(*tree))))
         return result;
     tree->image = image;
+    tree->retained = retained;
     tree->reference = NTFSGet64(name);
     if (!LoadNativeTree(tree, parent, target ? NTFSGet16(entry + 8) : 0))
         goto done;
@@ -6322,6 +6403,7 @@ static int LoadNativeLeaf(const struct NTFSLogImage *image, const uint8_t *paren
 {
     index->reference = name->parent;
     index->ordinal_base = 0;
+    index->bitmap_first = 0;
     if (!ResolveNativeLeaf(image, parent, name, &index->physical, &index->vcn,
                            saved ? NULL : &index->ordinal_base, allow_separator) ||
         !NTFSLogImageRead(image, index->physical, index->before, sizeof(index->before)) ||

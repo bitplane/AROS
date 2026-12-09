@@ -522,7 +522,8 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
             return 0;
     }
 
-    if (writer->index && !AppendIndexEdit(writer, writer->index, LOG_INDEX_SLOT, checkpoint))
+    if (writer->index && !writer->index->bitmap_first &&
+        !AppendIndexEdit(writer, writer->index, LOG_INDEX_SLOT, checkpoint))
         return 0;
     if (writer->second_index &&
         !AppendIndexEdit(writer, writer->second_index, LOG_INDEX_SLOT + LOG_OPERATION_BYTES, checkpoint))
@@ -540,6 +541,13 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
                 return 0;
         }
     }
+
+    /* Retaining an index block can release several runs. Log the bitmap
+     * changes with the parent so the final page can hold both INDX images. */
+    if (writer->index && writer->index->bitmap_first &&
+        (page->next > LOG_BACKUP_BYTES - LOG_HEADER - LOG_OPERATION_BYTES ||
+         !AppendIndexEdit(writer, writer->index, LOG_INDEX_SLOT, checkpoint)))
+        return 0;
 
     record = AppendOperation(writer, NTFS_LOG_FORGET, NTFS_LOG_COMPENSATION, LOG_OPERATION_BYTES, 2);
     if (!record)
@@ -1273,7 +1281,8 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
 
     if (!count || log_count > NTFS_NATIVE_RECORDS ||
         source->size < NTFS_WRITE_LOG_HOME + (log_count + 1) * NTFS_WRITE_LOG_PAGE ||
-        (index && bitmaps && bitmaps->count > NTFS_NATIVE_INDEX_BITMAPS) ||
+        (index && index->bitmap_first && (count != 2 || second_index || allocation)) ||
+        (index && !index->bitmap_first && bitmaps && bitmaps->count > NTFS_NATIVE_INDEX_BITMAPS) ||
         (second_index && (!index || count != 1 || (bitmaps && bitmaps->count) ||
                           index->physical == second_index->physical ||
                           index->bytes > LOG_EARLY_INDEX_PREFIX)) ||
@@ -1295,7 +1304,7 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
         !IndexOutsideChangedClusters(image, index, bitmaps) || !IndexOutsideChangedClusters(image, second_index, bitmaps))
         goto done;
     preceding = PrecedingLogPages(source->size, log_count, 1);
-    if (second_index && preceding != log_count)
+    if ((second_index || (index && index->bitmap_first)) && preceding != log_count)
         goto done;
     scratch = calloc(2 + preceding + log_count, NTFS_WRITE_LOG_PAGE);
     if (!scratch)
@@ -1342,7 +1351,7 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
     if (source->size < writer.page.home + (log_count + 1) * NTFS_WRITE_LOG_PAGE)
         goto done;
     preceding = PrecedingLogPages(source->size, log_count, writer.page.major);
-    if (second_index && preceding != log_count)
+    if ((second_index || (index && index->bitmap_first)) && preceding != log_count)
         goto done;
     previous = page - preceding * NTFS_WRITE_LOG_PAGE;
     step = UINT64_C(1) << LogOffsetBits(source->size);
@@ -1595,14 +1604,17 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
     home = malloc(count * NTFS_NATIVE_FILE_BYTES);
     if (!home)
         goto done;
-    result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, index, &rewrite, NULL);
-    if (rewrite) {
-        allocation.plan = &rewrite->allocation;
-        allocation.data = rewrite->blocks;
-    }
+    result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, index, &rewrite, NULL, NULL);
     if (result == NTFS_NATIVE_DELETE_COMPLETE) {
+        if (rewrite && rewrite->in_place) {
+            index = rewrite->in_place;
+            rewrite->in_place = NULL;
+        } else if (rewrite) {
+            allocation.plan = &rewrite->allocation;
+            allocation.data = rewrite->blocks;
+        }
         if (!CommitResidentRecords(image, edit->changes, count, home, &bitmaps,
-                                   rewrite ? &allocation : NULL, index, NULL)) {
+                                   allocation.plan ? &allocation : NULL, index, NULL)) {
             result = NTFS_NATIVE_DELETE_UNSUPPORTED;
         } else {
             if (cluster_delta) {
@@ -1626,8 +1638,10 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
         }
     }
 done:
-    if (rewrite)
+    if (rewrite) {
+        free(rewrite->in_place);
         free(rewrite->positions);
+    }
     free(rewrite);
     free(index);
     free(home);
@@ -2046,6 +2060,25 @@ static int ReadIndexPreimage(const uint8_t *page, uint64_t checkpoint,
     return 1;
 }
 
+/* AdvanceLogPage emits a no-op that fills the page. A final FILE
+ * page instead ends with ForgetTransaction and the closing checkpoint. */
+static int PageLinksToNext(const uint8_t *page, unsigned at)
+{
+    while (at <= NTFS_WRITE_LOG_PAGE - LOG_HEADER) {
+        unsigned bytes = NTFSGet32(page + at + 24);
+        unsigned available = NTFS_WRITE_LOG_PAGE - at - LOG_HEADER;
+
+        if (!NTFSGet64(page + at) || bytes > available)
+            break;
+        if (bytes == available && bytes >= LOG_OPERATION_BYTES &&
+            NTFSGet32(page + at + 32) == 1 &&
+            NTFSGet16(page + at + LOG_HEADER) == NTFS_LOG_NOOP)
+            return 1;
+        at += LOG_HEADER + ALIGNED(bytes);
+    }
+    return 0;
+}
+
 /* Prove the exact log layout produced by the live writer. Ordinary replay
  * supports more operations, including undo, and retains its read-only view. */
 static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct ResidentRecovery *work,
@@ -2060,6 +2093,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
     struct NTFSNativeFileEdit *edit = NULL;
     struct NTFSNativeIndexReplacement *promotion = NULL;
     const uint8_t *saved_parent = NULL;
+    struct NTFSNativeIndexPreimage retained = {0};
     const struct NTFSResidentWrite *changes = &change;
     unsigned next, operation, count = 1, ok = 0;
     uint64_t id;
@@ -2112,7 +2146,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         struct NTFSNativeNewFile created;
         unsigned i, ordinal, planned, expected = NTFS_RESIZE_RECORDS;
         struct NTFSNativeIndexEdit *from = NULL, *to = NULL;
-        int deleting, rename;
+        int deleting, rename, retained_delete = 0;
 
         if (creating && !NTFSLogImageCreateTarget(after, &created))
             goto done;
@@ -2130,6 +2164,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             if (NTFSGet16(work->logged + LOG_DATA + LOG_HEADER) != NTFS_LOG_OPEN_ATTRIBUTE) {
                 unsigned parent_op = NTFSGet16(work->logged + LOG_DATA + LOG_HEADER);
                 int raw_parent = parent_op == NTFS_LOG_UPDATE_NONRESIDENT;
+                unsigned parent_end;
 
                 /* Only creates can start with a raw image and have a
                  * legacy initializer for the parent. */
@@ -2137,7 +2172,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                     writer->raw_files = raw_parent;
                 if (raw_parent != writer->raw_files ||
                     (!raw_parent && parent_op != NTFS_LOG_INITIALIZE_FILE) ||
-                    !ResidentLogUpdate(work->logged, LOG_DATA, &update, parent_op) ||
+                    !(parent_end = ResidentLogUpdate(work->logged, LOG_DATA, &update, parent_op)) ||
                     NTFSGet64(update.undo_data + 8) >= *checkpoint)
                     goto done;
                 memcpy(edit->before[i], update.undo_data, NTFS_NATIVE_FILE_BYTES);
@@ -2151,13 +2186,24 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                     if (NTFSDecodeRecord(work->clean, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
                         goto done;
                     saved_parent = work->clean;
+                    if (deleting && PageLinksToNext(work->logged, parent_end)) {
+                        expected = 3;
+                        retained_delete = 1;
+                        if (PrecedingLogPages(source->size, expected, work->major) != expected)
+                            goto done;
+                    }
                 }
                 continue;
             }
             if (!ReadIndexPreimage(work->logged, *checkpoint, &update, &has_next) ||
                 (has_next ? (!rename || i != 1) : i + 1 != expected))
                 goto done;
-            if (creating) {
+            if (retained_delete) {
+                if (i != 2 || has_next)
+                    goto done;
+                retained.data = update.undo_data;
+                retained.bytes = update.undo_bytes;
+            } else if (creating) {
                 uint64_t parent = created.name.parent;
 
                 if (!NTFSLogImageLoadCreateParent(image, edit, &parent) || parent != created.name.parent)
@@ -2219,8 +2265,16 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             }
         } else if (deleting) {
             if (NTFSLogImagePlanDelete(image, edit, id, &work->bitmaps, 1, work->index,
-                                       saved_parent ? &promotion : NULL, saved_parent) != NTFS_NATIVE_DELETE_COMPLETE)
+                                       saved_parent ? &promotion : NULL, saved_parent,
+                                       retained_delete ? &retained : NULL) != NTFS_NATIVE_DELETE_COMPLETE)
                 goto done;
+            if (retained_delete) {
+                if (!promotion || !promotion->in_place)
+                    goto done;
+                work->index = promotion->in_place;
+                promotion->in_place = NULL;
+                writer->index = work->index;
+            }
         } else if (rename) {
             if (NTFSLogImagePlanRename(image, edit, id, &target, &planned, &ordinal, from, to,
                                         &work->bitmaps, saved_parent ? &promotion : NULL,
@@ -2254,6 +2308,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         VerifyResidentImages(image, work, changes, count, writer->raw_files))
         ok = count;
 done:
+    if (promotion)
+        free(promotion->in_place);
     free(promotion);
     free(edit);
     return ok;

@@ -89,9 +89,15 @@ struct NTFSNativeIndexPositions {
     struct NTFSNativeIndexPosition entries[];
 };
 
+struct NTFSNativeIndexPreimage {
+    const uint8_t *data;
+    unsigned bytes;
+};
+
 struct NTFSNativeIndexReplacement {
     struct NTFSNativeAllocation allocation;
     struct NTFSNativeIndexPositions *positions;
+    struct NTFSNativeIndexEdit *in_place;
     unsigned replaced;
     unsigned pivot_ordinal;
     unsigned old_pivot;
@@ -102,6 +108,7 @@ struct NTFSNativeIndexReplacement {
 struct NTFSNativeIndexEdit {
     uint64_t reference, physical, vcn;
     unsigned bytes, ordinal_base;
+    int bitmap_first;
     uint8_t before[NTFS_NATIVE_INDEX_BYTES], after[NTFS_NATIVE_INDEX_BYTES];
     uint8_t original[NTFS_NATIVE_INDEX_BYTES], home[NTFS_NATIVE_INDEX_BYTES];
 };
@@ -191,7 +198,8 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *, uint64_t, ui
 unsigned NTFSLogImageDeleteRecordCount(const uint8_t *);
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                              uint64_t, struct NTFSNativeBitmaps *, int, struct NTFSNativeIndexEdit *,
-                                             struct NTFSNativeIndexReplacement **, const uint8_t *);
+                                             struct NTFSNativeIndexReplacement **, const uint8_t *,
+                                             const struct NTFSNativeIndexPreimage *);
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t,
                                        const uint8_t *, unsigned, unsigned *, uint64_t *, unsigned *, unsigned *, int64_t *,
                                        struct NTFSNativeIndexPositions **);
