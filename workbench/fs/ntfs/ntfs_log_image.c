@@ -4874,6 +4874,11 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     if (to == 1 && bytes == FILE_NAME_BYTES + 2u * name->units &&
         !memcmp(old + FILE_NAME_BYTES, name->text, 2 * name->units))
         return NTFS_NATIVE_RENAME_UNCHANGED;
+    /* The first of two logged leaves must also fit in a backup page.
+     * Let the caller replan the move before either leaf is changed. */
+    if (source_leaf && target_leaf && source_leaf != target_leaf &&
+        source_leaf->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX)
+        return result;
     if ((target_rewrite && (to != 2 || target_leaf || !rewrite || !bitmaps)) ||
         (source_leaf && source_leaf->reference != old_parent) ||
         (target_leaf && target_leaf->reference != name->parent) || !UserDirectoryNumber(old_parent & NTFS_REFERENCE_RECORD) ||
