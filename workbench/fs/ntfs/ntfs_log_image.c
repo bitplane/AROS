@@ -4212,6 +4212,24 @@ static unsigned PositiveRunWidth(uint64_t value)
     return bytes;
 }
 
+static unsigned EncodeAllocationRun(uint8_t *bytes, unsigned capacity,
+                                    uint64_t lcn, uint64_t clusters, uint64_t previous)
+{
+    uint64_t delta = lcn - previous;
+    unsigned count_bytes = PositiveRunWidth(clusters);
+    unsigned delta_bytes = PositiveRunWidth(lcn < previous ? ~delta : delta);
+    unsigned pos = 0, n;
+
+    if (1 + count_bytes + delta_bytes > capacity)
+        return 0;
+    bytes[pos++] = count_bytes | (delta_bytes << 4);
+    for (n = 0; n < count_bytes; ++n)
+        bytes[pos++] = clusters >> (8 * n);
+    for (n = 0; n < delta_bytes; ++n)
+        bytes[pos++] = delta >> (8 * n);
+    return pos;
+}
+
 static unsigned EncodeAllocationRuns(uint8_t *bytes, const struct NTFSNativeAllocation *plan)
 {
     uint64_t previous = 0;
@@ -4219,35 +4237,23 @@ static unsigned EncodeAllocationRuns(uint8_t *bytes, const struct NTFSNativeAllo
 
     for (i = 0; i < plan->count; ++i) {
         const struct NTFSNativeDataRun *run = &plan->runs[i];
-        uint64_t delta = run->lcn - previous;
-        unsigned count_bytes = PositiveRunWidth(run->clusters);
-        unsigned delta_bytes = PositiveRunWidth(run->lcn < previous ? ~delta : delta);
-        unsigned n;
 
-        bytes[pos++] = count_bytes | (delta_bytes << 4);
-        for (n = 0; n < count_bytes; ++n)
-            bytes[pos++] = run->clusters >> (8 * n);
-        for (n = 0; n < delta_bytes; ++n)
-            bytes[pos++] = delta >> (8 * n);
+        pos += EncodeAllocationRun(bytes + pos, 17, run->lcn, run->clusters, previous);
         previous = run->lcn;
     }
     bytes[pos++] = 0;
     return pos;
 }
 
-static int ReplaceAllocationAttribute(uint8_t *record, unsigned at, unsigned old_bytes,
-                                      const struct NTFSNativeAllocation *plan, unsigned cluster)
+static int ReplacePlainAttribute(uint8_t *record, unsigned at, unsigned old_bytes,
+                                 unsigned cluster, uint64_t clusters, uint64_t size,
+                                 const uint8_t *runs, unsigned run_bytes)
 {
     uint8_t *attr = record + at;
-    uint8_t runs[17 * NTFS_NATIVE_DATA_RUNS + 1];
-    unsigned used = NTFSGet32(record + 24), len = 24, run_bytes = 0;
+    unsigned used = NTFSGet32(record + 24), len = run_bytes ? (64 + run_bytes + 7u) & ~7u : 24;
     uint16_t instance = NTFSGet16(attr + 14);
     uint32_t type = NTFSGet32(attr);
 
-    if (plan->clusters) {
-        run_bytes = EncodeAllocationRuns(runs, plan);
-        len = (64 + run_bytes + 7u) & ~7u;
-    }
     if (len > FILE_RECORD_BYTES - (used - old_bytes))
         return 0;
     memmove(attr + len, attr + old_bytes, used - at - old_bytes);
@@ -4258,18 +4264,27 @@ static int ReplaceAllocationAttribute(uint8_t *record, unsigned at, unsigned old
     NTFSPut32(record + 24, used - old_bytes + len);
     if (len < old_bytes)
         memset(record + used - old_bytes + len, 0, old_bytes - len);
-    if (!plan->clusters) {
+    if (!run_bytes) {
         NTFSPut16(attr + 20, 24);
         return 1;
     }
     attr[8] = 1;
-    NTFSPut64(attr + 24, plan->clusters - 1);
+    NTFSPut64(attr + 24, clusters - 1);
     NTFSPut16(attr + 32, 64);
-    NTFSPut64(attr + 40, plan->clusters * cluster);
-    NTFSPut64(attr + 48, plan->size);
-    NTFSPut64(attr + 56, plan->size);
+    NTFSPut64(attr + 40, clusters * cluster);
+    NTFSPut64(attr + 48, size);
+    NTFSPut64(attr + 56, size);
     memcpy(attr + 64, runs, run_bytes);
     return 1;
+}
+
+static int ReplaceAllocationAttribute(uint8_t *record, unsigned at, unsigned old_bytes,
+                                      const struct NTFSNativeAllocation *plan, unsigned cluster)
+{
+    uint8_t runs[17 * NTFS_NATIVE_DATA_RUNS + 1];
+    unsigned run_bytes = plan->clusters ? EncodeAllocationRuns(runs, plan) : 0;
+
+    return ReplacePlainAttribute(record, at, old_bytes, cluster, plan->clusters, plan->size, runs, run_bytes);
 }
 
 enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
@@ -7336,28 +7351,40 @@ static int NativeMFTAdjacent(const struct NTFSLogImage *image, const struct Nati
     return 1;
 }
 
-/* Add one run while keeping the base attribute's mapping contiguous
- * whenever its last run can be extended. */
-static int AppendMFTRun(struct NTFSNativeAllocation *next, const struct DataStream *stream,
-                        uint64_t lcn, uint64_t clusters, uint64_t allocated, uint64_t size)
+/* Keep the existing runlist when extending one run or appending another.
+ * The record space bounds the encoding independently of the file-data
+ * transaction's limit on changed bitmap ranges. */
+static int ExtendMFTAttribute(uint8_t *record, unsigned at, const struct DataStream *stream,
+                              uint64_t lcn, uint64_t clusters, uint64_t allocated, uint64_t size, unsigned cluster)
 {
-    unsigned i;
+    uint8_t runs[BOOT_SECTOR_BYTES - 64];
+    unsigned pos = 0, i;
+    uint64_t previous = 0;
 
-    if (!stream->count || stream->count > NTFS_NATIVE_DATA_RUNS)
-        return 0;
-    next->count = stream->count;
-    next->clusters = allocated;
-    next->size = size;
-    for (i = 0; i < next->count; ++i)
-        next->runs[i] = (struct NTFSNativeDataRun){stream->runs[i].lcn, stream->runs[i].clusters};
-    if (next->runs[i - 1].lcn + next->runs[i - 1].clusters == lcn)
-        next->runs[i - 1].clusters += clusters;
-    else {
-        if (next->count == NTFS_NATIVE_DATA_RUNS)
+    for (i = 0; i < stream->count; ++i) {
+        const struct DataRun *run = &stream->runs[i];
+        uint64_t count = run->clusters;
+        unsigned bytes;
+
+        if (i + 1 == stream->count && run->lcn + count == lcn) {
+            count += clusters;
+            clusters = 0;
+        }
+        bytes = EncodeAllocationRun(runs + pos, sizeof(runs) - 1 - pos, run->lcn, count, previous);
+        if (!bytes)
             return 0;
-        next->runs[next->count++] = (struct NTFSNativeDataRun){lcn, clusters};
+        pos += bytes;
+        previous = run->lcn;
     }
-    return 1;
+    if (clusters) {
+        unsigned bytes = EncodeAllocationRun(runs + pos, sizeof(runs) - 1 - pos, lcn, clusters, previous);
+
+        if (!bytes)
+            return 0;
+        pos += bytes;
+    }
+    runs[pos++] = 0;
+    return ReplacePlainAttribute(record, at, NTFSGet32(record + at + 4), cluster, allocated, size, runs, pos);
 }
 
 /* Preallocated records are outside the initialized MFT. Prove that
@@ -7411,7 +7438,7 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
 {
     struct NTFSLogImage *old = malloc(sizeof(*old));
     struct NativeMFTStreams *streams = malloc(sizeof(*streams));
-    struct NTFSNativeAllocation next = {0}, empty = {0};
+    struct NTFSNativeAllocation empty = {0};
     uint8_t mirror[FILE_RECORD_BYTES];
     uint8_t *before = edit->before[0], *after = edit->after[0];
     const unsigned cluster = image->geometry.cluster_bytes, per_cluster = cluster / FILE_RECORD_BYTES;
@@ -7427,7 +7454,7 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
         goto done;
     *old = *image;
     if (!NativeMFTAttributes(image, before, &old->mft, &streams->record_bitmap, &data, &bitmap) ||
-        data >= bitmap || old->mft.count > NTFS_NATIVE_DATA_RUNS || old->mft.size % FILE_RECORD_BYTES ||
+        data >= bitmap || old->mft.size % FILE_RECORD_BYTES ||
         !StreamPlacement(image, &old->mft, 0, old->mft.runs[0].lcn * cluster, 4 * FILE_RECORD_BYTES) ||
         old->mft.runs[0].lcn != image->mft.runs[0].lcn ||
         !ReadStream(old, &old->mft, FILE_RECORD_BYTES, mirror, sizeof(mirror)) ||
@@ -7553,8 +7580,8 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
         goto done;
     memcpy(after, before, FILE_RECORD_BYTES);
     if (grow_bitmap) {
-        if (!AppendMFTRun(&next, &streams->record_bitmap, bitmap_lcn, 1, bitmap_allocated / cluster + 1, bitmap_bytes) ||
-            !ReplaceAllocationAttribute(after, bitmap, NTFSGet32(before + bitmap + 4), &next, cluster))
+        if (!ExtendMFTAttribute(after, bitmap, &streams->record_bitmap, bitmap_lcn, 1,
+                                bitmap_allocated / cluster + 1, bitmap_bytes, cluster))
             goto done;
     } else if (bitmap_bytes > streams->record_bitmap.size) {
         NTFSPut64(after + bitmap + 48, bitmap_bytes);
@@ -7563,8 +7590,8 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
     if (preallocated) {
         NTFSPut64(after + data + 48, new_records * FILE_RECORD_BYTES);
         NTFSPut64(after + data + 56, new_records * FILE_RECORD_BYTES);
-    } else if (!AppendMFTRun(&next, &old->mft, lcn, clusters, new_records / per_cluster, new_records * FILE_RECORD_BYTES) ||
-               !ReplaceAllocationAttribute(after, data, NTFSGet32(before + data + 4), &next, cluster)) {
+    } else if (!ExtendMFTAttribute(after, data, &old->mft, lcn, clusters,
+                                   new_records / per_cluster, new_records * FILE_RECORD_BYTES, cluster)) {
         goto done;
     }
     if (NTFSGet32(after + 24) > BOOT_SECTOR_BYTES - 2 ||
