@@ -390,9 +390,9 @@ static const uint8_t *ResidentValue(const uint8_t *attr, unsigned bytes, unsigne
     return attr + value;
 }
 
-static const uint8_t *ReadAttributeList(const struct NTFSLogImage *image, const uint8_t *attr,
-                                        unsigned attr_bytes, struct DataStream *stream,
-                                        uint8_t **storage, unsigned *bytes)
+static const uint8_t *ReadAttributeValue(const struct NTFSLogImage *image, const uint8_t *attr,
+                                         unsigned attr_bytes, struct DataStream *stream,
+                                         uint8_t **storage, unsigned *bytes, unsigned limit)
 {
     unsigned read_bytes;
 
@@ -400,7 +400,7 @@ static const uint8_t *ReadAttributeList(const struct NTFSLogImage *image, const 
         return NULL;
     if (!attr[8])
         return ResidentValue(attr, attr_bytes, bytes);
-    if (!DecodeStream(attr, attr_bytes, image, stream) || stream->size > ATTRIBUTE_LIST_MAX_BYTES)
+    if (!DecodeStream(attr, attr_bytes, image, stream) || stream->size > limit)
         return NULL;
     *bytes = stream->size;
     /* Device reads are sector-aligned. Parse only the initialized value. */
@@ -408,6 +408,13 @@ static const uint8_t *ReadAttributeList(const struct NTFSLogImage *image, const 
     stream->size = read_bytes;
     *storage = malloc(read_bytes);
     return *storage && ReadStream(image, stream, 0, *storage, read_bytes) ? *storage : NULL;
+}
+
+static const uint8_t *ReadAttributeList(const struct NTFSLogImage *image, const uint8_t *attr,
+                                        unsigned attr_bytes, struct DataStream *stream,
+                                        uint8_t **storage, unsigned *bytes)
+{
+    return ReadAttributeValue(image, attr, attr_bytes, stream, storage, bytes, ATTRIBUTE_LIST_MAX_BYTES);
 }
 
 static unsigned AttributeListEntrySize(const uint8_t *entry, unsigned remaining)
@@ -3267,6 +3274,7 @@ static int NativeFileRecord(const struct NTFSLogImage *image, const uint8_t *rec
 }
 
 #define CREATE_SECURITY_BYTES 768u
+#define CREATE_PARENT_SECURITY_BYTES 8192u
 #define SECURITY_HEADER_BYTES 20u
 #define SDS_ENTRY_BYTES 20u
 #define SDS_COPY_BYTES (256u * 1024)
@@ -3496,8 +3504,8 @@ static unsigned ReadChildSecurity(const struct NTFSLogImage *image, const uint8_
                                   const struct NTFSNativeNewFile *file, uint8_t *security)
 {
     uint8_t storage[CREATE_SECURITY_BYTES];
-    unsigned first, used, pos, size, bytes = 0, info_bytes = 0;
-    const uint8_t *descriptor = NULL, *info = NULL;
+    unsigned first, used, pos, size, bytes = 0, attr_bytes = 0, info_bytes = 0;
+    const uint8_t *attr_security = NULL, *descriptor = NULL, *info = NULL;
     unsigned unsupported = 0x7ce44u; /* System, reparse and storage-dependent flags. */
 
     if (!FileBounds(parent, &first, &used))
@@ -3512,8 +3520,11 @@ static unsigned ReadChildSecurity(const struct NTFSLogImage *image, const uint8_
             if (info || !(info = ResidentValue(attr, size, &info_bytes)))
                 return 0;
         } else if (type == 0x50) {
-            if (descriptor || !(descriptor = ResidentValue(attr, size, &bytes)))
+            if (attr_security || attr[9] || NTFSGet16(attr + 12) ||
+                (!attr[8] && !(descriptor = ResidentValue(attr, size, &bytes))))
                 return 0;
+            attr_security = attr;
+            attr_bytes = size;
         }
     }
     /* Ordinary creation under the volume root is compatible with the
@@ -3527,6 +3538,21 @@ static unsigned ReadChildSecurity(const struct NTFSLogImage *image, const uint8_
         if (!ReadSecurityDescriptor(image, NTFSGet32(info + 52), storage, &bytes))
             return 0;
         descriptor = storage;
+    } else if (attr_security && attr_security[8]) {
+        struct DataStream *stream = malloc(sizeof(*stream));
+        uint8_t *buffer = NULL;
+        unsigned output = 0;
+
+        /* A parent may reserve more space in its ACL than the child's
+         * descriptor needs. Keep this read bounded independently. */
+        if (stream)
+            descriptor = ReadAttributeValue(image, attr_security, attr_bytes, stream, &buffer,
+                                            &bytes, CREATE_PARENT_SECURITY_BYTES);
+        if (descriptor)
+            output = BuildChildSecurity(security, descriptor, bytes, file->directory);
+        free(buffer);
+        free(stream);
+        return output;
     }
     return descriptor ? BuildChildSecurity(security, descriptor, bytes, file->directory) : 0;
 }
