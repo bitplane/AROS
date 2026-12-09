@@ -282,6 +282,12 @@ static void RetagPage(uint8_t *page, unsigned bytes, uint16_t tag)
         NTFSPut16(page + end - 2, tag);
 }
 
+static int SameRestartTail(const uint8_t *a, const uint8_t *b)
+{
+    return !memcmp(a + NTFS_LOG_SECTOR_BYTES, b + NTFS_LOG_SECTOR_BYTES,
+                   NTFS_WRITE_LOG_PAGE - NTFS_LOG_SECTOR_BYTES);
+}
+
 /* A one-sector restart write is possible only when the old tails
  * already match. Restore the new tag for a full-page replacement. */
 static int RetainRestartTail(uint8_t *restart, const uint8_t *previous)
@@ -292,8 +298,7 @@ static int RetainRestartTail(uint8_t *restart, const uint8_t *previous)
     if (NTFSGet32(restart + 4) != NTFSGet32(previous + 4))
         return 0;
     RetagPage(restart, NTFS_WRITE_LOG_PAGE, NTFSGet16(previous + usa));
-    if (!memcmp(restart + NTFS_LOG_SECTOR_BYTES, previous + NTFS_LOG_SECTOR_BYTES,
-                NTFS_WRITE_LOG_PAGE - NTFS_LOG_SECTOR_BYTES))
+    if (SameRestartTail(restart, previous))
         return 1;
     RetagPage(restart, NTFS_WRITE_LOG_PAGE, tag);
     return 0;
@@ -2820,6 +2825,7 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
 {
     struct NTFSLogImage *image = NULL;
     const struct NTFSLogSource *source;
+    const uint8_t *shared_tail;
     struct ResidentRecovery *work = NULL;
     struct BitmapWrite *bitmap_writes = NULL;
     struct NTFSLogRestart restart[2] = {{0}};
@@ -2829,7 +2835,7 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
         .count = 1, .capacity = 1
     };
     uint64_t checkpoint;
-    unsigned copy, authority, other, at, i, count, changed = 0, bitmap_count = 0;
+    unsigned copy, authority, other, at, i, count, close_bytes, changed = 0, bitmap_count = 0;
     enum NTFSResidentRecovery result = NTFS_RESIDENT_RECOVERY_NONE;
     int staged, repairing, change_bitmap = 0, change_index = 0, change_second = 0;
 
@@ -2982,10 +2988,16 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
     result = NTFS_RESIDENT_RECOVERY_IO_ERROR;
     if (repairing && !RepairResidentPages(image, work, &writer, writer.count))
         goto done;
-    /* PublishRestarts writes each copy verbatim and flushes it before
-     * returning. Homes change only after the staged log is durable. */
-    if (staged && (!NTFSLogImageFlush(image) || !NTFSLogImagePublishRestarts(image, work->pending, NTFS_WRITE_LOG_PAGE)))
-        goto done;
+    shared_tail = SameRestartTail(work->restarts[0], work->restarts[1]) ? work->restarts[0] : NULL;
+    if (staged) {
+        unsigned bytes = shared_tail && RetainRestartTail(work->pending, shared_tail) ?
+            NTFS_LOG_SECTOR_BYTES : NTFS_WRITE_LOG_PAGE;
+
+        /* Both pending copies must be durable before changing any home. */
+        if (!NTFSLogImageFlush(image) || !NTFSLogImagePublishRestarts(image, work->pending, bytes))
+            goto done;
+        shared_tail = work->pending;
+    }
     /* A remount after an I/O failure can still see a pending restart in
      * the device cache. Make its publication durable before changing home. */
     if (((changed || change_bitmap || change_index || change_second) && !staged && !NTFSLogImageFlush(image)) ||
@@ -2997,10 +3009,12 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
         goto done;
     /* Keep the authoritative restart until its peer is durably closed.
      * A second interruption always leaves either replay or repair possible. */
-    if (!NTFSLogImageFlush(image) || !NTFSLogImagePublishRestart(image, other, work->clean, NTFS_WRITE_LOG_PAGE))
+    close_bytes = shared_tail && RetainRestartTail(work->clean, shared_tail) ?
+        NTFS_LOG_SECTOR_BYTES : NTFS_WRITE_LOG_PAGE;
+    if (!NTFSLogImageFlush(image) || !NTFSLogImagePublishRestart(image, other, work->clean, close_bytes))
         goto done;
     if ((staged || state[authority] == RESIDENT_RESTART_PENDING) &&
-        !NTFSLogImagePublishRestart(image, authority, work->clean, NTFS_WRITE_LOG_PAGE))
+        !NTFSLogImagePublishRestart(image, authority, work->clean, close_bytes))
         goto done;
     result = NTFS_RESIDENT_RECOVERY_COMPLETE;
     goto done;
