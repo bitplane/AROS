@@ -1185,14 +1185,15 @@ done:
     return ok;
 }
 
-static int DisjointIndexEdit(const struct NTFSNativeIndexEdit *index, uint64_t file,
-                               const struct BitmapWrite *writes, unsigned count)
+static int DisjointIndexEdit(const struct NTFSNativeIndexEdit *index, const uint64_t *files, unsigned file_count,
+                              const struct BitmapWrite *writes, unsigned count)
 {
     unsigned i;
 
-    if (file < index->physical + NTFS_NATIVE_INDEX_BYTES &&
-        index->physical < file + NTFS_NATIVE_FILE_BYTES)
-        return 0;
+    for (i = 0; i < file_count; ++i)
+        if (files[i] < index->physical + NTFS_NATIVE_INDEX_BYTES &&
+            index->physical < files[i] + NTFS_NATIVE_FILE_BYTES)
+            return 0;
     for (i = 0; i < count; ++i)
         if (writes[i].at < index->physical + NTFS_NATIVE_INDEX_BYTES &&
             index->physical < writes[i].at + sizeof(writes[i].data))
@@ -1236,7 +1237,7 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
         goto done;
     for (i = 0; i < count; ++i)
         sectors[i] = ResidentHome(&changes[i]);
-    if (!DisjointHomes(image, sectors, count) || (index && count != 1))
+    if (!DisjointHomes(image, sectors, count))
         goto done;
     if (bitmaps && bitmaps->count) {
         if (bitmaps->count > NTFS_NATIVE_BITMAPS)
@@ -1245,7 +1246,7 @@ static int CommitResidentRecords(const struct NTFSLogImage *image, const struct 
         if (!bitmap_writes || !PrepareBitmapWrites(image, bitmaps, BITMAP_BEFORE, bitmap_writes, &bitmap_count))
             goto done;
     }
-    if (index && !DisjointIndexEdit(index, sectors[0], bitmap_writes, bitmap_count))
+    if (index && !DisjointIndexEdit(index, sectors, count, bitmap_writes, bitmap_count))
         goto done;
     preceding = PrecedingLogPages(source->size, log_count, 1);
     scratch = calloc(2 + preceding + log_count, NTFS_WRITE_LOG_PAGE);
@@ -1424,7 +1425,8 @@ done:
 }
 
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
-                                       uint64_t parent, const uint8_t *text, unsigned units, unsigned *ordinal)
+                                       uint64_t parent, const uint8_t *text, unsigned units, unsigned *ordinal,
+                                       uint64_t *vcn)
 {
     struct NTFSLogImage *image = NULL;
     struct NTFSNativeFileEdit *edit = NULL;
@@ -1447,11 +1449,18 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
         result = NTFS_NATIVE_RENAME_STALE;
         goto done;
     }
-    if (!NTFSLogImageLoadParentLeaf(image, edit, &index, NULL, 0))
-        goto done;
-    result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, index);
-    if (result == NTFS_NATIVE_RENAME_COMPLETE && !CommitResidentRecords(image, edit->changes, count, home, NULL, NULL, index))
-        result = NTFS_NATIVE_RENAME_UNSUPPORTED;
+    result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, NULL);
+    if (result == NTFS_NATIVE_RENAME_UNSUPPORTED) {
+        if (!NTFSLogImageLoadRenameLeaf(image, edit, target.parent, &index, 0, NULL, 0) || !index)
+            goto done;
+        result = NTFSLogImagePlanRename(image, edit, id, &target, &count, ordinal, index);
+    }
+    if (result == NTFS_NATIVE_RENAME_COMPLETE) {
+        if (!CommitResidentRecords(image, edit->changes, count, home, NULL, NULL, index))
+            result = NTFS_NATIVE_RENAME_UNSUPPORTED;
+        else if (vcn)
+            *vcn = index && index->reference == target.parent ? 0 : UINT64_MAX;
+    }
 done:
     free(index);
     free(home);
@@ -1938,10 +1947,17 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         rename = !creating && !deleting && NTFSLogImageRenameTarget(edit->before[0], work->scratch, &target, &expected);
         if (source->size < NTFSNativeLogHome(work->major) + (expected + 1) * NTFS_WRITE_LOG_PAGE)
             goto done;
-        if (!ReadResidentRecordPage(source, work, 1))
-            goto done;
-        if (NTFSGet16(work->logged + LOG_DATA + LOG_HEADER) == NTFS_LOG_OPEN_ATTRIBUTE) {
-            if (!ReadIndexPreimage(work->logged, *checkpoint, &update))
+        for (i = 1; i < expected; ++i) {
+            if (!ReadResidentRecordPage(source, work, i))
+                goto done;
+            if (NTFSGet16(work->logged + LOG_DATA + LOG_HEADER) != NTFS_LOG_OPEN_ATTRIBUTE) {
+                if (!ResidentLogUpdate(work->logged, LOG_DATA, &update, NTFS_LOG_INITIALIZE_FILE) ||
+                    NTFSGet64(update.undo_data + 8) >= *checkpoint)
+                    goto done;
+                memcpy(edit->before[i], update.undo_data, NTFS_NATIVE_FILE_BYTES);
+                continue;
+            }
+            if (i + 1 != expected || !ReadIndexPreimage(work->logged, *checkpoint, &update))
                 goto done;
             if (creating) {
                 uint64_t parent = created.name.parent;
@@ -1954,20 +1970,19 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                                                 work->index, update.undo_data, update.undo_bytes) !=
                     NTFS_NATIVE_CREATE_COMPLETE)
                     goto done;
-            } else if ((rename && expected != 2) || (deleting && expected != 2) ||
+            } else if (rename) {
+                uint64_t owner = NTFSGet64(work->logged + LOG_DATA + LOG_HEADER + 56);
+
+                if (!NTFSLogImageLoadRenameLeaf(image, edit, target.parent, &work->index,
+                                               owner, update.undo_data, update.undo_bytes))
+                    goto done;
+            } else if (i != 1 ||
                        !NTFSLogImageLoadParentLeaf(image, edit, &work->index, update.undo_data, update.undo_bytes)) {
                 goto done;
             }
             writer->index = work->index;
-            expected = 1;
-        } else {
-            for (i = 1; i < expected; ++i) {
-                if ((i > 1 && !ReadResidentRecordPage(source, work, i)) ||
-                    !ResidentLogUpdate(work->logged, LOG_DATA, &update, NTFS_LOG_INITIALIZE_FILE) ||
-                    NTFSGet64(update.undo_data + 8) >= *checkpoint)
-                    goto done;
-                memcpy(edit->before[i], update.undo_data, NTFS_NATIVE_FILE_BYTES);
-            }
+            expected = i;
+            break;
         }
         if (creating) {
             work->bitmaps.count = 1;
@@ -2288,7 +2303,7 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
     other = authority ^ 1u;
     if (!CheckLogBody(source, &restart[authority], writer.clean_lsn, writer.count, work->preceding_pages) ||
         (work->index ?
-         NTFSLogImageCheckIndexMount(image, work->index) :
+         NTFSLogImageCheckIndexMount(image, work->index, work->root_preimage) :
          NTFSLogImageCheckWritableMount(image, work->root_preimage)) != 1 ||
         (work->index && !CheckIndexHomeImages(image, work->index, state[authority], &change_index)))
         goto done;
@@ -2305,7 +2320,7 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
         for (i = 0; i < bitmap_count; ++i)
             change_bitmap |= bitmap_writes[i].end != 0;
     }
-    if (work->index && !DisjointIndexEdit(work->index, work->sectors[0], bitmap_writes, bitmap_count))
+    if (work->index && !DisjointIndexEdit(work->index, work->sectors, count, bitmap_writes, bitmap_count))
         goto done;
     for (i = 0; i < count; ++i) {
         if (!NTFSLogImageRead(image, work->sectors[i], work->home[i], NTFS_NATIVE_FILE_BYTES))

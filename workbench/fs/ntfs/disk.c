@@ -778,15 +778,18 @@ LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE 
     struct NativeWrite write;
     const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
     enum NTFSNativeRename result;
+    uint64_t vcn;
 
     if (volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
         return ERROR_NOT_IMPLEMENTED;
     if (!CheckWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
-    result = NTFSCommitRename(&io, mft->mftrec_no, mft->indexed_sequence, parent, name, units, ordinal);
+    result = NTFSCommitRename(&io, mft->mftrec_no, mft->indexed_sequence, parent, name, units, ordinal, &vcn);
     if ((result == NTFS_NATIVE_RENAME_COMPLETE || result == NTFS_NATIVE_RENAME_UNCHANGED) &&
         CheckWriteMedia(volume)) {
         *changed = result == NTFS_NATIVE_RENAME_COMPLETE;
+        if (*changed)
+            mft->index_vcn = vcn;
         return 0;
     }
     if (result == NTFS_NATIVE_RENAME_EXISTS)

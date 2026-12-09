@@ -143,7 +143,7 @@ enum NTFSNativeCreate NTFSLogImagePlanIndexCreate(const struct NTFSLogImage *, s
                                                   uint64_t, const struct NTFSNativeNewFile *,
                                                   struct NTFSNativeBitmap *, unsigned *,
                                                   struct NTFSNativeIndexEdit *, const uint8_t *, unsigned);
-int NTFSLogImageCheckIndexMount(const struct NTFSLogImage *, const struct NTFSNativeIndexEdit *);
+int NTFSLogImageCheckIndexMount(const struct NTFSLogImage *, const struct NTFSNativeIndexEdit *, const uint8_t *);
 
 struct NTFSLogImage *NTFSOpenNativeLogImage(const struct NTFSNativeIO *);
 enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *, uint64_t, uint16_t,
@@ -162,10 +162,12 @@ unsigned NTFSLogImageDeleteRecordCount(const uint8_t *);
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                              uint64_t, struct NTFSNativeBitmaps *, int, struct NTFSNativeIndexEdit *);
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t,
-                                       const uint8_t *, unsigned, unsigned *);
+                                       const uint8_t *, unsigned, unsigned *, uint64_t *);
 enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                              uint64_t, const struct NTFSNativeName *, unsigned *, unsigned *,
                                              struct NTFSNativeIndexEdit *);
+int NTFSLogImageLoadRenameLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
+                                struct NTFSNativeIndexEdit **, uint64_t, const uint8_t *, unsigned);
 int NTFSLogImageRenameTarget(const uint8_t *, const uint8_t *, struct NTFSNativeName *, unsigned *);
 int NTFSLogImageLoadRenameParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, uint64_t *);
 int NTFSCommitResidentWrite(const struct NTFSNativeIO *, uint64_t, uint16_t,
