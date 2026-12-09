@@ -525,6 +525,39 @@ static int AppendBitmapUpdate(struct LogWriter *writer, const struct NTFSNativeB
     return 1;
 }
 
+static unsigned BitmapAttributeSlot(const struct NTFSNativeBitmaps *bitmaps, unsigned index)
+{
+    unsigned i;
+
+    for (i = 0; i < index; ++i)
+        if (bitmaps->maps[i].reference == bitmaps->maps[index].reference &&
+            bitmaps->maps[i].type == bitmaps->maps[index].type)
+            break;
+    return i;
+}
+
+static int AppendBitmapChanges(struct LogWriter *writer, const struct NTFSNativeBitmaps *bitmaps,
+                               unsigned begin, unsigned end, unsigned indexes, uint64_t checkpoint)
+{
+    unsigned i;
+
+    for (i = begin; i < end; ++i) {
+        unsigned slot = BitmapAttributeSlot(bitmaps, i);
+
+        if (!AppendBitmapUpdate(writer, &bitmaps->maps[i],
+                                LOG_INDEX_SLOT + LOG_OPERATION_BYTES * (slot + indexes), checkpoint, slot == i))
+            return 0;
+    }
+    return 1;
+}
+
+static int SplitBitmapPages(unsigned count, const struct NTFSNativeBitmaps *bitmaps,
+                            const struct NTFSNativeIndexEdit *index, const struct NTFSNativeIndexEdit *second)
+{
+    return count == 1 && index && !second && !index->bitmap_first &&
+        bitmaps && bitmaps->count > NTFS_NATIVE_INDEX_BITMAPS;
+}
+
 /* The NTFS client uses its 1.0 checkpoint and open-attribute format
  * under LFS 1.1. Keep one transaction across all record pages. */
 static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
@@ -532,7 +565,8 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
                                const struct NTFSResidentWrite *changes, unsigned count,
                                const struct NTFSNativeBitmaps *bitmaps)
 {
-    unsigned offset_bits = LogOffsetBits(size), i, last_bytes;
+    unsigned offset_bits = LogOffsetBits(size), i, last_bytes, early = 0;
+    unsigned maps = bitmaps ? bitmaps->count : 0;
     /* A growth transaction contains only record zero and its mirror.
      * Both homes must agree byte for byte across bootstrap replay. */
     int growing_mft = count == 2 && changes[1].mft_mirror;
@@ -569,6 +603,27 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
             return 0;
     }
 
+    if (SplitBitmapPages(count, bitmaps, writer->index, writer->second_index)) {
+        /* Keep the first page's records inside its backup prefix. Use
+         * any remaining room there before placing the INDX redo/undo. */
+        const unsigned limit = LOG_BACKUP_BYTES - LOG_HEADER - LOG_OPERATION_BYTES;
+        unsigned end = page->next;
+
+        while (early < maps) {
+            unsigned bytes = ALIGNED(LOG_HEADER + LOG_OPERATION_BYTES + 16);
+
+            if (BitmapAttributeSlot(bitmaps, early) == early)
+                bytes += ALIGNED(LOG_HEADER + LOG_OPEN_ATTRIBUTE_BYTES);
+            if (end > limit || bytes > limit - end)
+                break;
+            end += bytes;
+            ++early;
+        }
+        if (maps - early > NTFS_NATIVE_INDEX_BITMAPS ||
+            !AppendBitmapChanges(writer, bitmaps, 0, early, indexes, checkpoint) ||
+            writer->count != 1 || page->next > limit)
+            return 0;
+    }
     if (!bitmap_first) {
         if (writer->index && !AppendIndexEdit(writer, writer->index, LOG_INDEX_SLOT, checkpoint))
             return 0;
@@ -577,18 +632,8 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
             return 0;
     }
 
-    if (bitmaps) {
-        for (i = 0; i < bitmaps->count; ++i) {
-            const struct NTFSNativeBitmap *map = &bitmaps->maps[i];
-            unsigned j;
-
-            for (j = 0; j < i; ++j)
-                if (bitmaps->maps[j].reference == map->reference && bitmaps->maps[j].type == map->type)
-                    break;
-            if (!AppendBitmapUpdate(writer, map, LOG_INDEX_SLOT + LOG_OPERATION_BYTES * (j + indexes), checkpoint, j == i))
-                return 0;
-        }
-    }
+    if (!AppendBitmapChanges(writer, bitmaps, early, maps, indexes, checkpoint))
+        return 0;
 
     /* Retaining an index block can release several runs. Log the bitmap
      * changes with the parent so the final page can hold both INDX images. */
@@ -1348,7 +1393,8 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
     if (!count || log_count > NTFS_NATIVE_RECORDS ||
         source->size < NTFS_WRITE_LOG_HOME + (log_count + 1) * NTFS_WRITE_LOG_PAGE ||
         (index && index->bitmap_first && (count != (second_index ? 1u : 2u) || allocation)) ||
-        (index && !index->bitmap_first && bitmaps && bitmaps->count > NTFS_NATIVE_INDEX_BITMAPS) ||
+        (index && !index->bitmap_first && bitmaps && bitmaps->count > NTFS_NATIVE_INDEX_BITMAPS &&
+         !SplitBitmapPages(count, bitmaps, index, second_index)) ||
         (second_index && (!index || count != 1 || (!index->bitmap_first && bitmaps && bitmaps->count) ||
                           index->physical == second_index->physical ||
                           index->bytes > LOG_EARLY_INDEX_PREFIX)) ||
@@ -1370,7 +1416,8 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
         !IndexOutsideChangedClusters(image, index, bitmaps) || !IndexOutsideChangedClusters(image, second_index, bitmaps))
         goto done;
     preceding = PrecedingLogPages(source->size, log_count, 1);
-    if ((second_index || (index && index->bitmap_first)) && preceding != log_count)
+    if ((second_index || (index && index->bitmap_first) ||
+         SplitBitmapPages(count, bitmaps, index, second_index)) && preceding != log_count)
         goto done;
     scratch = calloc(2 + preceding + log_count, NTFS_WRITE_LOG_PAGE);
     if (!scratch)
@@ -1427,7 +1474,8 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
     if (source->size < writer.page.home + (log_count + 1) * NTFS_WRITE_LOG_PAGE)
         goto done;
     preceding = PrecedingLogPages(source->size, log_count, writer.page.major);
-    if ((second_index || (index && index->bitmap_first)) && preceding != log_count)
+    if ((second_index || (index && index->bitmap_first) ||
+         SplitBitmapPages(count, bitmaps, index, second_index)) && preceding != log_count)
         goto done;
     previous = page - preceding * NTFS_WRITE_LOG_PAGE;
     step = UINT64_C(1) << LogOffsetBits(source->size);
