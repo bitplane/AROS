@@ -256,16 +256,23 @@ struct NTFSNativeResizeRoot {
     uint8_t before[NTFS_NATIVE_FILE_BYTES], after[NTFS_NATIVE_FILE_BYTES];
 };
 
+struct NTFSNativeResizeExtent {
+    uint64_t reference;
+    uint8_t before[NTFS_NATIVE_FILE_BYTES], after[NTFS_NATIVE_FILE_BYTES];
+};
+
 struct NTFSNativeResizeIndexes {
     struct NTFSNativeResizeRoot *roots[NTFS_NATIVE_NAME_EDITS];
     struct NTFSNativeIndexEdit *leaves[NTFS_NATIVE_NAME_EDITS];
     struct NTFSResidentWrite changes[NTFS_NATIVE_RESIZE_PAGES];
     struct NTFSNativeDataRun *allocation_runs;
+    struct NTFSNativeResizeExtent *extent, *name_extent;
     unsigned leaf_count;
 };
 
 unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
                                         uint16_t, struct NTFSNativeResizeIndexes *);
+int NTFSLogImageIsNameExtent(const uint8_t *);
 int NTFSLogImageRestoreResizeRoot(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                  struct NTFSNativeResizeIndexes *, uint64_t, const uint8_t *);
 struct NTFSNativeIndexNameUndo {

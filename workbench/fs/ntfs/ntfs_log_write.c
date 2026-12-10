@@ -1796,6 +1796,8 @@ static void FreeResizeIndexes(struct NTFSNativeResizeIndexes *indexes)
     for (i = 0; i < indexes->leaf_count; ++i)
         free(indexes->leaves[i]);
     free(indexes->allocation_runs);
+    free(indexes->extent);
+    free(indexes->name_extent);
 }
 
 int NTFSCommitResidentWrite(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
@@ -1922,9 +1924,6 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
     count = NTFSLogImageLoadResizeIndexes(image, resize, id, sequence, indexes);
     if (!count)
         goto done;
-    home = malloc(count * NTFS_NATIVE_FILE_BYTES);
-    if (!home)
-        goto done;
     resident = size <= NTFS_NATIVE_FILE_BYTES && NTFSLogImagePlanResize(image, resize, size, indexes);
     if (resident) {
         const struct NTFSResidentWrite *file = &indexes->changes[0];
@@ -1942,6 +1941,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         if (data && (offset > plan.old_size || size <= plan.old_size))
             goto done;
         allocation.before = resize->before[0];
+        count += (indexes->extent != NULL) + (indexes->name_extent != NULL);
     }
     for (i = 0; unchanged && i < count; ++i)
         unchanged = !memcmp(indexes->changes[i].before_record, indexes->changes[i].after_record, NTFS_NATIVE_FILE_BYTES);
@@ -1955,7 +1955,8 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
             result = NTFS_NATIVE_RESIZE_COMPLETE;
         goto done;
     }
-    if (!CommitRecordBatch(io, image, indexes->changes, count, home, &bitmaps,
+    home = malloc(count * NTFS_NATIVE_FILE_BYTES);
+    if (!home || !CommitRecordBatch(io, image, indexes->changes, count, home, &bitmaps,
                            resident ? NULL : &allocation, indexes->leaves, indexes->leaf_count))
         goto done;
     memcpy(committed, home, NTFS_NATIVE_FILE_BYTES);
@@ -2865,9 +2866,27 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
                 !NativeUpdateFileNumber(image, work->logged + LOG_DATA + LOG_HEADER, &parent))
                 goto done;
             memcpy(record, update.undo_data, NTFS_NATIVE_FILE_BYTES);
-            if ((writer->raw_files && !NTFSDecodeLoggedFile(record, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files)) ||
-                !NTFSLogImageRestoreResizeRoot(image, edit, indexes, parent, record))
+            if (writer->raw_files && !NTFSDecodeLoggedFile(record, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files))
                 goto done;
+            if (NTFSGet64(record + 32)) {
+                uint64_t base = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
+                struct NTFSNativeResizeExtent **owner = NTFSLogImageIsNameExtent(record) ?
+                    &indexes->name_extent : &indexes->extent;
+                struct NTFSNativeResizeExtent *extension;
+
+                if (!writer->raw_files || *owner || NTFSGet64(record + 32) != base ||
+                    !(extension = malloc(sizeof(*extension))))
+                    goto done;
+                *owner = extension;
+                extension->reference = parent | (uint64_t)NTFSGet16(record + 16) << 48;
+                memcpy(extension->before, record, NTFS_NATIVE_FILE_BYTES);
+                memcpy(extension->after, update.redo_data, NTFS_NATIVE_FILE_BYTES);
+                if (!NTFSDecodeLoggedFile(extension->after, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files) ||
+                    NTFSGet64(extension->after + 32) != base)
+                    goto done;
+            } else if (!NTFSLogImageRestoreResizeRoot(image, edit, indexes, parent, record)) {
+                goto done;
+            }
             ++files;
             next = PageLinksToNext(work->logged, end);
         }
@@ -2876,7 +2895,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
     }
     if (page == NTFS_NATIVE_RESIZE_PAGES)
         goto done;
-    if (NTFSLogImageDateEdit(edit->before[0], work->scratch, &time)) {
+    if (!indexes->extent && !indexes->name_extent && NTFSLogImageDateEdit(edit->before[0], work->scratch, &time)) {
         int changed;
 
         if (!NTFSLogImagePlanDate(image, edit, id, time, indexes, &changed) || !changed)
@@ -2887,7 +2906,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
         if (NTFSLogImagePlanProtection(image, edit, id, protection, indexes, &changed) !=
             NTFS_NATIVE_RESIZE_COMPLETE || !changed)
             goto done;
-    } else if (NTFSLogImageAllocationEdit(image, edit->before[0], work->scratch)) {
+    } else if (indexes->extent || indexes->name_extent || NTFSLogImageAllocationEdit(image, edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan;
 
         if (NTFSLogImagePlanAllocation(image, edit, id, 0, work->scratch, &plan, &work->bitmaps, indexes) !=
