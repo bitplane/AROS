@@ -1986,6 +1986,59 @@ done:
     return result;
 }
 
+enum NTFSNativeCreate NTFSCommitLink(const struct NTFSNativeIO *io, const struct NTFSNativeNewFile *link,
+                                      uint64_t id, uint16_t sequence, uint8_t *committed, unsigned *ordinal,
+                                      int64_t *cluster_delta, struct NTFSNativeIndexPositions **positions)
+{
+    struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
+    struct NTFSNativeFileEdit *edit = NULL;
+    struct NTFSNativeIndexEdit *index = NULL;
+    struct NTFSNativeIndexReplacement *rewrite = NULL;
+    struct NTFSNativeBitmaps bitmaps = {0};
+    struct NTFSNativeNewFile request = *link;
+    struct AllocationWrite allocation = {0};
+    enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
+
+    if (!image || !io->image.write || !io->image.flush || !NTFSLogImageCanRecover(image))
+        goto done;
+    edit = malloc(sizeof(*edit));
+    if (!edit || !NTFSLogImageLoadLink(image, edit, id, &request.name.parent) ||
+        NTFSGet16(edit->before[0] + 16) != sequence)
+        goto done;
+    result = NTFSLogImagePlanLink(image, edit, id, &request, ordinal, NULL, NULL, NULL, NULL);
+    if (result != NTFS_NATIVE_CREATE_COMPLETE && result != NTFS_NATIVE_CREATE_EXISTS) {
+        index = malloc(sizeof(*index));
+        if (index && NTFSLogImageLoadLinkLeaf(image, edit, &request.name, index, NULL, 0))
+            result = NTFSLogImagePlanLink(image, edit, id, &request, ordinal, index, NULL, NULL, NULL);
+        if (result != NTFS_NATIVE_CREATE_COMPLETE) {
+            free(index);
+            index = NULL;
+            if (result != NTFS_NATIVE_CREATE_EXISTS)
+                result = NTFSLogImagePlanLink(image, edit, id, &request, ordinal, NULL, &bitmaps, &rewrite, NULL);
+        }
+    }
+    if (result != NTFS_NATIVE_CREATE_COMPLETE)
+        goto done;
+    if (rewrite) {
+        allocation.plan = &rewrite->allocation;
+        allocation.data = rewrite->blocks;
+    }
+    if (!CommitResidentRecords(io, image, edit->changes, index ? 1 : 2, committed, &bitmaps,
+                               rewrite ? &allocation : NULL, index, NULL)) {
+        result = NTFS_NATIVE_CREATE_UNSUPPORTED;
+    } else if (rewrite) {
+        *cluster_delta = (int64_t)rewrite->allocation.clusters - rewrite->replaced;
+        *positions = rewrite->positions;
+        rewrite->positions = NULL;
+    }
+done:
+    FreeRenameIndex(rewrite);
+    free(index);
+    free(edit);
+    NTFSCloseLogImage(image);
+    return result;
+}
+
 enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *io, const struct NTFSNativeNewFile *file,
                                       NTFSReserveCreated reserve, void *context, uint8_t *committed, int64_t *index_clusters,
                                       unsigned *pivot_ordinal, struct NTFSNativeIndexPositions **positions)
@@ -2494,10 +2547,10 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         change.after = after + change.value_offset;
     } else {
         struct NTFSNativeName target;
-        struct NTFSNativeNewFile created;
+        struct NTFSNativeNewFile created, link;
         unsigned i, ordinal, planned, instance = UINT32_MAX, expected = NTFS_RESIZE_RECORDS;
         struct NTFSNativeIndexEdit *from = NULL, *to = NULL;
-        int deleting, rename, retained_delete = 0;
+        int deleting, linking, rename, retained_delete = 0;
 
         if (creating && !NTFSLogImageCreateTarget(after, &created))
             goto done;
@@ -2505,7 +2558,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             NTFSLogImageUnlinkInstance(edit->before[0], work->scratch, &instance));
         if (deleting && !(expected = NTFSLogImageDeleteRecordCount(edit->before[0])))
             goto done;
-        rename = !creating && !deleting && NTFSLogImageRenameTarget(edit, work->scratch, &target, &expected);
+        linking = !creating && !deleting && NTFSLogImageLinkTarget(edit->before[0], work->scratch, &link);
+        rename = !creating && !deleting && !linking && NTFSLogImageRenameTarget(edit, work->scratch, &target, &expected);
         if (source->size < NTFSNativeLogHome(work->major) + (expected + 1) * NTFS_WRITE_LOG_PAGE)
             goto done;
         for (i = 1; i < expected; ++i) {
@@ -2531,7 +2585,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                 if (raw_parent &&
                     !NTFSDecodeLoggedFile(edit->before[i], NTFS_NATIVE_FILE_BYTES, &writer->decoded_files))
                     goto done;
-                if (i == 1 && raw_parent && ((creating || deleting) ? expected == 2 : rename)) {
+                if (i == 1 && raw_parent && ((creating || deleting) ? expected == 2 : rename || linking)) {
                     /* Reuse the restart buffer until transaction verification
                      * finishes. A redo may name staged index blocks. */
                     memcpy(work->clean, update.redo_data, NTFS_NATIVE_FILE_BYTES);
@@ -2591,6 +2645,11 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                     NTFSLogImagePlanIndexCreate(image, edit, id, &created, &work->bitmaps.maps[0], &ordinal,
                                                 work->index, update.undo_data, update.undo_bytes) !=
                     NTFS_NATIVE_CREATE_COMPLETE)
+                    goto done;
+            } else if (linking) {
+                work->index = malloc(sizeof(*work->index));
+                if (!work->index ||
+                    !NTFSLogImageLoadLinkLeaf(image, edit, &link.name, work->index, update.undo_data, update.undo_bytes))
                     goto done;
             } else if (rename) {
                 uint64_t owner = NTFSGet64(work->logged + LOG_DATA + LOG_HEADER + 56);
@@ -2655,6 +2714,10 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                 writer->index = work->index;
                 writer->second_index = work->second_index;
             }
+        } else if (linking) {
+            if (NTFSLogImagePlanLink(image, edit, id, &link, &ordinal, work->index, &work->bitmaps,
+                                     saved_parent ? &promotion : NULL, saved_parent) != NTFS_NATIVE_CREATE_COMPLETE)
+                goto done;
         } else if (rename) {
             if (NTFSLogImagePlanRename(image, edit, id, &target, &planned, &ordinal, from, to,
                                         &work->bitmaps, saved_parent ? &promotion : NULL,

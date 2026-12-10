@@ -459,7 +459,15 @@ LONG UpdateListedLink(struct DirHandle *dir, UQUAD parent, struct ListedName nam
     UBYTE *entry, bit = 1u << (record % 8);
     BOOL seen;
 
-    if (dir->ioh.first_cluster != parent || !dir->listed_records || record / 8 >= dir->listed_bytes)
+    if (dir->ioh.first_cluster != parent)
+        return 0;
+    if (multiple && dir->ioh.data->native_logging && dir->listed_name_limit) {
+        struct ListedName single = { .reference = name.reference };
+
+        if (ListedNameSlot(dir->listed_names, dir->listed_name_limit, single)->reference)
+            return RememberListedName(dir, name, &seen);
+    }
+    if (!dir->listed_records || record / 8 >= dir->listed_bytes)
         return 0;
     entry = &dir->listed_records[record / 8];
     if (multiple) {

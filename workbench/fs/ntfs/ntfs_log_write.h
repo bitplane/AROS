@@ -187,6 +187,16 @@ typedef int (*NTFSReserveCreated)(void *, uint64_t, unsigned, uint64_t, const ui
 enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *, const struct NTFSNativeNewFile *,
                                        NTFSReserveCreated, void *, uint8_t *, int64_t *, unsigned *,
                                        struct NTFSNativeIndexPositions **);
+enum NTFSNativeCreate NTFSCommitLink(const struct NTFSNativeIO *, const struct NTFSNativeNewFile *,
+                                     uint64_t, uint16_t, uint8_t *, unsigned *, int64_t *,
+                                     struct NTFSNativeIndexPositions **);
+int NTFSLogImageLoadLink(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, uint64_t *);
+int NTFSLogImageLoadLinkLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, const struct NTFSNativeName *,
+                             struct NTFSNativeIndexEdit *, const uint8_t *, unsigned);
+int NTFSLogImageLinkTarget(const uint8_t *, const uint8_t *, struct NTFSNativeNewFile *);
+enum NTFSNativeCreate NTFSLogImagePlanLink(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
+                                           const struct NTFSNativeNewFile *, unsigned *, struct NTFSNativeIndexEdit *,
+                                           struct NTFSNativeBitmaps *, struct NTFSNativeIndexReplacement **, const uint8_t *);
 enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t *);
 enum NTFSNativeCreate NTFSCommitMFTGrowth(const struct NTFSNativeIO *, int64_t *);
 enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,

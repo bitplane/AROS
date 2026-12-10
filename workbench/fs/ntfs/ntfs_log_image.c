@@ -7455,6 +7455,184 @@ done:
     return result;
 }
 
+int NTFSLogImageLoadLink(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit, uint64_t id,
+                         uint64_t *parent)
+{
+    return ReadNativeFile(image, edit->before[0], id) && NTFSLogImageLoadCreateParent(image, edit, parent);
+}
+
+int NTFSLogImageLoadLinkLeaf(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                             const struct NTFSNativeName *name, struct NTFSNativeIndexEdit *leaf,
+                             const uint8_t *saved, unsigned saved_bytes)
+{
+    uint64_t parent = name->parent;
+
+    return (!saved || (NTFSLogImageLoadCreateParent(image, edit, &parent) && parent == name->parent)) &&
+        LoadNativeLeaf(image, edit->before[1], name, leaf, saved, saved_bytes, 0);
+}
+
+int NTFSLogImageLinkTarget(const uint8_t *before, const uint8_t *after, struct NTFSNativeNewFile *link)
+{
+    const uint8_t *name, *alias;
+    unsigned bytes, count = NTFSGet16(before + 18);
+
+    if (!count || count >= 1024 || NTFSGet16(after + 18) != count + 1 ||
+        !(name = NamespaceFileName(after, NTFSGet16(before + 40), &bytes, NULL, &alias)) ||
+        alias || name[65] != NTFS_NAME_POSIX)
+        return 0;
+    *link = (struct NTFSNativeNewFile){ .name = NativeNameFromValue(name), .time = NTFSGet64(name + 24) };
+    return 1;
+}
+
+static int BuildLinkRecord(struct NTFSNativeFileEdit *edit, const struct NTFSNativeNewFile *link,
+                            uint8_t *entry)
+{
+    const uint8_t *before = edit->before[0], *info = NULL, *name = NULL, *alias;
+    uint8_t *file = edit->after[0], attr[24 + ((FILE_NAME_BYTES + 2 * 255 + 7) & ~7u)] = {0};
+    uint8_t *next = attr, *value;
+    unsigned first, used, pos, bytes, insert, instance = NTFSGet16(before + 40);
+    unsigned count = NTFSGet16(before + 18), key_bytes = FILE_NAME_BYTES + 2 * link->name.units;
+    uint64_t allocated = 0, size = 0;
+    int have_data = 0;
+    struct NTFSLogPatch patch;
+
+    if (!count || count >= 1024 || instance == UINT16_MAX || !FileBounds(before, &first, &used))
+        return 0;
+    insert = first;
+    for (pos = first; (bytes = AttributeSize(before + pos, used - pos)) != 0; pos += bytes) {
+        const uint8_t *a = before + pos;
+        unsigned type = NTFSGet32(a), value_bytes;
+
+        if (type == ATTRIBUTE_LIST || NTFSGet16(a + 14) == instance)
+            return 0;
+        if (type == 0x10) {
+            if (info || !(info = ResidentValue(a, bytes, &value_bytes)) || value_bytes < 36)
+                return 0;
+        } else if (type == ATTRIBUTE_NAME && !name) {
+            name = NamespaceFileName(before, count == 1 ? UINT32_MAX : NTFSGet16(a + 14),
+                                     &value_bytes, NULL, &alias);
+            if (!name || alias)
+                return 0;
+        } else if (type == ATTRIBUTE_DATA && !a[9]) {
+            if (have_data || NTFSGet16(a + 12))
+                return 0;
+            if (a[8]) {
+                if (bytes < 64 || NTFSGet64(a + 16))
+                    return 0;
+                allocated = NTFSGet64(a + 40);
+                size = NTFSGet64(a + 48);
+                if (size > allocated)
+                    return 0;
+            } else {
+                if (!ResidentValue(a, bytes, &value_bytes))
+                    return 0;
+                size = value_bytes;
+                allocated = (value_bytes + 7u) & ~7u;
+            }
+            have_data = 1;
+        }
+        if (type <= ATTRIBUTE_NAME)
+            insert = pos + bytes;
+    }
+    if (!info || !name || !have_data || used - pos < 4 || NTFSGet32(before + pos) != UINT32_MAX)
+        return 0;
+    value = AppendCreateAttribute(&next, ATTRIBUTE_NAME, instance, key_bytes, 0);
+    memcpy(value, name, FILE_NAME_BYTES);
+    NTFSPut64(value, link->name.parent);
+    memcpy(value + 8, info, 32);
+    NTFSPut64(value + 24, link->time);
+    NTFSPut64(value + 40, allocated);
+    NTFSPut64(value + 48, size);
+    NTFSPut32(value + 56, NTFSGet32(info + 32));
+    value[64] = link->name.units;
+    value[65] = link->name.name_space;
+    memcpy(value + FILE_NAME_BYTES, link->name.text, 2 * link->name.units);
+
+    memcpy(file, before, FILE_RECORD_BYTES);
+    NTFSPut64(file + (info - before) + 16, link->time);
+    patch = (struct NTFSLogPatch){ .operation = NTFS_LOG_CREATE_ATTRIBUTE, .record_offset = insert,
+        .data = attr, .bytes = next - attr };
+    if (!NTFSLogPatchFile(file, FILE_RECORD_BYTES, &patch) ||
+        !NTFSOrderFileNames(file, edit->after[2], FILE_RECORD_BYTES))
+        return 0;
+    NTFSPut16(file + 18, count + 1);
+    NTFSPut16(entry + 8, (16u + key_bytes + 7u) & ~7u);
+    NTFSPut16(entry + 10, key_bytes);
+    memcpy(entry + 16, value, key_bytes);
+    return 1;
+}
+
+enum NTFSNativeCreate NTFSLogImagePlanLink(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                           uint64_t id, const struct NTFSNativeNewFile *link, unsigned *ordinal,
+                                           struct NTFSNativeIndexEdit *leaf, struct NTFSNativeBitmaps *bitmaps,
+                                           struct NTFSNativeIndexReplacement **rewrite, const uint8_t *saved)
+{
+    uint8_t *parent = edit->after[1], *index, *value;
+    uint8_t entry[16 + ((FILE_NAME_BYTES + 2 * 255 + 7) & ~7u)] = {0};
+    uint64_t parent_id = link->name.parent & NTFS_REFERENCE_RECORD;
+    unsigned bytes, first, used, sequence = NTFSGet16(edit->before[0] + 16);
+    struct RenameIndexScan *scan;
+    enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
+
+    if (!sequence || parent_id == id || !UserDirectoryNumber(parent_id) ||
+        NTFSGet16(edit->before[0] + 22) != NTFS_RECORD_IN_USE || link->name.name_space != NTFS_NAME_POSIX ||
+        !ValidRenameName(link->name.text, link->name.units) ||
+        !NativeFileRecord(image, edit->before[0], id, NULL, NTFSGet16(edit->before[0] + 18)) ||
+        !DirectoryRecordMatches(edit->before[1], link->name.parent, &first, &used) ||
+        (leaf && leaf->reference != link->name.parent) || !BuildLinkRecord(edit, link, entry))
+        return result;
+    NTFSPut64(entry, id | (uint64_t)sequence << 48);
+    if (!DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
+        (!leaf && !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], parent_id)))
+        return result;
+    edit->changes[0].after_record = edit->after[0];
+    edit->changes[1].after_record = parent;
+    memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
+    index = leaf ? leaf->after : ResidentDirectoryIndex(parent, link->name.parent);
+    if (index) {
+        scan = calloc(1, sizeof(*scan));
+        if (!scan)
+            return result;
+        scan->name = &link->name;
+        scan->shared_reference = 1;
+        value = leaf ? index : index + NTFSGet16(index + 20);
+        bytes = leaf ? sizeof(leaf->after) : NTFSGet32(index + 16);
+        if (!InitLogCollation(&scan->collation, image) ||
+            !NTFSLogIndexNamesInOrder(leaf ? index : parent,
+                                      leaf ? sizeof(leaf->after) : FILE_RECORD_BYTES,
+                                      leaf ? 0 : index - parent, !leaf, NTFSLogCompareIndexKeys, &scan->collation) ||
+            !NTFSLogVisitIndexKeys(value, bytes, !leaf, FindRenamePosition, scan)) {
+            result = scan->conflict ? NTFS_NATIVE_CREATE_EXISTS : NTFS_NATIVE_CREATE_UNSUPPORTED;
+        } else if (PatchDirectoryEntry(parent, index, leaf != NULL, scan->insert, entry, NTFSGet16(entry + 8))) {
+            if (leaf)
+                leaf->bytes = 24 + NTFSGet32(leaf->after + 28);
+            if (!leaf || leaf->bytes <= NTFS_NATIVE_INDEX_PREFIX) {
+                *ordinal = scan->ordinal + (leaf ? leaf->ordinal_base : 0);
+                result = NTFS_NATIVE_CREATE_COMPLETE;
+            }
+        } else {
+            result = NTFS_NATIVE_CREATE_NO_SPACE;
+        }
+        free(scan);
+        if (result == NTFS_NATIVE_CREATE_COMPLETE || result == NTFS_NATIVE_CREATE_EXISTS)
+            return result;
+    }
+    if (!leaf && rewrite) {
+        enum NTFSNativeRename repacked;
+
+        memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
+        repacked = RepackRenameDestination(image, parent, &link->name, NTFSGet64(entry), entry,
+                                           bitmaps, rewrite, saved, ordinal);
+        if (repacked == NTFS_NATIVE_RENAME_COMPLETE)
+            return NTFS_NATIVE_CREATE_COMPLETE;
+        if (repacked == NTFS_NATIVE_RENAME_EXISTS)
+            return NTFS_NATIVE_CREATE_EXISTS;
+        if (repacked == NTFS_NATIVE_RENAME_NO_SPACE)
+            return NTFS_NATIVE_CREATE_NO_SPACE;
+    }
+    return result;
+}
+
 struct IndexMountView {
     const struct NTFSLogSource *source;
     const struct NTFSNativeIndexEdit *indexes[2];
