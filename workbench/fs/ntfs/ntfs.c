@@ -302,7 +302,7 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
 
     if (mft->mftrec_no < MFT_FIRST_USER_RECORD ||
         !ValidateMFTRecord(record, volume->mft_size << SECTORSIZE_SHIFT) ||
-        AROS_LE2WORD(record->link_count) != 1 ||
+        !record->link_count || (!volume->native_logging && AROS_LE2WORD(record->link_count) != 1) ||
         (AROS_LE2WORD(record->flags) & FILERECORD_NAME_INDEX_PRESENT))
         return ERROR_NOT_IMPLEMENTED;
 

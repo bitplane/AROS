@@ -2667,7 +2667,7 @@ int NTFSLogImageDescribeResident(const struct NTFSLogImage *image, struct NTFSRe
     if (id < 16 || id > UINT32_MAX)
         return 0;
     if (!FileBounds(record, &first, &used) || NTFSGet16(record + 22) != NTFS_RECORD_IN_USE ||
-        NTFSGet16(record + 18) != 1 || NTFSGet32(record + 44) != id || NTFSGet64(record + 32))
+        !NTFSGet16(record + 18) || NTFSGet32(record + 44) != id || NTFSGet64(record + 32))
         return 0;
     for (pos = first; (length = AttributeSize(record + pos, used - pos)) != 0; pos += length) {
         const uint8_t *attr = record + pos;
@@ -3981,7 +3981,7 @@ static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t referenc
 
     if (id < 16 || !(reference >> 48) ||
         !ReadFileRecord(image, reference, record, &source.first, &source.used) ||
-        !FileRecordNumberMatches(record, id) || NTFSGet16(record + 18) != 1 ||
+        !FileRecordNumberMatches(record, id) || !NTFSGet16(record + 18) ||
         NTFSGet16(record + 22) != NTFS_RECORD_IN_USE || NTFSGet64(record + 32))
         return 0;
 
