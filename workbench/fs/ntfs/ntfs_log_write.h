@@ -231,19 +231,23 @@ int NTFSLogImageLoadNamespaceFile(const struct NTFSLogImage *, struct NTFSNative
 int NTFSLogImageUnlinkInstance(const uint8_t *, const uint8_t *, unsigned *);
 int NTFSLogImageLoadParentLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                unsigned, struct NTFSNativeIndexEdit **, const uint8_t *, unsigned);
-unsigned NTFSLogImageResizeRecordCount(const uint8_t *);
-unsigned NTFSLogImageLoadResizeFile(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t);
-int NTFSLogImageLoadResizeIndex(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
-                                uint64_t, struct NTFSNativeIndexEdit **, const uint8_t *, unsigned);
-int NTFSLogImageLoadSecondResizeIndex(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
-                                      struct NTFSNativeIndexEdit *, struct NTFSNativeIndexEdit **,
-                                      const uint8_t *, unsigned);
+struct NTFSNativeResizeIndexes {
+    struct NTFSNativeIndexEdit *leaves[2];
+    unsigned resident;
+};
+
+unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
+                                        struct NTFSNativeResizeIndexes *);
+int NTFSLogImageRestoreResizeRoot(struct NTFSNativeFileEdit *, struct NTFSNativeResizeIndexes *,
+                                 uint64_t, const uint8_t *);
+int NTFSLogImageRestoreResizeLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                 struct NTFSNativeResizeIndexes *, uint64_t, const uint8_t *, unsigned);
 int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, unsigned,
-                           struct NTFSNativeIndexEdit *, struct NTFSNativeIndexEdit *);
+                           const struct NTFSNativeResizeIndexes *);
 int NTFSLogImageAllocationEdit(const uint8_t *, const uint8_t *);
 enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                                 uint64_t, uint64_t, const uint8_t *, struct NTFSNativeAllocation *,
-                                                struct NTFSNativeBitmaps *, struct NTFSNativeIndexEdit *, struct NTFSNativeIndexEdit *);
+                                                struct NTFSNativeBitmaps *, const struct NTFSNativeResizeIndexes *);
 enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *, uint64_t, uint16_t, unsigned, int64_t *,
                                        unsigned *, unsigned *, struct NTFSNativeIndexPositions **);
 unsigned NTFSLogImageDeleteRecordCount(const uint8_t *);

@@ -1750,9 +1750,11 @@ static int CheckListedIndexExtent(void *context, const uint8_t *attr, unsigned b
 }
 
 static int OwnsIndexBlock(const struct NTFSLogImage *image, uint64_t reference,
-                          uint64_t at, uint64_t physical, unsigned bytes, int reparse)
+                          uint64_t at, uint64_t physical, unsigned bytes, int reparse,
+                          const uint8_t *preimage)
 {
-    uint8_t record[FILE_RECORD_BYTES];
+    uint8_t current[FILE_RECORD_BYTES];
+    const uint8_t *record = preimage ? preimage : current;
     const uint8_t *attrs[2] = {NULL, NULL}, *list = NULL;
     const uint8_t *name = reparse ? ReparseIndexName : FilenameIndexName;
     unsigned units = (reparse ? sizeof(ReparseIndexName) : sizeof(FilenameIndexName)) / 2;
@@ -1764,7 +1766,10 @@ static int OwnsIndexBlock(const struct NTFSLogImage *image, uint64_t reference,
 
     if (!bytes || bytes != image->geometry.index_bytes || at % bytes ||
         !NTFSLogImageRange(image, physical, bytes) || OverlapsStream(image, &image->mft, physical, bytes) ||
-        !ReadFileRecord(image, reference, record, &first, &used) || NTFSGet64(record + 32) ||
+        (preimage ? (!FileBounds(record, &first, &used) || NTFSGet16(record + 16) != reference >> 48 ||
+                     !(NTFSGet16(record + 22) & NTFS_RECORD_IN_USE)) :
+                    !ReadFileRecord(image, reference, current, &first, &used)) ||
+        NTFSGet64(record + 32) ||
         (reparse ? !ReparseIndexOwner(image, reference, record) : !(NTFSGet16(record + 22) & NTFS_RECORD_DIRECTORY)))
         return 0;
     for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
@@ -1816,13 +1821,13 @@ static int OwnsIndexBlock(const struct NTFSLogImage *image, uint64_t reference,
 int NTFSLogImageOwnsIndexBlock(const struct NTFSLogImage *image, uint64_t reference,
                                uint64_t at, uint64_t physical, unsigned bytes)
 {
-    return OwnsIndexBlock(image, reference, at, physical, bytes, 0);
+    return OwnsIndexBlock(image, reference, at, physical, bytes, 0, NULL);
 }
 
 int NTFSLogImageOwnsReparseIndexBlock(const struct NTFSLogImage *image, uint64_t reference,
                                       uint64_t at, uint64_t physical, unsigned bytes)
 {
-    return OwnsIndexBlock(image, reference, at, physical, bytes, 1);
+    return OwnsIndexBlock(image, reference, at, physical, bytes, 1, NULL);
 }
 
 /* Resolve the original allocation bitmap independently of the verified
@@ -3151,7 +3156,7 @@ static int CollectResizeKeys(uint8_t *parent, struct NTFSNativeIndexEdit *leaf, 
 {
     const uint64_t owner = names->parents[group];
     struct SizeIndexKeys match = { .names = names, .reference = reference, .parent = owner, .keys = keys };
-    uint8_t *index = leaf ? leaf->after : DirectoryIndexRoot(parent, owner, names->parent_count == 1);
+    uint8_t *index = leaf ? leaf->after : DirectoryIndexRoot(parent, owner, 1);
     unsigned bytes;
 
     if (!index || (leaf && leaf->reference != owner))
@@ -3162,20 +3167,6 @@ static int CollectResizeKeys(uint8_t *parent, struct NTFSNativeIndexEdit *leaf, 
     return NTFSLogVisitIndexKeys(index, bytes, !leaf, FindSizeIndexKey, &match);
 }
 
-static int FindResizeKeys(uint8_t *parent, struct NTFSNativeIndexEdit *leaf, struct NTFSNativeIndexEdit *second,
-                           const struct NativeSizeNames *names, unsigned group, uint64_t reference, uint8_t **keys)
-{
-    unsigned i;
-
-    if (!CollectResizeKeys(parent, leaf, names, group, reference, keys) ||
-        (second && !CollectResizeKeys(parent, second, names, group, reference, keys)))
-        return 0;
-    for (i = 0; i < names->count; ++i)
-        if (NTFSGet64(names->name[i]) == names->parents[group] && !keys[i])
-            return 0;
-    return 1;
-}
-
 static int UserDirectoryNumber(uint64_t number)
 {
     return number == ROOT_FILE_RECORD || (number >= 16 && number <= UINT32_MAX);
@@ -3183,41 +3174,51 @@ static int UserDirectoryNumber(uint64_t number)
 
 static int PrepareResizeDirectories(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                      const struct NativeSizeNames *names, uint64_t id,
-                                     const struct NTFSNativeIndexEdit *leaf)
+                                     const struct NTFSNativeResizeIndexes *indexes)
 {
-    unsigned i;
+    unsigned i, count = 1;
 
-    if (leaf && names->parent_count != 1)
-        return 0;
     for (i = 0; i < names->parent_count; ++i) {
         uint64_t number = names->parents[i] & NTFS_REFERENCE_RECORD;
         unsigned slot = i + 1;
 
-        if (!UserDirectoryNumber(number) || number == id ||
-            (!leaf && !DescribeLogFileRecord(image, &edit->changes[slot], edit->before[slot], number)))
+        if (!UserDirectoryNumber(number) || number == id)
             return 0;
-        memcpy(edit->after[slot], edit->before[slot], FILE_RECORD_BYTES);
-        edit->changes[slot].after_record = edit->after[slot];
+        if (indexes->resident & (1u << i)) {
+            if (!DescribeLogFileRecord(image, &edit->changes[count], edit->before[slot], number))
+                return 0;
+            memcpy(edit->after[slot], edit->before[slot], FILE_RECORD_BYTES);
+            edit->changes[count++].after_record = edit->after[slot];
+        }
     }
     return 1;
 }
 
-static int UpdateNativeNameSizes(struct NTFSNativeFileEdit *edit, struct NTFSNativeIndexEdit *leaf,
-                                  struct NTFSNativeIndexEdit *second, const struct NativeSizeNames *names,
+static int UpdateNativeNameSizes(struct NTFSNativeFileEdit *edit, const struct NTFSNativeResizeIndexes *indexes,
+                                  const struct NativeSizeNames *names,
                                   uint64_t reference, unsigned data_offset,
                                   uint64_t allocated, uint64_t size)
 {
     uint8_t *keys[NATIVE_SIZE_NAMES] = {0}, *file = edit->after[0];
-    unsigned offsets[NATIVE_SIZE_NAMES], i;
+    unsigned offsets[NATIVE_SIZE_NAMES], i, j;
 
-    for (i = 0; i < names->parent_count; ++i)
-        if (!FindResizeKeys(edit->after[i + 1], leaf, second, names, i, reference, keys))
+    for (i = 0; i < names->parent_count; ++i) {
+        if ((indexes->resident & (1u << i)) &&
+            !CollectResizeKeys(edit->after[i + 1], NULL, names, i, reference, keys))
             return 0;
+        for (j = 0; j < 2 && indexes->leaves[j]; ++j) {
+            struct NTFSNativeIndexEdit *leaf = indexes->leaves[j];
+
+            if (leaf->reference == names->parents[i] &&
+                !CollectResizeKeys(NULL, leaf, names, i, reference, keys))
+                return 0;
+        }
+    }
     for (i = 0; i < names->count; ++i) {
         unsigned bytes = FILE_NAME_BYTES + 2u * names->name[i][64];
 
         offsets[i] = names->name[i] - edit->before[0];
-        if (offsets[i] > data_offset || bytes > data_offset - offsets[i])
+        if (!keys[i] || offsets[i] > data_offset || bytes > data_offset - offsets[i])
             return 0;
     }
     for (i = 0; i < names->count; ++i) {
@@ -3259,28 +3260,8 @@ static int ReadNativeFile(const struct NTFSLogImage *image, uint8_t *record, uin
         NTFSDecodeRecord(record, FILE_RECORD_BYTES, "FILE") == NTFS_RECORD_OK;
 }
 
-unsigned NTFSLogImageResizeRecordCount(const uint8_t *record)
-{
-    struct NativeSizeNames names = {0};
-
-    return ReadNativeSizeNames(record, &names) ? 1 + names.parent_count : 0;
-}
-
-unsigned NTFSLogImageLoadResizeFile(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit, uint64_t id)
-{
-    struct NativeSizeNames names = {0};
-    unsigned first, used, i;
-
-    if (!ReadNativeFile(image, edit->before[0], id) || !ReadNativeSizeNames(edit->before[0], &names))
-        return 0;
-    for (i = 0; i < names.parent_count; ++i)
-        if (!ReadFileRecord(image, names.parents[i], edit->before[i + 1], &first, &used))
-            return 0;
-    return 1 + names.parent_count;
-}
-
 int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *resize, unsigned size,
-                           struct NTFSNativeIndexEdit *leaf, struct NTFSNativeIndexEdit *second)
+                           const struct NTFSNativeResizeIndexes *indexes)
 {
     struct NTFSResidentWrite *file = &resize->changes[0];
     uint8_t *record = resize->after[0];
@@ -3292,7 +3273,7 @@ int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSNativeFi
     if (size > FILE_RECORD_BYTES || NTFSGet16(resize->before[0] + 4) < 48 ||
         !NTFSLogImageDescribeResident(image, file, resize->before[0], id) ||
         !ReadNativeSizeNames(resize->before[0], &names) ||
-        !PrepareResizeDirectories(image, resize, &names, id, leaf))
+        !PrepareResizeDirectories(image, resize, &names, id, indexes))
         return 0;
     reference = id | ((uint64_t)NTFSGet16(resize->before[0] + 16) << 48);
     memcpy(record, resize->before[0], FILE_RECORD_BYTES);
@@ -3323,7 +3304,7 @@ int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSNativeFi
         if (new_used < used)
             memset(record + new_used, 0, used - new_used);
     }
-    if (!UpdateNativeNameSizes(resize, leaf, second, &names, reference, pos, (size + 7u) & ~7u, size))
+    if (!UpdateNativeNameSizes(resize, indexes, &names, reference, pos, (size + 7u) & ~7u, size))
         return 0;
     file->after_record = record;
     return 1;
@@ -4657,7 +4638,7 @@ static int ReplaceAllocationAttribute(uint8_t *record, unsigned at, unsigned old
 enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                                 uint64_t id, uint64_t size, const uint8_t *logged_after,
                                                 struct NTFSNativeAllocation *plan, struct NTFSNativeBitmaps *changes,
-                                                struct NTFSNativeIndexEdit *leaf, struct NTFSNativeIndexEdit *second)
+                                                const struct NTFSNativeResizeIndexes *indexes)
 {
     const uint64_t cluster = image->geometry.cluster_bytes;
     uint8_t *file = edit->after[0];
@@ -4684,7 +4665,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
         *plan = old;
     }
     if (size > INT64_MAX || (old.resident_offset && size <= old.size) ||
-        !PrepareResizeDirectories(image, edit, &names, id, leaf))
+        !PrepareResizeDirectories(image, edit, &names, id, indexes))
         return result;
     reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
     memcpy(file, edit->before[0], FILE_RECORD_BYTES);
@@ -4717,7 +4698,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
      * list changes size, and the directory's duplicate gets both sizes. */
     if (!ReplaceAllocationAttribute(file, attr_at, attr_bytes, plan, cluster) ||
         !DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
-        !UpdateNativeNameSizes(edit, leaf, second, &names, reference, attr_at, clusters * cluster, size))
+        !UpdateNativeNameSizes(edit, indexes, &names, reference, attr_at, clusters * cluster, size))
         goto done;
     edit->changes[0].after_record = file;
     result = NTFS_NATIVE_RESIZE_COMPLETE;
@@ -7460,8 +7441,10 @@ static int ResolveNativeLeaf(const struct NTFSLogImage *image, const uint8_t *pa
     for (i = 0; i < runs->count; ++i) {
         if (cluster < runs->runs[i].clusters) {
             *physical = (runs->runs[i].lcn + cluster) * image->geometry.cluster_bytes;
-            ok = NTFSLogImageOwnsIndexBlock(image, name->parent, *vcn * image->geometry.cluster_bytes,
-                                            *physical, NTFS_NATIVE_INDEX_BYTES);
+            /* The parent can be its verified FILE preimage during
+             * replay of a change that also updated a root key. */
+            ok = OwnsIndexBlock(image, name->parent, *vcn * image->geometry.cluster_bytes,
+                                 *physical, NTFS_NATIVE_INDEX_BYTES, 0, parent);
             break;
         }
         cluster -= runs->runs[i].clusters;
@@ -7529,59 +7512,118 @@ int NTFSLogImageLoadParentLeaf(const struct NTFSLogImage *image, struct NTFSNati
     return PrepareParentLeaf(image, edit->before[1], &target, index, saved, saved_bytes);
 }
 
-int NTFSLogImageLoadResizeIndex(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
-                                uint64_t id, struct NTFSNativeIndexEdit **index,
-                                const uint8_t *saved, unsigned saved_bytes)
+unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                        uint64_t id, struct NTFSNativeResizeIndexes *indexes)
 {
-    unsigned first, used;
     struct NativeSizeNames names = {0};
     uint8_t *keys[NATIVE_SIZE_NAMES] = {0};
-    uint64_t reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
-    struct NTFSNativeName target;
+    unsigned first, used, group, i, leaves = 0, files = 1;
+    uint64_t reference;
 
-    if (!ReadNativeSizeNames(edit->before[0], &names))
+    if (!ReadNativeFile(image, edit->before[0], id) || !ReadNativeSizeNames(edit->before[0], &names))
         return 0;
-    if (names.parent_count > 1)
-        return !saved &&
-            FindResizeKeys(edit->before[1], NULL, NULL, &names, 0, reference, keys) &&
-            FindResizeKeys(edit->before[2], NULL, NULL, &names, 1, reference, keys);
-    target = NativeNameFromValue(names.name[0]);
-    if (saved) {
-        if (!ReadFileRecord(image, target.parent, edit->before[1], &first, &used))
+    reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
+    for (group = 0; group < names.parent_count; ++group) {
+        uint8_t *parent = edit->before[group + 1];
+        uint64_t owner = names.parents[group];
+
+        if (!ReadFileRecord(image, owner, parent, &first, &used))
             return 0;
-    } else if (FindResizeKeys(edit->before[1], NULL, NULL, &names, 0, reference, keys)) {
-        return 1;
+        if (DirectoryIndexRoot(parent, owner, 1) &&
+            !CollectResizeKeys(parent, NULL, &names, group, reference, keys))
+            return 0;
+        for (i = 0; i < names.count; ++i) {
+            if (NTFSGet64(names.name[i]) == owner && keys[i]) {
+                indexes->resident |= 1u << group;
+                ++files;
+                break;
+            }
+        }
+        for (i = 0; i < names.count; ++i) {
+            struct NTFSNativeIndexEdit *leaf;
+            struct NTFSNativeName target;
+
+            if (NTFSGet64(names.name[i]) != owner || keys[i])
+                continue;
+            if (leaves >= 2 || files + leaves >= NTFS_NATIVE_RECORDS)
+                return 0;
+            target = NativeNameFromValue(names.name[i]);
+            leaf = indexes->leaves[leaves++] = malloc(sizeof(*leaf));
+            if (!leaf || !LoadNativeLeaf(image, parent, &target, leaf, NULL, 0, 1) ||
+                !CollectResizeKeys(NULL, leaf, &names, group, reference, keys) || !keys[i])
+                return 0;
+        }
+        if (files + leaves > NTFS_NATIVE_RECORDS)
+            return 0;
     }
-    *index = malloc(sizeof(**index));
-    return *index && LoadNativeLeaf(image, edit->before[1], &target, *index, saved, saved_bytes, 1);
+    if (leaves == 2 && indexes->leaves[0]->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX) {
+        struct NTFSNativeIndexEdit *first_leaf = indexes->leaves[0];
+
+        indexes->leaves[0] = indexes->leaves[1];
+        indexes->leaves[1] = first_leaf;
+        if (indexes->leaves[0]->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX)
+            return 0;
+    }
+    return files;
 }
 
-int NTFSLogImageLoadSecondResizeIndex(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
-                                      uint64_t id, struct NTFSNativeIndexEdit *first, struct NTFSNativeIndexEdit **second,
-                                      const uint8_t *saved, unsigned saved_bytes)
+int NTFSLogImageRestoreResizeRoot(struct NTFSNativeFileEdit *edit, struct NTFSNativeResizeIndexes *indexes,
+                                 uint64_t id, const uint8_t *record)
 {
     struct NativeSizeNames names = {0};
-    uint8_t *keys[NATIVE_SIZE_NAMES] = {0};
-    struct NTFSNativeName target;
-    uint64_t reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
-    unsigned i;
+    uint64_t reference = id | (uint64_t)NTFSGet16(record + 16) << 48;
+    unsigned i, first, used;
 
-    if (!first)
-        return !saved;
-    if (!ReadNativeSizeNames(edit->before[0], &names) || names.parent_count != 1 ||
-        !CollectResizeKeys(edit->before[1], first, &names, 0, reference, keys) || !keys[0])
+    if (!ReadNativeSizeNames(edit->before[0], &names) ||
+        !DirectoryRecordMatches(record, reference, &first, &used))
         return 0;
-    for (i = 1; i < names.count && keys[i]; ++i)
+    for (i = 0; i < names.parent_count; ++i) {
+        if (names.parents[i] != reference)
+            continue;
+        if (indexes->resident & (1u << i))
+            return 0;
+        indexes->resident |= 1u << i;
+        memcpy(edit->before[i + 1], record, FILE_RECORD_BYTES);
+        return 1;
+    }
+    return 0;
+}
+
+int NTFSLogImageRestoreResizeLeaf(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                 struct NTFSNativeResizeIndexes *indexes, uint64_t owner,
+                                 const uint8_t *saved, unsigned saved_bytes)
+{
+    struct NativeSizeNames names = {0};
+    uint64_t saved_vcn;
+    unsigned first, used, group, i, slot = indexes->leaves[0] != NULL;
+    uint8_t *parent;
+
+    if (saved_bytes < 24 || indexes->leaves[slot] || !ReadNativeSizeNames(edit->before[0], &names))
+        return 0;
+    saved_vcn = NTFSGet64(saved + 16);
+    for (group = 0; group < names.parent_count && names.parents[group] != owner; ++group)
         ;
-    if (i == names.count)
-        return !saved;
-    if (first->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX)
+    if (group == names.parent_count)
         return 0;
-    target = NativeNameFromValue(names.name[i]);
-    *second = malloc(sizeof(**second));
-    return *second && LoadNativeLeaf(image, edit->before[1], &target, *second, saved, saved_bytes, 1) &&
-        (*second)->physical != first->physical &&
-        CollectResizeKeys(edit->before[1], *second, &names, 0, reference, keys);
+    parent = edit->before[group + 1];
+    if (!(indexes->resident & (1u << group)) && !ReadFileRecord(image, owner, parent, &first, &used))
+        return 0;
+    for (i = 0; i < names.count; ++i) {
+        struct NTFSNativeName target;
+        struct NTFSNativeIndexEdit *leaf;
+        uint64_t physical, vcn;
+
+        if (NTFSGet64(names.name[i]) != owner)
+            continue;
+        target = NativeNameFromValue(names.name[i]);
+        if (!ResolveNativeLeaf(image, parent, &target, &physical, &vcn, NULL, 1) || vcn != saved_vcn)
+            continue;
+        if (slot && indexes->leaves[0]->physical == physical)
+            return 0;
+        leaf = indexes->leaves[slot] = malloc(sizeof(*leaf));
+        return leaf && LoadNativeLeaf(image, parent, &target, leaf, saved, saved_bytes, 1);
+    }
+    return 0;
 }
 
 int NTFSLogImageLoadRenameLeaves(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
