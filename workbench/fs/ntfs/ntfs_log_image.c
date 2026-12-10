@@ -3082,9 +3082,8 @@ static uint8_t *FindDirectoryKey(uint8_t *index, const uint8_t *name, unsigned b
     return FindIndexKey(index, 0, name, bytes, reference, allow_children, 0);
 }
 
-/* A resize updates every cached size for the file. The log can hold
- * two directory FILE records or one INDX record alongside the file. */
-
+/* Each directory home in a resize holds at least one name from
+ * the file's base record. Those names bound the transaction size. */
 struct NativeSizeNames {
     const uint8_t *name[NATIVE_SIZE_NAMES];
     uint64_t parents[NATIVE_SIZE_NAMES];
@@ -7565,6 +7564,7 @@ unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *image, struct 
 
         if (!ReadFileRecord(image, owner, parent, &first, &used))
             return 0;
+        memset(keys, 0, sizeof(keys));
         if (DirectoryIndexRoot(parent, owner, 1) &&
             !CollectResizeKeys(parent, NULL, &names, group, reference, keys))
             return 0;

@@ -1726,7 +1726,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
 {
     struct NTFSNativeIndexEdit *indexes[] = { index, second };
 
-    return (!second || index) &&
+    return (!second || (index && count == 1)) &&
         CommitRecordBatch(io, image, changes, count, committed, bitmaps, allocation, indexes,
                           (index != NULL) + (second != NULL));
 }
@@ -1763,8 +1763,12 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
                                              uint8_t *committed, int64_t *cluster_delta)
 {
     struct NTFSLogImage *image = NULL;
-    struct NTFSNativeFileEdit *resize = NULL;
-    struct NTFSNativeResizeIndexes indexes = {0};
+    struct {
+        struct NTFSNativeFileEdit edit;
+        struct NTFSNativeResizeIndexes indexes;
+    } *work = NULL;
+    struct NTFSNativeFileEdit *resize;
+    struct NTFSNativeResizeIndexes *indexes;
     struct NTFSNativeAllocation plan;
     struct NTFSNativeBitmaps bitmaps = {0};
     struct AllocationWrite allocation = { .plan = &plan, .data = data, .offset = offset };
@@ -1778,15 +1782,21 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
     if (!io->image.flush || !io->image.write || !sequence || (data && (size < offset || size - offset > UINT32_MAX)) ||
         !(image = NTFSOpenNativeLogImage(io)) || !NTFSLogImageCanRecover(image))
         goto done;
-    resize = malloc(sizeof(*resize));
-    if (!resize || !(count = NTFSLogImageLoadResizeIndexes(image, resize, id, sequence, &indexes)))
+    work = malloc(sizeof(*work));
+    if (!work)
+        goto done;
+    resize = &work->edit;
+    indexes = &work->indexes;
+    memset(indexes, 0, sizeof(*indexes));
+    count = NTFSLogImageLoadResizeIndexes(image, resize, id, sequence, indexes);
+    if (!count)
         goto done;
     home = malloc(count * NTFS_NATIVE_FILE_BYTES);
     if (!home)
         goto done;
-    resident = size <= NTFS_NATIVE_FILE_BYTES && NTFSLogImagePlanResize(image, resize, size, &indexes);
+    resident = size <= NTFS_NATIVE_FILE_BYTES && NTFSLogImagePlanResize(image, resize, size, indexes);
     if (resident) {
-        const struct NTFSResidentWrite *file = &indexes.changes[0];
+        const struct NTFSResidentWrite *file = &indexes->changes[0];
 
         if (data) {
             if (offset > file->bytes || size <= file->bytes)
@@ -1794,7 +1804,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
             memcpy(resize->after[0] + file->value_offset + offset, data, size - offset);
         }
     } else {
-        result = NTFSLogImagePlanAllocation(image, resize, id, size, NULL, &plan, &bitmaps, &indexes);
+        result = NTFSLogImagePlanAllocation(image, resize, id, size, NULL, &plan, &bitmaps, indexes);
         if (result != NTFS_NATIVE_RESIZE_COMPLETE)
             goto done;
         result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
@@ -1803,9 +1813,9 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         allocation.before = resize->before[0];
     }
     for (i = 0; unchanged && i < count; ++i)
-        unchanged = !memcmp(indexes.changes[i].before_record, indexes.changes[i].after_record, NTFS_NATIVE_FILE_BYTES);
-    for (i = 0; unchanged && i < indexes.leaf_count; ++i) {
-        const struct NTFSNativeIndexEdit *leaf = indexes.leaves[i];
+        unchanged = !memcmp(indexes->changes[i].before_record, indexes->changes[i].after_record, NTFS_NATIVE_FILE_BYTES);
+    for (i = 0; unchanged && i < indexes->leaf_count; ++i) {
+        const struct NTFSNativeIndexEdit *leaf = indexes->leaves[i];
 
         unchanged = !memcmp(leaf->before, leaf->after, leaf->bytes);
     }
@@ -1814,17 +1824,18 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
             result = NTFS_NATIVE_RESIZE_COMPLETE;
         goto done;
     }
-    if (!CommitRecordBatch(io, image, indexes.changes, count, home, &bitmaps,
-                           resident ? NULL : &allocation, indexes.leaves, indexes.leaf_count))
+    if (!CommitRecordBatch(io, image, indexes->changes, count, home, &bitmaps,
+                           resident ? NULL : &allocation, indexes->leaves, indexes->leaf_count))
         goto done;
     memcpy(committed, home, NTFS_NATIVE_FILE_BYTES);
     if (cluster_delta && !resident)
         *cluster_delta = (int64_t)plan.clusters - (int64_t)plan.old_clusters;
     result = NTFS_NATIVE_RESIZE_COMPLETE;
 done:
-    FreeResizeIndexes(&indexes);
+    if (work)
+        FreeResizeIndexes(&work->indexes);
     free(home);
-    free(resize);
+    free(work);
     NTFSCloseLogImage(image);
     return result;
 }
