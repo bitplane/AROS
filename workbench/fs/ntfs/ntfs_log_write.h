@@ -214,9 +214,11 @@ int NTFSLogImageCheckIndexMount(const struct NTFSLogImage *, const struct NTFSNa
 struct NTFSLogImage *NTFSOpenNativeLogImage(const struct NTFSNativeIO *);
 enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *, uint64_t, uint16_t,
                                              uint64_t, uint64_t, const uint8_t *, uint8_t *, int64_t *);
-int NTFSLogImageLoadFileAndParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, int);
+int NTFSLogImageLoadFileAndParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t);
+int NTFSLogImageLoadDeleteFile(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, unsigned);
+int NTFSLogImageUnlinkInstance(const uint8_t *, const uint8_t *, unsigned *);
 int NTFSLogImageLoadParentLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
-                               struct NTFSNativeIndexEdit **, const uint8_t *, unsigned);
+                               unsigned, struct NTFSNativeIndexEdit **, const uint8_t *, unsigned);
 int NTFSLogImageLoadResizeIndex(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                 uint64_t, struct NTFSNativeIndexEdit **, const uint8_t *, unsigned);
 int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, unsigned,
@@ -225,13 +227,13 @@ int NTFSLogImageAllocationEdit(const uint8_t *, const uint8_t *);
 enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                                 uint64_t, uint64_t, const uint8_t *, struct NTFSNativeAllocation *,
                                                 struct NTFSNativeBitmaps *, struct NTFSNativeIndexEdit *);
-enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *, uint64_t, uint16_t, int64_t *,
+enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *, uint64_t, uint16_t, unsigned, int64_t *,
                                        unsigned *, unsigned *, struct NTFSNativeIndexPositions **);
 unsigned NTFSLogImageDeleteRecordCount(const uint8_t *);
-int NTFSLogImageLoadDeleteParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *);
+int NTFSLogImageLoadDeleteParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, unsigned);
 int NTFSLogImageCompactAfterDelete(struct NTFSNativeFileEdit *, const struct NTFSNativeIndexEdit *);
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
-                                             uint64_t, struct NTFSNativeBitmaps *, int, struct NTFSNativeIndexEdit *,
+                                             uint64_t, unsigned, struct NTFSNativeBitmaps *, int, struct NTFSNativeIndexEdit *,
                                              struct NTFSNativeIndexReplacement **, const uint8_t *,
                                              const struct NTFSNativeIndexPreimage *);
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t,

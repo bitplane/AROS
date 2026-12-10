@@ -948,7 +948,7 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
     return NativeWriteError(&write);
 }
 
-LONG DeleteNativeFileRecord(struct NTFSMFTEntry *mft, unsigned *old_pivot, unsigned *new_pivot,
+LONG DeleteNativeFileRecord(struct NTFSMFTEntry *mft, unsigned instance, unsigned *old_pivot, unsigned *new_pivot,
                            struct NTFSNativeIndexPositions **positions)
 {
     struct FSData *volume = mft->data;
@@ -961,7 +961,7 @@ LONG DeleteNativeFileRecord(struct NTFSMFTEntry *mft, unsigned *old_pivot, unsig
         return ERROR_NOT_IMPLEMENTED;
     if (!CheckWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
-    result = NTFSCommitDelete(&io, mft->mftrec_no, mft->indexed_sequence, &cluster_delta, old_pivot, new_pivot, positions);
+    result = NTFSCommitDelete(&io, mft->mftrec_no, mft->indexed_sequence, instance, &cluster_delta, old_pivot, new_pivot, positions);
     if (result == NTFS_NATIVE_DELETE_COMPLETE && CheckWriteMedia(volume)) {
         AccountNativeClusters(volume, cluster_delta);
         return 0;

@@ -1674,7 +1674,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         goto done;
     resize = malloc(sizeof(*resize));
     home = malloc(NTFS_RESIZE_RECORDS * NTFS_NATIVE_FILE_BYTES);
-    if (!resize || !home || !NTFSLogImageLoadFileAndParent(image, resize, id, 0) ||
+    if (!resize || !home || !NTFSLogImageLoadFileAndParent(image, resize, id) ||
         NTFSGet16(resize->before[0] + 16) != sequence ||
         !NTFSLogImageLoadResizeIndex(image, resize, id, &index, NULL, 0))
         goto done;
@@ -1748,7 +1748,7 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
         goto done;
     edit = malloc(sizeof(*edit));
     home = malloc(NTFS_NATIVE_RECORDS * NTFS_NATIVE_FILE_BYTES);
-    if (!edit || !home || !NTFSLogImageLoadFileAndParent(image, edit, id, 0) ||
+    if (!edit || !home || !NTFSLogImageLoadFileAndParent(image, edit, id) ||
         NTFSGet16(edit->before[0] + 16) != sequence ||
         !NTFSLogImageLoadRenameParent(image, edit, parent & 0xffffffffffffULL, &target.parent))
         goto done;
@@ -1839,8 +1839,8 @@ done:
     return result;
 }
 
-enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence, int64_t *cluster_delta,
-                                       unsigned *old_pivot, unsigned *new_pivot, struct NTFSNativeIndexPositions **positions)
+enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence, unsigned instance,
+                                       int64_t *cluster_delta, unsigned *old_pivot, unsigned *new_pivot, struct NTFSNativeIndexPositions **positions)
 {
     struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
     struct NTFSNativeFileEdit *edit = NULL;
@@ -1855,7 +1855,7 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
     if (!image || !io->image.write || !io->image.flush || !NTFSLogImageCanRecover(image))
         goto done;
     edit = malloc(sizeof(*edit));
-    if (!edit || !NTFSLogImageLoadFileAndParent(image, edit, id, 1))
+    if (!edit || !NTFSLogImageLoadDeleteFile(image, edit, id, instance))
         goto done;
     if (NTFSGet16(edit->before[0] + 16) != sequence) {
         result = NTFS_NATIVE_DELETE_STALE;
@@ -1864,7 +1864,7 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
     count = NTFSLogImageDeleteRecordCount(edit->before[0]);
     if (!count)
         goto done;
-    if (!NTFSLogImageLoadParentLeaf(image, edit, &index, NULL, 0)) {
+    if (!NTFSLogImageLoadParentLeaf(image, edit, instance, &index, NULL, 0)) {
         if (count != 2)
             goto done;
         free(index);
@@ -1875,17 +1875,17 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
     home = malloc(count * NTFS_NATIVE_FILE_BYTES);
     if (!home)
         goto done;
-    result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, index, &rewrite, NULL, NULL);
+    result = NTFSLogImagePlanDelete(image, edit, id, instance, &bitmaps, 0, index, &rewrite, NULL, NULL);
     if (result == NTFS_NATIVE_DELETE_REPACK) {
         /* A DOS alias can sit in another leaf or in a separator. */
         free(index);
         index = NULL;
-        result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, NULL, &rewrite, NULL, NULL);
+        result = NTFSLogImagePlanDelete(image, edit, id, instance, &bitmaps, 0, NULL, &rewrite, NULL, NULL);
     }
     if (result == NTFS_NATIVE_DELETE_COMPLETE && index && NTFSLogImageCompactAfterDelete(edit, index)) {
         /* The planner rebuilds the FILE images and bitmap edits each time.
          * Keep the usual leaf deletion if repacking cannot save space. */
-        result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, NULL, &rewrite, NULL, NULL);
+        result = NTFSLogImagePlanDelete(image, edit, id, instance, &bitmaps, 0, NULL, &rewrite, NULL, NULL);
         if (result == NTFS_NATIVE_DELETE_COMPLETE && rewrite && !rewrite->in_place &&
             rewrite->allocation.clusters < rewrite->replaced) {
             free(index);
@@ -1899,7 +1899,7 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
                 rewrite = NULL;
             }
             memcpy(index->after, index->before, sizeof(index->after));
-            result = NTFSLogImagePlanDelete(image, edit, id, &bitmaps, 0, index, NULL, NULL, NULL);
+            result = NTFSLogImagePlanDelete(image, edit, id, instance, &bitmaps, 0, index, NULL, NULL, NULL);
         }
     }
     if (index)
@@ -1920,10 +1920,11 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
             result = NTFS_NATIVE_DELETE_UNSUPPORTED;
         } else {
             if (cluster_delta) {
+                const int freed_record = !(NTFSGet16(edit->after[0] + 22) & LOG_FILE_IN_USE);
                 unsigned i;
 
                 *cluster_delta = 0;
-                for (i = 1; i < bitmaps.count; ++i) {
+                for (i = freed_record; i < bitmaps.count; ++i) {
                     const struct NTFSNativeBitmap *map = &bitmaps.maps[i];
 
                     *cluster_delta += map->allocate ? map->count : -(int64_t)map->count;
@@ -2494,13 +2495,14 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
     } else {
         struct NTFSNativeName target;
         struct NTFSNativeNewFile created;
-        unsigned i, ordinal, planned, expected = NTFS_RESIZE_RECORDS;
+        unsigned i, ordinal, planned, instance = UINT32_MAX, expected = NTFS_RESIZE_RECORDS;
         struct NTFSNativeIndexEdit *from = NULL, *to = NULL;
         int deleting, rename, retained_delete = 0;
 
         if (creating && !NTFSLogImageCreateTarget(after, &created))
             goto done;
-        deleting = !creating && !(NTFSGet16(work->scratch + 22) & LOG_FILE_IN_USE);
+        deleting = !creating && (!(NTFSGet16(work->scratch + 22) & LOG_FILE_IN_USE) ||
+            NTFSLogImageUnlinkInstance(edit->before[0], work->scratch, &instance));
         if (deleting && !(expected = NTFSLogImageDeleteRecordCount(edit->before[0])))
             goto done;
         rename = !creating && !deleting && NTFSLogImageRenameTarget(edit->before[0], work->scratch, &target, &expected);
@@ -2567,7 +2569,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             } else if (deleting && has_next) {
                 if (update.undo_bytes > LOG_EARLY_INDEX_PREFIX ||
                     PrecedingLogPages(source->size, 3, work->major) != 3 ||
-                    !NTFSLogImageLoadDeleteParent(image, edit))
+                    !NTFSLogImageLoadDeleteParent(image, edit, instance))
                     goto done;
                 memcpy(work->clean, update.undo_data, update.undo_bytes);
                 retained.data = work->clean;
@@ -2616,7 +2618,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                     to = owner == target.parent ? work->index : NULL;
                 }
             } else if (i != 1 ||
-                       !(deleting ? NTFSLogImageLoadParentLeaf(image, edit, &work->index, update.undo_data, update.undo_bytes) :
+                       !(deleting ? NTFSLogImageLoadParentLeaf(image, edit, instance, &work->index, update.undo_data, update.undo_bytes) :
                          NTFSLogImageLoadResizeIndex(image, edit, id, &work->index, update.undo_data, update.undo_bytes))) {
                 goto done;
             }
@@ -2640,7 +2642,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                     goto done;
             }
         } else if (deleting) {
-            if (NTFSLogImagePlanDelete(image, edit, id, &work->bitmaps, 1, work->index,
+            if (NTFSLogImagePlanDelete(image, edit, id, instance, &work->bitmaps, 1, work->index,
                                        saved_parent || retained_delete ? &promotion : NULL, saved_parent,
                                        retained_delete ? &retained : NULL) != NTFS_NATIVE_DELETE_COMPLETE)
                 goto done;

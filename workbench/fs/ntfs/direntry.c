@@ -580,8 +580,19 @@ LONG GetNextDirEntry(struct DirHandle *dh, struct DirEntry *de, BOOL skipsys)
                     .reference = de->entry->mftrec_no | ((UQUAD)de->entry->indexed_sequence << 48)
                 };
 
-                if (NTFSGet16(de->entry->buf + 18) > 1 && !GetIndexNameInstance(dh, de, &name.instance))
-                    return 0;
+                if (NTFSGet16(de->entry->buf + 18) > 1) {
+                    if (!GetIndexNameInstance(dh, de, &name.instance))
+                        return 0;
+                } else if (dh->listing_reordered && dh->listed_name_limit &&
+                    !ListedNameSlot(dh->listed_names, dh->listed_name_limit, name)->reference) {
+                    /* A formerly shared file can now have one name.
+                     * Suppress that same name if this scan already saw it. */
+                    struct ListedName previous = name;
+
+                    if (GetIndexNameInstance(dh, de, &previous.instance) &&
+                        ListedNameSlot(dh->listed_names, dh->listed_name_limit, previous)->reference)
+                        continue;
+                }
                 err = RememberListedName(dh, name, &seen);
             } else {
                 err = TrackListedName(dh, de, &seen);

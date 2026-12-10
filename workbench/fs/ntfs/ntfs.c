@@ -5065,7 +5065,7 @@ LONG DeleteNativeEntry(struct ExtFileLock *lock)
 {
     struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;
     LONG err;
-    unsigned old_pivot, new_pivot;
+    unsigned old_pivot, new_pivot, instance = UINT32_MAX;
     struct NTFSNativeIndexPositions *positions = NULL;
 
     if (!entry || entry->mftrec_no < MFT_FIRST_USER_RECORD ||
@@ -5073,7 +5073,24 @@ LONG DeleteNativeEntry(struct ExtFileLock *lock)
         return ERROR_DELETE_PROTECTED;
     if (lock->fl_Access != EXCLUSIVE_LOCK)
         return ERROR_OBJECT_IN_USE;
-    err = DeleteNativeFileRecord(entry, &old_pivot, &new_pivot, &positions);
+    if (!(lock->gl->attr & ATTR_DIRECTORY) && NTFSGet16(entry->buf + 18) > 1) {
+        struct DirEntry selected = {0};
+        UQUAD identity;
+
+        /* Select by the exact UTF-16 index key. A legacy charset can
+         * translate two distinct names to the same AmigaDOS spelling. */
+        err = GetDirEntry(lock->dir, lock->gl->dir_entry, &selected);
+        if (!err && (!selected.entry || selected.entry->mftrec_no != entry->mftrec_no ||
+            selected.entry->indexed_sequence != entry->indexed_sequence ||
+            !GetIndexNameInstance(lock->dir, &selected, &identity) || (identity >> 16) != entry->mftrec_no))
+            err = ERROR_OBJECT_WRONG_TYPE;
+        if (!err)
+            instance = identity & 0xffff;
+        ReleaseDirEntry(lock->dir, &selected);
+        if (err)
+            return err;
+    }
+    err = DeleteNativeFileRecord(entry, instance, &old_pivot, &new_pivot, &positions);
     if (!err) {
         if (positions) {
             PublishNativeTreeEdit(lock->data, lock->gl, UINT32_MAX, positions);
@@ -5082,7 +5099,10 @@ LONG DeleteNativeEntry(struct ExtFileLock *lock)
             PublishNativeRepackedIndex(lock->data, lock->gl, UINT32_MAX, old_pivot, new_pivot);
         else
             PublishIndexEdit(lock->data, lock->gl->dir_cluster, lock->gl, lock->gl->dir_entry, FALSE, FALSE);
-        NotifyEntryRemoved(lock);
+        if (instance != UINT32_MAX)
+            NotifyNameChanged(lock->data, entry->mftrec_no, lock->gl->dir_cluster / lock->data->mft_size);
+        else
+            NotifyEntryRemoved(lock);
     }
     return err;
 }
