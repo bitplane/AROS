@@ -7090,44 +7090,75 @@ static enum NTFSNativeCreate StageNativeTree(struct NativeTree *tree, uint8_t *p
             return NTFS_NATIVE_CREATE_UNSUPPORTED;
     } else {
         unsigned preferred = edit == NATIVE_TREE_INSERT ? NTFS_NATIVE_INDEX_PREFIX * 3 / 4 : NTFS_NATIVE_INDEX_PREFIX;
-        int block_limit = 0;
+        int block_limit = 0, try_dense;
 
         blocks = PackNativeTree(tree, NTFS_NATIVE_INDEX_PREFIX, preferred, replacement, &block_limit);
-        /* Use the remaining space within the loggable part of each
-         * block when the usual split would need too many blocks. */
+        /* First use the remaining space within the loggable prefix. */
         if (block_limit && edit == NATIVE_TREE_INSERT) {
+            preferred = NTFS_NATIVE_INDEX_PREFIX;
             free(*replacement);
             *replacement = NULL;
-            blocks = PackNativeTree(tree, NTFS_NATIVE_INDEX_PREFIX, NTFS_NATIVE_INDEX_PREFIX, replacement, NULL);
+            blocks = PackNativeTree(tree, preferred, preferred, replacement, &block_limit);
         }
-        if (edit == NATIVE_TREE_DELETE && !tree->retained && tree->retired.clusters &&
-            (!blocks || blocks > tree->retired.clusters)) {
+
+        /* Replay must use the packing already recorded in the parent.
+         * Old transactions use the same prefix and block count as before. */
+        try_dense = !blocks && block_limit;
+        if (saved_parent && !tree->retained) {
             struct NTFSNativeAllocation saved = {0};
 
-            /* A Windows directory can already use the full INDX block.
-             * Avoid growing it on delete merely to leave editing room.
-             * Replay older, sparse rewrites with their original layout. */
-            if (!saved_parent || (ReadIndexAllocation(tree->image, saved_parent, tree->reference, &saved) &&
-                                  saved.clusters != blocks)) {
-                unsigned dense;
+            if (!ReadIndexAllocation(tree->image, saved_parent, tree->reference, &saved))
+                return NTFS_NATIVE_CREATE_UNSUPPORTED;
+            try_dense = saved.clusters != blocks;
+        } else if (edit == NATIVE_TREE_DELETE && tree->retired.clusters &&
+                   (!blocks || blocks > tree->retired.clusters)) {
+            /* Deleting from a Windows index should not make it larger just
+             * to reserve editing space in each replacement block. */
+            try_dense = 1;
+        }
+        if (try_dense && !tree->retained) {
+            unsigned dense;
 
+            free(*replacement);
+            *replacement = NULL;
+            dense = PackNativeTree(tree, NTFS_NATIVE_INDEX_BYTES, NTFS_NATIVE_INDEX_BYTES, replacement, NULL);
+            /* The block count must distinguish the two layouts at replay. */
+            if (dense && (!blocks || dense < blocks)) {
+                blocks = dense;
+            } else if (blocks && !saved_parent) {
                 free(*replacement);
                 *replacement = NULL;
-                dense = PackNativeTree(tree, NTFS_NATIVE_INDEX_BYTES, NTFS_NATIVE_INDEX_BYTES, replacement, NULL);
-                /* The logged block count must distinguish the layouts. */
-                if (dense && (!blocks || dense < blocks)) {
-                    blocks = dense;
-                } else if (blocks) {
-                    free(*replacement);
-                    *replacement = NULL;
-                    blocks = PackNativeTree(tree, NTFS_NATIVE_INDEX_PREFIX, preferred, replacement, NULL);
-                }
+                blocks = PackNativeTree(tree, NTFS_NATIVE_INDEX_PREFIX, preferred, replacement, NULL);
+                try_dense = 0;
+            } else {
+                return NTFS_NATIVE_CREATE_UNSUPPORTED;
             }
         }
-        if (*replacement)
-            memset(*replacement, 0, sizeof(**replacement));
         if (!blocks)
             return NTFS_NATIVE_CREATE_UNSUPPORTED;
+
+        if (!saved_parent && !tree->retained && !try_dense) {
+            unsigned dense;
+
+            staged = *replacement;
+            memset(staged, 0, sizeof(*staged));
+            result = AllocateIndexReplacement(tree->image, NULL, tree->reference, &staged->allocation, blocks,
+                                              &tree->retired, bitmaps);
+            if (result == NTFS_NATIVE_CREATE_COMPLETE)
+                goto allocated;
+            if (result != NTFS_NATIVE_CREATE_NO_SPACE)
+                return result;
+
+            /* The failed allocation has not changed the bitmap plan. Fill
+             * the blocks only when needed to keep the staging space down. */
+            free(*replacement);
+            *replacement = NULL;
+            dense = PackNativeTree(tree, NTFS_NATIVE_INDEX_BYTES, NTFS_NATIVE_INDEX_BYTES, replacement, NULL);
+            if (!dense || dense >= blocks)
+                return NTFS_NATIVE_CREATE_NO_SPACE;
+            blocks = dense;
+        }
+        memset(*replacement, 0, sizeof(**replacement));
     }
     staged = *replacement;
     if (tree->retained) {
@@ -7139,6 +7170,7 @@ static enum NTFSNativeCreate StageNativeTree(struct NativeTree *tree, uint8_t *p
         if (result != NTFS_NATIVE_CREATE_COMPLETE)
             return result;
     }
+allocated:
     if ((blocks && !InstallNativeIndex(parent, tree->index, &staged->allocation, tree->allocation, tree->bitmap, NULL)) ||
         (saved_parent && !tree->retained && !CheckStagedIndexBlocks(tree->image, staged)) ||
         !IndexAllocationDisjoint(&staged->allocation, bitmaps) || !IndexAllocationDisjoint(&tree->retired, bitmaps) ||
