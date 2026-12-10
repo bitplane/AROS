@@ -90,16 +90,15 @@ static uint64_t RunInteger(const uint8_t *p, unsigned bytes)
 }
 
 static int DecodeRunsWithFlags(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
-                               struct DataStream *stream, uint16_t flags)
+                               struct DataStream *stream, uint16_t flags, int sparse)
 {
     uint64_t lcn = 0, first = NTFSGet64(attribute + 16), vcn = first;
     uint32_t offset = NTFSGet16(attribute + 32);
     unsigned name_at = NTFSGet16(attribute + 10);
     unsigned name_bytes = 2u * attribute[9];
     const uint8_t *p, *end = attribute + bytes;
-    const int sparse = flags == ATTRIBUTE_SPARSE_DATA;
 
-    if (offset < (sparse ? 72u : 64u) || offset >= bytes || first >= image->geometry.clusters || NTFSGet16(attribute + 12) != flags ||
+    if (offset < (sparse && !first ? 72u : 64u) || offset >= bytes || first >= image->geometry.clusters || NTFSGet16(attribute + 12) != flags ||
         (name_bytes && (name_at < 64 || name_at > offset || name_bytes > offset - name_at)))
         return 0;
     stream->count = 0;
@@ -145,26 +144,33 @@ static int DecodeRunsWithFlags(const uint8_t *attribute, uint32_t bytes, const s
 static int DecodeRuns(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
                       struct DataStream *stream)
 {
-    return DecodeRunsWithFlags(attribute, bytes, image, stream, 0);
+    return DecodeRunsWithFlags(attribute, bytes, image, stream, 0, 0);
 }
 
 struct StreamExtentLayout {
-    uint64_t bytes, clusters, next_vcn;
+    uint64_t bytes, clusters, next_vcn, initialized;
 };
 
-static int DecodeStreamExtent(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
-                             struct DataStream *runs, struct StreamExtentLayout *layout)
+static int DecodeStreamExtentFlags(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
+                                  struct DataStream *runs, struct StreamExtentLayout *layout, int sparse)
 {
     uint32_t cluster = image->geometry.cluster_bytes;
     uint64_t vcn = NTFSGet64(attr + 16), end;
 
-    if (vcn != layout->next_vcn || !DecodeRuns(attr, bytes, image, runs))
+    uint16_t flags = sparse ? NTFSGet16(attr + 12) : 0;
+
+    /* A sparse continuation can leave the flags clear. The first extent
+     * supplies the layout, including the stored physical allocation. */
+    if ((sparse && flags != ATTRIBUTE_SPARSE_DATA && (!vcn || flags)) ||
+        vcn != layout->next_vcn || !DecodeRunsWithFlags(attr, bytes, image, runs, flags, sparse))
         return 0;
     if (!vcn) {
         uint64_t allocated = NTFSGet64(attr + 40);
 
         layout->bytes = NTFSGet64(attr + 48);
-        if (allocated % cluster || layout->bytes > allocated || layout->bytes != NTFSGet64(attr + 56))
+        layout->initialized = NTFSGet64(attr + 56);
+        if (allocated % cluster || layout->bytes > allocated || layout->initialized > layout->bytes ||
+            (!sparse && layout->initialized != layout->bytes))
             return 0;
         layout->clusters = allocated / cluster;
         if (layout->clusters > image->geometry.clusters)
@@ -175,6 +181,12 @@ static int DecodeStreamExtent(const struct NTFSLogImage *image, const uint8_t *a
         return 0;
     layout->next_vcn = end;
     return 1;
+}
+
+static int DecodeStreamExtent(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
+                              struct DataStream *runs, struct StreamExtentLayout *layout)
+{
+    return DecodeStreamExtentFlags(image, attr, bytes, runs, layout, 0);
 }
 
 /* Decode a stream whose entire run list is in one attribute. */
@@ -359,6 +371,9 @@ static int OverlapsStream(const struct NTFSLogImage *image, const struct DataStr
     for (i = 0; i < stream->count; ++i) {
         const struct DataRun *run = &stream->runs[i];
 
+        if (!run->lcn)
+            continue;
+
         if (at < (run->lcn + run->clusters) * cluster_bytes && run->lcn * cluster_bytes < at + bytes)
             return 1;
     }
@@ -529,9 +544,10 @@ static int AppendDataRuns(const struct NTFSLogImage *image, struct DataStream *s
         const struct DataRun *run = &extent->runs[i];
         struct DataRun *previous = stream->count ? &stream->runs[stream->count - 1] : NULL;
 
-        if (OverlapsStream(image, stream, run->lcn * cluster, run->clusters * cluster))
+        if (run->lcn && OverlapsStream(image, stream, run->lcn * cluster, run->clusters * cluster))
             return 0;
-        if (previous && previous->lcn + previous->clusters == run->lcn) {
+        if (previous && (run->lcn ? previous->lcn && previous->lcn + previous->clusters == run->lcn :
+                                    !previous->lcn)) {
             previous->clusters += run->clusters;
         } else {
             if (stream->count == MAX_RUNS)
@@ -547,7 +563,8 @@ struct DataList {
     uint64_t reference, boot_mft, saved_reference;
     unsigned first, used, attr_bytes, base_extents;
     uint32_t type;
-    int ordinary_file;
+    int ordinary_file, sparse;
+    uint64_t *initialized;
 };
 
 struct ListedDataTail {
@@ -563,6 +580,7 @@ static int LoadListedDataWithTail(const struct NTFSLogImage *image, const struct
     struct DataStream *extent;
     struct StreamExtentLayout layout = {0};
     uint32_t cluster = image->geometry.cluster_bytes;
+    uint64_t allocated = 0;
     const uint8_t *list;
     unsigned pos, size, list_bytes, base_extents = 0;
     int ok = 0;
@@ -604,9 +622,11 @@ static int LoadListedDataWithTail(const struct NTFSLogImage *image, const struct
                 goto done;
             attr = FindListExtent(owner_record, first, used, entry, &attr_bytes);
         }
-        if (!attr || !attr[8] || !DecodeStreamExtent(image, attr, attr_bytes, extent, &layout) ||
+        if (!attr || !attr[8] || !DecodeStreamExtentFlags(image, attr, attr_bytes, extent, &layout, source->sparse) ||
             !AppendDataRuns(image, stream, extent))
             goto done;
+        if (source->sparse && !NTFSGet64(attr + 16))
+            allocated = NTFSGet64(attr + 64);
         if (tail) {
             tail->reference = owner;
             tail->first_vcn = NTFSGet64(attr + 16);
@@ -621,6 +641,18 @@ static int LoadListedDataWithTail(const struct NTFSLogImage *image, const struct
             !StreamPlacement(image, stream, 0, source->boot_mft * cluster, FILE_RECORD_BYTES)))
             goto done;
     }
+    if (source->sparse) {
+        uint64_t mapped = 0;
+        unsigned i;
+
+        for (i = 0; i < stream->count; ++i)
+            if (stream->runs[i].lcn)
+                mapped += stream->runs[i].clusters;
+        if (allocated != mapped * cluster)
+            goto done;
+    }
+    if (source->initialized)
+        *source->initialized = layout.initialized;
     ok = stream->size && base_extents == source->base_extents && layout.next_vcn == layout.clusters;
 done:
     free(storage);
@@ -770,7 +802,7 @@ static int AddEFSExtent(struct NTFSEFSStream *stream, struct EFSMap *map, enum E
     }
 
     if (NTFSGet64(attr + 16) != end / cluster ||
-        !DecodeRunsWithFlags(attr, bytes, image, extent, flags))
+        !DecodeRunsWithFlags(attr, bytes, image, extent, flags, 0))
         return 0;
     /* Stream sizes are defined only in the extent beginning at VCN zero. */
     if (!end) {
@@ -4543,7 +4575,7 @@ static int DecodeSparseData(const uint8_t *data, unsigned bytes, const struct NT
         return 0;
     stream->size = NTFSGet64(data + 48);
     if (NTFSGet64(data + 16) || !stream->size || NTFSGet64(data + 56) > stream->size ||
-        !DecodeRunsWithFlags(data, bytes, image, stream, ATTRIBUTE_SPARSE_DATA) ||
+        !DecodeRunsWithFlags(data, bytes, image, stream, ATTRIBUTE_SPARSE_DATA, 1) ||
         NTFSGet64(data + 40) != (NTFSGet64(data + 24) + 1) * image->geometry.cluster_bytes ||
         stream->size > NTFSGet64(data + 40))
         return 0;
@@ -4597,10 +4629,9 @@ static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t referenc
     if (!have_info || source.used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
         return 0;
     if (source.attr) {
-        if (sparse || !LoadListedData(image, &source, stream))
-            return 0;
-        *initialized = stream->size;
-        return 1;
+        source.sparse = sparse;
+        source.initialized = initialized;
+        return LoadListedData(image, &source, stream);
     }
     if (source.base_extents != 1 || !data[8] ||
         !(sparse ? DecodeSparseData(data, data_bytes, image, stream) : DecodeStream(data, data_bytes, image, stream)))
