@@ -728,12 +728,23 @@ static LONG GetDirEntryByName(struct DirHandle *dh, CONST_STRPTR name, ULONG len
     if (err == ERROR_OBJECT_NOT_FOUND && lookup.alias_reference && !lookup.ambiguous_alias) {
         /* A short name must resolve to its Win32 partner even when
          * another hard link in this directory has the same reference. */
+        lookup.by_reference = TRUE;
         if (volume->native_logging && volume->mft_size == NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT) {
             err = ResolveNativeDOSAlias(dh, &lookup, encoded);
-            if (err)
+            if (err && err != ERROR_OBJECT_NOT_FOUND)
                 return err;
+            if (err == ERROR_OBJECT_NOT_FOUND) {
+                /* Extended records may lack a base-record pair. A single
+                 * visible key for this reference is still unambiguous. */
+                lookup.count_alias_targets = TRUE;
+                ReleaseIndexKey(dh, de);
+                RESET_DIRHANDLE(dh);
+                err = ReadDirEntry(dh, 0, de, &lookup);
+                if (err != ERROR_OBJECT_NOT_FOUND || lookup.alias_targets != 1)
+                    return err;
+                lookup.count_alias_targets = FALSE;
+            }
         }
-        lookup.by_reference = TRUE;
         ReleaseIndexKey(dh, de);
         RESET_DIRHANDLE(dh);
         err = ReadDirEntry(dh, 0, de, &lookup);

@@ -6511,6 +6511,10 @@ LONG ResolveNativeDOSAlias(const struct DirHandle *dir, struct NTFSNameLookup *l
     UQUAD parent = dir->ioh.mft.mftrec_no | ((UQUAD)NTFSGet16(dir->ioh.mft.buf + 16) << 48);
     LONG err = InitMFTEntry(&file, number);
 
+    if (err == (LONG)~0)
+        err = ERROR_UNKNOWN;
+    if (!err && file.indexed_sequence != NTFSGet16(file.buf + 16))
+        err = ERROR_OBJECT_WRONG_TYPE;
     if (!err && NTFSGet16(file.buf + 18) > 2) {
         lookup->alias_units = NTFSNativeDOSAlias(file.buf, parent, text);
         if (lookup->alias_units)
@@ -6670,6 +6674,11 @@ ProcessFSEntry(struct NTFSMFTEntry *diro, struct DirEntry *de, ULONG **countptr,
                     matches = !alias && lookup->alias_reference == reference &&
                         (!lookup->alias_name || (ns_type == 1 && ns_len == lookup->alias_units &&
                           !memcmp(np, lookup->alias_name, 2u * ns_len)));
+                    if (matches && lookup->count_alias_targets) {
+                        if (++lookup->alias_targets == 2)
+                            return ERROR_OBJECT_NOT_FOUND;
+                        matches = FALSE;
+                    }
                 } else {
                     LONG err = MatchIndexName(diro->data, lookup, np, ns_len, &matches);
 

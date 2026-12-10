@@ -151,6 +151,8 @@ struct NTFSNameLookup {
     UQUAD alias_reference;
     const UBYTE *alias_name;
     ULONG alias_units;
+    BOOL count_alias_targets;
+    ULONG alias_targets;
 };
 
 struct DirEntry {
