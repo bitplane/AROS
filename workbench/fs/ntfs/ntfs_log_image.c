@@ -23,7 +23,7 @@
 #define BITMAP_FILE_RECORD 6u
 #define UPCASE_FILE_RECORD 10u
 #define FILE_NAME_BYTES 66u
-#define MOUNT_INDEX_PAGES NTFS_NATIVE_INDEX_MAX_BLOCKS
+#define INDEX_ROUTE_DEPTH 512u
 #define LOG_INDEX_BYTES 4096u
 #define INDEX_NODE_FLAGS 36u
 #define ATTRIBUTE_STANDARD_INFO 0x10u
@@ -1415,29 +1415,60 @@ struct DirectoryLeaf {
 struct DirectoryIndexWalk {
     struct DataStream allocation;
     uint8_t page[LOG_INDEX_BYTES];
-    uint64_t children[MOUNT_INDEX_PAGES];
-    unsigned count;
+    uint64_t ancestors[INDEX_ROUTE_DEPTH];
+};
+
+struct DirectoryIndexQueue {
+    uint64_t *children;
+    size_t count, capacity;
+    uint64_t clusters;
     NTFSVisitIndexKey visit;
     void *context;
 };
 
+static uint64_t *QueuedIndexSlot(uint64_t *seen, size_t slots, uint64_t marker)
+{
+    uint64_t hash = marker * UINT64_C(0x9e3779b97f4a7c15);
+    size_t at = (hash ^ (hash >> 32)) & (slots - 1);
+
+    while (seen[at] && seen[at] != marker)
+        at = (at + 1) & (slots - 1);
+    return &seen[at];
+}
+
 static int QueueIndexChild(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
 {
-    struct DirectoryIndexWalk *walk = context;
-    uint64_t vcn;
-    unsigned i;
+    struct DirectoryIndexQueue *queue = context;
+    uint64_t vcn, *slot;
 
-    if (walk->visit && !walk->visit(walk->context, key, bytes, child))
+    if (queue->visit && !queue->visit(queue->context, key, bytes, child))
         return 0;
     if (!child)
         return 1;
-    if (walk->count == MOUNT_INDEX_PAGES)
-        return 0;
     vcn = NTFSGet64(child);
-    for (i = 0; i < walk->count; ++i)
-        if (walk->children[i] == vcn)
+    if (vcn >= queue->clusters)
+        return 0;
+    if (queue->count == queue->capacity) {
+        size_t cap = queue->capacity ? 2 * queue->capacity : 16, i;
+        uint64_t *children;
+
+        /* Store the queue and a half-full hash table in one allocation.
+         * Memory depends on the keys reached, not the stream capacity. */
+        if (cap > SIZE_MAX / (3 * sizeof(*children)) || !(children = calloc(cap, 3 * sizeof(*children))))
             return 0;
-    walk->children[walk->count++] = vcn;
+        if (queue->count)
+            memcpy(children, queue->children, queue->count * sizeof(*children));
+        for (i = 0; i < queue->count; ++i)
+            *QueuedIndexSlot(children + cap, 2 * cap, children[i] + 1) = children[i] + 1;
+        free(queue->children);
+        queue->children = children;
+        queue->capacity = cap;
+    }
+    slot = QueuedIndexSlot(queue->children + queue->capacity, 2 * queue->capacity, vcn + 1);
+    if (*slot)
+        return 0;
+    *slot = vcn + 1;
+    queue->children[queue->count++] = vcn;
     return 1;
 }
 
@@ -2033,13 +2064,13 @@ static int RouteIndexLeaf(const struct NTFSLogImage *image, uint8_t *root, unsig
 
     if (!NTFSLogVisitIndexKeys(root, root_bytes, 1, RouteDirectoryLeaf, &route) || route.matched)
         return 0;
-    while (route.selected && depth < MOUNT_INDEX_PAGES) {
+    while (route.selected && depth < INDEX_ROUTE_DEPTH) {
         uint64_t child = route.child;
 
         for (i = 0; i < depth; ++i)
-            if (walk->children[i] == child)
+            if (walk->ancestors[i] == child)
                 return 0;
-        walk->children[depth++] = child;
+        walk->ancestors[depth++] = child;
         if (!ReadDirectoryIndexNode(image, walk, bitmap, child))
             return 0;
         if (!walk->page[INDEX_NODE_FLAGS]) {
@@ -2061,7 +2092,9 @@ static int WalkIndexTree(const struct NTFSLogImage *image, uint8_t *root, unsign
                          struct DirectoryIndexWalk *walk, struct DirectoryIndexBitmap *bitmap,
                          NTFSVisitIndexKey visit, void *context, const struct DirectoryLeaf *leaf)
 {
-    unsigned i;
+    struct DirectoryIndexQueue queue = { .visit = visit, .context = context };
+    size_t i;
+    int ok = 0;
 
     if (!root[28])
         return !leaf && NTFSLogVisitIndexKeys(root, root_bytes, 1, visit, context);
@@ -2072,21 +2105,24 @@ static int WalkIndexTree(const struct NTFSLogImage *image, uint8_t *root, unsign
 
         return RouteIndexLeaf(image, root, root_bytes, walk, bitmap, leaf, &vcn) && vcn == leaf->vcn;
     }
-    walk->count = 0;
-    walk->context = context;
-    walk->visit = visit;
-    if (!NTFSLogVisitIndexKeys(root, root_bytes, 1, QueueIndexChild, walk))
-        return 0;
-    for (i = 0; i < walk->count; ++i) {
-        uint64_t vcn = walk->children[i];
+    queue.clusters = walk->allocation.size / image->geometry.cluster_bytes;
+    if (!NTFSLogVisitIndexKeys(root, root_bytes, 1, QueueIndexChild, &queue))
+        goto done;
+    for (i = 0; i < queue.count; ++i) {
+        uint64_t vcn = queue.children[i];
 
         if (!ReadDirectoryIndexNode(image, walk, bitmap, vcn) ||
-            !NTFSLogVisitIndexKeys(walk->page, sizeof(walk->page), 0, QueueIndexChild, walk))
-            return 0;
-        if (leaf && vcn == leaf->vcn)
-            return !walk->page[INDEX_NODE_FLAGS];
+            !NTFSLogVisitIndexKeys(walk->page, sizeof(walk->page), 0, QueueIndexChild, &queue))
+            goto done;
+        if (leaf && vcn == leaf->vcn) {
+            ok = !walk->page[INDEX_NODE_FLAGS];
+            goto done;
+        }
     }
-    return !leaf;
+    ok = !leaf;
+done:
+    free(queue.children);
+    return ok;
 }
 
 struct ListedDirectoryIndex {
