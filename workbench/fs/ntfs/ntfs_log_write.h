@@ -62,6 +62,9 @@ struct NTFSNativeBitmap {
 #define NTFS_NATIVE_BITMAPS (NTFS_NATIVE_BITMAPS_PER_PAGE * NTFS_NATIVE_BITMAP_PAGES)
 /* Reserve one operation for the MFT bitmap when deleting a file. */
 #define NTFS_NATIVE_DATA_RUNS (NTFS_NATIVE_BITMAPS - 1u)
+/* A mapping pair takes at least three bytes. A resize can keep many
+ * more runs than its transaction changes in the allocation bitmap. */
+#define NTFS_NATIVE_FILE_RUNS (NTFS_NATIVE_FILE_BYTES / 3u)
 
 struct NTFSNativeBitmaps {
     struct NTFSNativeBitmap maps[NTFS_NATIVE_BITMAPS];
@@ -75,8 +78,14 @@ struct NTFSNativeDataRun {
 struct NTFSNativeAllocation {
     uint64_t old_size, size, old_clusters, clusters;
     unsigned resident_offset, count;
+    struct NTFSNativeDataRun *extended_runs;
     struct NTFSNativeDataRun runs[NTFS_NATIVE_DATA_RUNS];
 };
+
+static inline const struct NTFSNativeDataRun *NTFSNativeRunList(const struct NTFSNativeAllocation *plan)
+{
+    return plan->extended_runs ? plan->extended_runs : plan->runs;
+}
 
 #define NTFS_NATIVE_MFT_GROW_RECORDS 64u
 
@@ -251,6 +260,7 @@ struct NTFSNativeResizeIndexes {
     struct NTFSNativeResizeRoot *roots[NTFS_NATIVE_NAME_EDITS];
     struct NTFSNativeIndexEdit *leaves[NTFS_NATIVE_NAME_EDITS];
     struct NTFSResidentWrite changes[NTFS_NATIVE_RESIZE_PAGES];
+    struct NTFSNativeDataRun *allocation_runs;
     unsigned leaf_count;
 };
 

@@ -1438,6 +1438,7 @@ struct AllocationWrite {
 static int WriteAllocationData(const struct NTFSLogImage *image, const struct AllocationWrite *write)
 {
     const struct NTFSNativeAllocation *plan = write->plan;
+    const struct NTFSNativeDataRun *runs = NTFSNativeRunList(plan);
     const uint64_t cluster = NTFSLogImageGeometry(image)->cluster_bytes;
     const uint64_t end = plan->clusters * cluster;
     const uint64_t batch = 32u * 1024;
@@ -1450,8 +1451,8 @@ static int WriteAllocationData(const struct NTFSLogImage *image, const struct Al
 
     if (plan->size <= plan->old_size)
         return 1;
-    while (run < plan->count && pos >= logical + plan->runs[run].clusters * cluster) {
-        logical += plan->runs[run].clusters * cluster;
+    while (run < plan->count && pos >= logical + runs[run].clusters * cluster) {
+        logical += runs[run].clusters * cluster;
         ++run;
     }
     if (run == plan->count)
@@ -1461,7 +1462,7 @@ static int WriteAllocationData(const struct NTFSLogImage *image, const struct Al
     if (!buffer)
         return 0;
     while (run < plan->count && pos < end) {
-        const struct NTFSNativeDataRun *extent = &plan->runs[run];
+        const struct NTFSNativeDataRun *extent = &runs[run];
         uint64_t remaining = extent->clusters * cluster - (pos - logical);
         uint64_t physical = extent->lcn * cluster + (pos - logical);
         unsigned bytes = remaining < buffer_bytes ? (unsigned)remaining : buffer_bytes;
@@ -1794,6 +1795,7 @@ static void FreeResizeIndexes(struct NTFSNativeResizeIndexes *indexes)
         free(indexes->roots[i]);
     for (i = 0; i < indexes->leaf_count; ++i)
         free(indexes->leaves[i]);
+    free(indexes->allocation_runs);
 }
 
 int NTFSCommitResidentWrite(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
