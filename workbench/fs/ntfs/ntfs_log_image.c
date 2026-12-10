@@ -2657,8 +2657,8 @@ done:
 }
 
 /* A list can describe unrelated extension attributes. Prove that its
- * only unnamed $DATA entry points to the resident value in this record. */
-static int ResidentDataInBaseList(const struct NTFSLogImage *image, const uint8_t *attr,
+ * only unnamed $DATA entry points to this base record. */
+static int UnnamedDataInBaseList(const struct NTFSLogImage *image, const uint8_t *attr,
                                   unsigned attr_bytes, uint64_t reference, uint16_t instance)
 {
     struct DataStream *stream = malloc(sizeof(*stream));
@@ -2772,7 +2772,7 @@ int NTFSLogImageDescribeResident(const struct NTFSLogImage *image, struct NTFSRe
         instance = NTFSGet16(attr + 14);
     }
     if (!have_info || !resident || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX ||
-        (list && !ResidentDataInBaseList(image, list, list_bytes,
+        (list && !UnnamedDataInBaseList(image, list, list_bytes,
                                          id | ((uint64_t)NTFSGet16(record + 16) << 48), instance)))
         return 0;
 
@@ -4128,9 +4128,10 @@ static int DescribeRecordBitmap(const struct NTFSLogImage *image, uint64_t id, s
     return ok;
 }
 
-static const uint8_t *AllocationData(const uint8_t *record, unsigned *bytes)
+static const uint8_t *AllocationData(const struct NTFSLogImage *image, const uint8_t *record, unsigned *bytes)
 {
-    const uint8_t *data = NULL;
+    const uint8_t *data = NULL, *list = NULL;
+    unsigned list_bytes = 0;
     unsigned first, used, pos, len, links = NTFSGet16(record + 18);
     int info = 0;
 
@@ -4141,8 +4142,14 @@ static const uint8_t *AllocationData(const uint8_t *record, unsigned *bytes)
         const uint8_t *attr = record + pos;
         uint32_t type = NTFSGet32(attr);
 
-        if (type == ATTRIBUTE_LIST || type == 0xc0)
+        if (type == ATTRIBUTE_REPARSE_POINT)
             return NULL;
+        if (type == ATTRIBUTE_LIST) {
+            if (!image || list || attr[9])
+                return NULL;
+            list = attr;
+            list_bytes = len;
+        }
         if (type == 0x10) {
             unsigned n;
             const uint8_t *value = ResidentValue(attr, len, &n);
@@ -4158,13 +4165,19 @@ static const uint8_t *AllocationData(const uint8_t *record, unsigned *bytes)
         data = attr;
         *bytes = len;
     }
-    return info && used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX ? data : NULL;
+    if (!info || !data || used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return NULL;
+    if (list && !UnnamedDataInBaseList(image, list, list_bytes,
+                                       NTFSGet32(record + 44) | (uint64_t)NTFSGet16(record + 16) << 48,
+                                       NTFSGet16(data + 14)))
+        return NULL;
+    return data;
 }
 
-int NTFSLogImageAllocationEdit(const uint8_t *before, const uint8_t *after)
+int NTFSLogImageAllocationEdit(const struct NTFSLogImage *image, const uint8_t *before, const uint8_t *after)
 {
     unsigned bytes;
-    const uint8_t *old = AllocationData(before, &bytes), *next = AllocationData(after, &bytes);
+    const uint8_t *old = AllocationData(image, before, &bytes), *next = AllocationData(image, after, &bytes);
 
     return old && next && (old[8] || next[8]);
 }
@@ -4217,7 +4230,7 @@ static int DescribeAllocatedStream(const struct NTFSLogImage *image, const uint8
 static int DescribeAllocation(const struct NTFSLogImage *image, const uint8_t *record,
                               struct NTFSNativeAllocation *plan, unsigned *attr_at, unsigned *attr_bytes)
 {
-    const uint8_t *attr = AllocationData(record, attr_bytes), *value;
+    const uint8_t *attr = AllocationData(image, record, attr_bytes), *value;
     unsigned bytes;
 
     if (!attr)
@@ -4636,7 +4649,7 @@ static int RecoveryAllocation(const struct NTFSLogImage *image, const uint8_t *r
                               struct DataStream *runs, struct NTFSNativeAllocation *plan)
 {
     unsigned length, i;
-    const uint8_t *attr = AllocationData(record, &length);
+    const uint8_t *attr = AllocationData(NULL, record, &length);
     uint64_t allocated, size;
 
     if (!attr || !attr[8] || attr[34] || NTFSGet64(attr + 16) || !DecodeRuns(attr, length, image, runs))
@@ -4836,7 +4849,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     struct NTFSNativeAllocation old = {0};
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
-    if (!ReadNativeSizeNames(NULL, edit->before[0], &names) ||
+    if (!ReadNativeSizeNames(image, edit->before[0], &names) ||
         !NativeFileRecord(image, edit->before[0], id, NULL, names.count) ||
         !DescribeAllocation(image, edit->before[0], &old, &attr_at, &attr_bytes))
         return result;
@@ -5567,7 +5580,7 @@ static int PlanDeleteAllocation(const struct NTFSLogImage *image, const uint8_t 
         unsigned size = attrs->allocated[i].bytes, bytes;
 
         if ((!attrs->reparse && NTFSGet32(attr) == ATTRIBUTE_DATA && !attr[9] &&
-             AllocationData(record, &bytes) != attr) ||
+             AllocationData(NULL, record, &bytes) != attr) ||
             !DescribeAllocatedStream(image, attr, size, &plan))
             return 0;
     }

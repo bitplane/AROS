@@ -2885,7 +2885,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
         if (NTFSLogImagePlanProtection(image, edit, id, protection, indexes, &changed) !=
             NTFS_NATIVE_RESIZE_COMPLETE || !changed)
             goto done;
-    } else if (NTFSLogImageAllocationEdit(edit->before[0], work->scratch)) {
+    } else if (NTFSLogImageAllocationEdit(image, edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan;
 
         if (NTFSLogImagePlanAllocation(image, edit, id, 0, work->scratch, &plan, &work->bitmaps, indexes) !=
