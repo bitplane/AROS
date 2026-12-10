@@ -6225,7 +6225,7 @@ static int StoreNativeTreeNode(struct NativeTree *tree, const struct NativePacke
  * separator in its parent; its left child is the node we just emitted.
  * The directory's resident root points to the single top block. */
 static unsigned PackNativeTree(struct NativeTree *tree, unsigned limit, unsigned preferred,
-                                struct NTFSNativeIndexReplacement **replacement)
+                                struct NTFSNativeIndexReplacement **replacement, int *block_limit)
 {
     struct NativePackedKey *keys = malloc(tree->count * sizeof(*keys));
     unsigned blocks = 0, capacity = 0, ordinal = 0, count = tree->count, last_child = 0, i;
@@ -6257,6 +6257,8 @@ static unsigned PackNativeTree(struct NativeTree *tree, unsigned limit, unsigned
             if (end + 1 == count)
                 --end;
             if (end == first || blocks == NTFS_NATIVE_INDEX_MAX_BLOCKS) {
+                if (block_limit)
+                    *block_limit = blocks == NTFS_NATIVE_INDEX_MAX_BLOCKS;
                 blocks = 0;
                 goto done;
             }
@@ -6454,8 +6456,16 @@ static enum NTFSNativeCreate StageNativeTree(struct NativeTree *tree, uint8_t *p
             return NTFS_NATIVE_CREATE_UNSUPPORTED;
     } else {
         unsigned preferred = edit == NATIVE_TREE_INSERT ? NTFS_NATIVE_INDEX_PREFIX * 3 / 4 : NTFS_NATIVE_INDEX_PREFIX;
+        int block_limit = 0;
 
-        blocks = PackNativeTree(tree, NTFS_NATIVE_INDEX_PREFIX, preferred, replacement);
+        blocks = PackNativeTree(tree, NTFS_NATIVE_INDEX_PREFIX, preferred, replacement, &block_limit);
+        /* Use the remaining space within the loggable part of each
+         * block when the usual split would need too many blocks. */
+        if (block_limit && edit == NATIVE_TREE_INSERT) {
+            free(*replacement);
+            *replacement = NULL;
+            blocks = PackNativeTree(tree, NTFS_NATIVE_INDEX_PREFIX, NTFS_NATIVE_INDEX_PREFIX, replacement, NULL);
+        }
         if (edit == NATIVE_TREE_DELETE && !tree->retained && tree->retired.clusters &&
             (!blocks || blocks > tree->retired.clusters)) {
             struct NTFSNativeAllocation saved = {0};
@@ -6469,14 +6479,14 @@ static enum NTFSNativeCreate StageNativeTree(struct NativeTree *tree, uint8_t *p
 
                 free(*replacement);
                 *replacement = NULL;
-                dense = PackNativeTree(tree, NTFS_NATIVE_INDEX_BYTES, NTFS_NATIVE_INDEX_BYTES, replacement);
+                dense = PackNativeTree(tree, NTFS_NATIVE_INDEX_BYTES, NTFS_NATIVE_INDEX_BYTES, replacement, NULL);
                 /* The logged block count must distinguish the layouts. */
                 if (dense && (!blocks || dense < blocks)) {
                     blocks = dense;
                 } else if (blocks) {
                     free(*replacement);
                     *replacement = NULL;
-                    blocks = PackNativeTree(tree, NTFS_NATIVE_INDEX_PREFIX, preferred, replacement);
+                    blocks = PackNativeTree(tree, NTFS_NATIVE_INDEX_PREFIX, preferred, replacement, NULL);
                 }
             }
         }
