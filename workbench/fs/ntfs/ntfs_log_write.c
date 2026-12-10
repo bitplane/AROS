@@ -2555,6 +2555,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         struct NTFSNativeNewFile created, link;
         unsigned i, ordinal, planned, instance = UINT32_MAX, expected = NTFS_RESIZE_RECORDS;
         struct NTFSNativeIndexEdit *from = NULL, *to = NULL;
+        unsigned link_leaf_bytes = 0;
         int deleting, linking, rename, retained_delete = 0;
 
         if (creating && !NTFSLogImageCreateTarget(after, &created))
@@ -2656,6 +2657,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                 if (!work->index ||
                     !NTFSLogImageLoadLinkLeaf(image, edit, &link.name, work->index, update.undo_data, update.undo_bytes))
                     goto done;
+                link_leaf_bytes = update.undo_bytes;
             } else if (rename) {
                 uint64_t owner = NTFSGet64(work->logged + LOG_DATA + LOG_HEADER + 56);
 
@@ -2721,7 +2723,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             }
         } else if (linking) {
             if (NTFSLogImagePlanLink(image, edit, id, &link, &ordinal, work->index, &work->bitmaps,
-                                     saved_parent ? &promotion : NULL, saved_parent) != NTFS_NATIVE_CREATE_COMPLETE)
+                                     saved_parent ? &promotion : NULL, saved_parent) != NTFS_NATIVE_CREATE_COMPLETE ||
+                (work->index && work->index->bytes != link_leaf_bytes))
                 goto done;
         } else if (rename) {
             if (NTFSLogImagePlanRename(image, edit, id, &target, &planned, &ordinal, from, to,
