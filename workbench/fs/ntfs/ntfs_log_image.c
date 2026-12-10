@@ -3235,10 +3235,9 @@ static int PrepareResizeDirectories(const struct NTFSLogImage *image,
     return 1;
 }
 
-static int UpdateNativeNameSizes(struct NTFSNativeFileEdit *edit, const struct NTFSNativeResizeIndexes *indexes,
-                                  const struct NativeSizeNames *names,
-                                  uint64_t reference, unsigned data_offset,
-                                  uint64_t allocated, uint64_t size)
+static int UpdateNativeNames(struct NTFSNativeFileEdit *edit, const struct NTFSNativeResizeIndexes *indexes,
+                             const struct NativeSizeNames *names, uint64_t reference, unsigned limit,
+                             unsigned field, const uint8_t *value, unsigned length)
 {
     uint8_t *keys[NATIVE_SIZE_NAMES] = {0}, *file = edit->after[0];
     unsigned offsets[NATIVE_SIZE_NAMES], i, j;
@@ -3267,24 +3266,31 @@ static int UpdateNativeNameSizes(struct NTFSNativeFileEdit *edit, const struct N
         unsigned bytes = FILE_NAME_BYTES + 2u * names->name[i][64];
 
         offsets[i] = names->name[i] - edit->before[0];
-        if (!keys[i] || offsets[i] > data_offset || bytes > data_offset - offsets[i])
+        if (!keys[i] || offsets[i] > limit || bytes > limit - offsets[i])
             return 0;
     }
-    for (i = 0; i < names->count; ++i) {
-        NTFSPut64(file + offsets[i] + 40, allocated);
-        NTFSPut64(file + offsets[i] + 48, size);
-    }
+    for (i = 0; i < names->count; ++i)
+        memcpy(file + offsets[i] + field, value, length);
     if (names->count > 1) {
         uint8_t scratch[FILE_RECORD_BYTES];
 
         if (!NTFSOrderFileNames(file, scratch, sizeof(scratch)))
             return 0;
     }
-    for (i = 0; i < names->count; ++i) {
-        NTFSPut64(keys[i] + 40, allocated);
-        NTFSPut64(keys[i] + 48, size);
-    }
+    for (i = 0; i < names->count; ++i)
+        memcpy(keys[i] + field, value, length);
     return 1;
+}
+
+static int UpdateNativeNameSizes(struct NTFSNativeFileEdit *edit, const struct NTFSNativeResizeIndexes *indexes,
+                                 const struct NativeSizeNames *names, uint64_t reference, unsigned data_offset,
+                                 uint64_t allocated, uint64_t size)
+{
+    uint8_t value[16];
+
+    NTFSPut64(value, allocated);
+    NTFSPut64(value + 8, size);
+    return UpdateNativeNames(edit, indexes, names, reference, data_offset, 40, value, sizeof(value));
 }
 
 static int PatchDirectoryEntry(uint8_t *parent, uint8_t *index, int allocated,
@@ -4778,6 +4784,68 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
 done:
     free(bitmap);
     return result;
+}
+
+/* $STANDARD_INFORMATION is the authoritative timestamp. Index keys
+ * and filename attributes carry a copy for directory enumeration. */
+static const uint8_t *NativeModifiedTime(const uint8_t *record)
+{
+    const uint8_t *mtime = NULL;
+    unsigned first, used, pos, size;
+
+    if (!FileBounds(record, &first, &used))
+        return NULL;
+    for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos;
+        uint32_t type = NTFSGet32(attr);
+        unsigned bytes;
+
+        if (type == ATTRIBUTE_LIST)
+            return NULL;
+        if (type != ATTRIBUTE_STANDARD_INFO)
+            continue;
+        if (mtime || attr[9] || !(mtime = ResidentValue(attr, size, &bytes)) || bytes < 36)
+            return NULL;
+        mtime += 8;
+    }
+    return used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX ? mtime : NULL;
+}
+
+int NTFSLogImageDateEdit(const uint8_t *before, const uint8_t *after, uint64_t *time)
+{
+    const uint8_t *old = NativeModifiedTime(before), *next = NativeModifiedTime(after);
+
+    if (!old || !next || !memcmp(old, next, 8))
+        return 0;
+    *time = NTFSGet64(next);
+    return 1;
+}
+
+int NTFSLogImagePlanDate(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit, uint64_t id,
+                         uint64_t time, struct NTFSNativeResizeIndexes *indexes, int *changed)
+{
+    const uint8_t *before = edit->before[0], *mtime = NativeModifiedTime(before);
+    uint8_t *after = edit->after[0], value[8];
+    struct NativeSizeNames names = {0};
+    uint64_t reference = id | (uint64_t)NTFSGet16(before + 16) << 48;
+
+    if (!mtime || !ReadNativeSizeNames(before, &names) ||
+        !NativeFileRecord(image, before, id, NULL, names.count) ||
+        (NTFSGet16(before + 22) & NTFS_RECORD_DIRECTORY) || time > INT64_MAX)
+        return 0;
+    *changed = NTFSGet64(mtime) != time;
+    if (!*changed)
+        return 1;
+    if (!PrepareResizeDirectories(image, &names, id, indexes) ||
+        !DescribeLogFileRecord(image, &indexes->changes[0], before, id))
+        return 0;
+    memcpy(after, before, FILE_RECORD_BYTES);
+    NTFSPut64(value, time);
+    memcpy(after + (mtime - before), value, sizeof(value));
+    if (!UpdateNativeNames(edit, indexes, &names, reference, FILE_RECORD_BYTES, 16, value, sizeof(value)))
+        return 0;
+    indexes->changes[0].after_record = after;
+    return 1;
 }
 
 struct DeleteAttributes {

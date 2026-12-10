@@ -1509,8 +1509,7 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
     struct TimestampFields fields = {0};
     struct WriteIndex directory, alias_index = {0};
     BOOL multi = volume->journal_units >= NTFS_JOURNAL_V4_UNITS;
-    UQUAD sector = JournalMFTRecordSector(volume, mft->mftrec_no);
-    UQUAD home = volume->journal_home[JOURNAL_MFT], time;
+    UQUAD sector, home, time;
     ULONG bytes = volume->mft_size << SECTORSIZE_SHIFT, mask = 0;
     UBYTE *storage, *decoded, *record;
     UBYTE *alias_storage = NULL;
@@ -1518,6 +1517,16 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
 
     if (!DateStampToNTFS(date, &time))
         return ERROR_BAD_NUMBER;
+    if (!volume->timestamps && volume->native_logging && volume->overwrite) {
+        UBYTE updated[NTFS_NATIVE_FILE_BYTES];
+
+        err = SetNativeFileDate(mft, NTFSGet64((const UBYTE *)&time), updated, changed);
+        if (!err && *changed)
+            RefreshTimestampLocks(mft, updated, sizeof(updated), FALSE);
+        return err;
+    }
+    sector = JournalMFTRecordSector(volume, mft->mftrec_no);
+    home = volume->journal_home[JOURNAL_MFT];
     if (volume->journal_units == NTFS_JOURNAL_UNITS) {
         home = sector & ~(UQUAD)(NTFS_JOURNAL_SECTORS - 1);
         if (!JournalPageFits(volume, JOURNAL_MFT, home))

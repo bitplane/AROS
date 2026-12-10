@@ -37,6 +37,7 @@ ULONG WriteJournalDataCluster(struct FSData *, UQUAD lcn, UBYTE *);
 BOOL FlushJournalDevice(struct FSData *);
 LONG WriteNativeData(struct NTFSMFTEntry *, UQUAD, const UBYTE *, ULONG);
 LONG ResizeNativeData(struct NTFSMFTEntry *, UQUAD);
+LONG SetNativeFileDate(struct NTFSMFTEntry *, UQUAD, UBYTE *, BOOL *);
 BOOL CheckWriteMedia(struct FSData *);
 LONG FlushVolume(BOOL discard_stale);
 void UpdateDisk(void);

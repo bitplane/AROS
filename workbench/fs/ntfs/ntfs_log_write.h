@@ -268,6 +268,9 @@ int NTFSLogImageRestoreResizeLeaf(const struct NTFSLogImage *, struct NTFSNative
 int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, unsigned,
                            struct NTFSNativeResizeIndexes *);
 int NTFSLogImageAllocationEdit(const uint8_t *, const uint8_t *);
+int NTFSLogImageDateEdit(const uint8_t *, const uint8_t *, uint64_t *);
+int NTFSLogImagePlanDate(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
+                         uint64_t, struct NTFSNativeResizeIndexes *, int *);
 enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                                 uint64_t, uint64_t, const uint8_t *, struct NTFSNativeAllocation *,
                                                 struct NTFSNativeBitmaps *, struct NTFSNativeResizeIndexes *);
@@ -299,6 +302,7 @@ int NTFSLogImageRecoverRenameLeaf(const struct NTFSLogImage *, struct NTFSNative
                                   uint64_t, const uint8_t *, unsigned, int, int);
 int NTFSLogImageRenameTarget(struct NTFSNativeFileEdit *, const uint8_t *, struct NTFSNativeName *, unsigned *);
 int NTFSLogImageLoadRenameParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, uint64_t *);
+int NTFSCommitNativeDate(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t, uint8_t *, int *);
 int NTFSCommitResidentWrite(const struct NTFSNativeIO *, uint64_t, uint16_t,
                              unsigned, const uint8_t *, unsigned, uint8_t *);
 int NTFSStageResidentWrites(const struct NTFSImageIO *, const struct NTFSStagedWrite *, unsigned);

@@ -1756,6 +1756,11 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
                           (index != NULL) + (second != NULL));
 }
 
+struct NativeResizeWork {
+    struct NTFSNativeFileEdit edit;
+    struct NTFSNativeResizeIndexes indexes;
+};
+
 static void FreeResizeIndexes(struct NTFSNativeResizeIndexes *indexes)
 {
     unsigned i;
@@ -1783,15 +1788,46 @@ int NTFSCommitResidentWrite(const struct NTFSNativeIO *io, uint64_t id, uint16_t
     return ok;
 }
 
+int NTFSCommitNativeDate(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+                         uint64_t time, uint8_t *committed, int *changed)
+{
+    struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
+    struct NativeResizeWork *work = NULL;
+    uint8_t *home = NULL;
+    unsigned count;
+    int ok = 0;
+
+    if (!image || !io->image.write || !io->image.flush || !sequence || !NTFSLogImageCanRecover(image))
+        goto done;
+    work = calloc(1, sizeof(*work));
+    if (!work || !(count = NTFSLogImageLoadResizeIndexes(image, &work->edit, id, sequence, &work->indexes)) ||
+        !NTFSLogImagePlanDate(image, &work->edit, id, time, &work->indexes, changed))
+        goto done;
+    if (!*changed) {
+        ok = 1;
+        goto done;
+    }
+    home = malloc(count * NTFS_NATIVE_FILE_BYTES);
+    if (home && CommitRecordBatch(io, image, work->indexes.changes, count, home, NULL, NULL,
+                                   work->indexes.leaves, work->indexes.leaf_count)) {
+        memcpy(committed, home, NTFS_NATIVE_FILE_BYTES);
+        ok = 1;
+    }
+done:
+    if (work)
+        FreeResizeIndexes(&work->indexes);
+    free(home);
+    free(work);
+    NTFSCloseLogImage(image);
+    return ok;
+}
+
 enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
                                              uint64_t size, uint64_t offset, const uint8_t *data,
                                              uint8_t *committed, int64_t *cluster_delta)
 {
     struct NTFSLogImage *image = NULL;
-    struct {
-        struct NTFSNativeFileEdit edit;
-        struct NTFSNativeResizeIndexes indexes;
-    } *work = NULL;
+    struct NativeResizeWork *work = NULL;
     struct NTFSNativeFileEdit *resize;
     struct NTFSNativeResizeIndexes *indexes;
     struct NTFSNativeAllocation plan;
@@ -2707,6 +2743,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
     struct NTFSNativeResizeIndexes *indexes = calloc(1, sizeof(*indexes));
     struct NTFSLogUpdate update;
     struct NTFSResidentWrite change;
+    uint64_t time;
     unsigned page, files = 1;
 
     if (!indexes)
@@ -2756,7 +2793,12 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
     }
     if (page == NTFS_NATIVE_RESIZE_PAGES)
         goto done;
-    if (NTFSLogImageAllocationEdit(edit->before[0], work->scratch)) {
+    if (NTFSLogImageDateEdit(edit->before[0], work->scratch, &time)) {
+        int changed;
+
+        if (!NTFSLogImagePlanDate(image, edit, id, time, indexes, &changed) || !changed)
+            goto done;
+    } else if (NTFSLogImageAllocationEdit(edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan;
 
         if (NTFSLogImagePlanAllocation(image, edit, id, 0, work->scratch, &plan, &work->bitmaps, indexes) !=

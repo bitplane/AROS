@@ -794,6 +794,26 @@ LONG ResizeNativeData(struct NTFSMFTEntry *mft, UQUAD size)
     return UpdateNativeData(mft, size, NULL, 0, TRUE);
 }
 
+LONG SetNativeFileDate(struct NTFSMFTEntry *mft, UQUAD time, UBYTE *record, BOOL *changed)
+{
+    struct FSData *volume = mft->data;
+    struct NativeWrite write;
+    const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
+    int edited = 0;
+
+    if (volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
+        return ERROR_NOT_IMPLEMENTED;
+    if (!CheckWriteMedia(volume))
+        return ERROR_DEVICE_NOT_MOUNTED;
+    if (NTFSCommitNativeDate(&io, mft->mftrec_no, mft->indexed_sequence, time, record, &edited) &&
+        CheckWriteMedia(volume) &&
+        (!edited || NTFSDecodeRecord(record, NTFS_NATIVE_FILE_BYTES, "FILE") == NTFS_RECORD_OK)) {
+        *changed = edited;
+        return 0;
+    }
+    return NativeWriteError(&write);
+}
+
 LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, unsigned instance, UQUAD parent, const UBYTE *name, ULONG units,
                            unsigned *ordinal, BOOL *changed, unsigned *old_pivot, unsigned *new_pivot, struct NTFSNativeIndexPositions **positions,
                            struct NTFSNativeIndexPositions **target_positions)
