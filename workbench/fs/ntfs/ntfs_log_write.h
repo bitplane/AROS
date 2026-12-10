@@ -215,7 +215,6 @@ int NTFSLogImageCheckIndexMount(const struct NTFSLogImage *, const struct NTFSNa
 struct NTFSLogImage *NTFSOpenNativeLogImage(const struct NTFSNativeIO *);
 enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *, uint64_t, uint16_t,
                                              uint64_t, uint64_t, const uint8_t *, uint8_t *, int64_t *);
-int NTFSLogImageLoadFileAndParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t);
 int NTFSLogImageLoadNamespaceFile(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, unsigned);
 int NTFSLogImageUnlinkInstance(const uint8_t *, const uint8_t *, unsigned *);
 int NTFSLogImageLoadParentLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
