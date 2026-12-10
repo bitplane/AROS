@@ -2850,6 +2850,7 @@ static const uint8_t *SingleFileName(const uint8_t *record, unsigned *bytes, uns
 }
 
 #define NATIVE_SIZE_NAMES NTFS_NATIVE_NAME_EDITS
+_Static_assert(NATIVE_SIZE_NAMES < 32, "native filename list mask");
 
 struct NativeFileNames {
     const uint8_t *values[NATIVE_SIZE_NAMES];
@@ -3200,7 +3201,7 @@ static int ReadNativeSizeNames(const struct NTFSLogImage *image, const uint8_t *
         uint32_t type = NTFSGet32(attr);
 
         if (type == ATTRIBUTE_LIST) {
-            if (!image || list || attr[9])
+            if (!image || list || attr[9] || NTFSGet16(record + 4) < 48)
                 return 0;
             list = attr;
             list_bytes = bytes;
@@ -4145,7 +4146,7 @@ static const uint8_t *AllocationData(const struct NTFSLogImage *image, const uin
         if (type == ATTRIBUTE_REPARSE_POINT)
             return NULL;
         if (type == ATTRIBUTE_LIST) {
-            if (!image || list || attr[9])
+            if (!image || list || attr[9] || NTFSGet16(record + 4) < 48)
                 return NULL;
             list = attr;
             list_bytes = len;
@@ -8051,7 +8052,7 @@ unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *image, struct 
     uint64_t reference;
 
     if (!ReadNativeFile(image, edit->before[0], id) || NTFSGet16(edit->before[0] + 16) != sequence ||
-        !ReadNativeSizeNames(image, edit->before[0], &names))
+        !FileRecordNumberMatches(edit->before[0], id) || !ReadNativeSizeNames(image, edit->before[0], &names))
         return 0;
     reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
     for (group = 0; group < names.parent_count; ++group) {
