@@ -25,6 +25,8 @@ static inline unsigned NTFSNativeLogTail(unsigned major, unsigned copy)
 #define NTFS_STAGE_MAX_WRITES 256u
 #define NTFS_NATIVE_FILE_BYTES 1024u
 #define NTFS_NATIVE_COMMENT_MAX 79u
+#define NTFS_NATIVE_DELETE_WRITE_MASK 5u
+#define NTFS_NATIVE_ARCHIVE_MASK 16u
 #define NTFS_RESIZE_RECORDS 2u
 #define NTFS_NATIVE_RECORDS 3u
 #define NTFS_NATIVE_INDEX_BYTES 4096u
@@ -310,6 +312,11 @@ enum NTFSNativeResize NTFSLogImagePlanDOSMetadata(const struct NTFSLogImage *, u
                                                   uint8_t *, uint8_t *);
 int NTFSLogImageRecoverDOSMetadata(const struct NTFSLogImage *, uint64_t, struct NTFSResidentWrite *,
                                    const uint8_t *, const uint8_t *, uint8_t *);
+enum NTFSNativeResize NTFSCommitNativeProtection(const struct NTFSNativeIO *, uint64_t, uint16_t,
+                                                 uint32_t, uint8_t *, int *);
+int NTFSLogImageProtectionEdit(const struct NTFSLogImage *, const uint8_t *, const uint8_t *, uint64_t, uint32_t *);
+enum NTFSNativeResize NTFSLogImagePlanProtection(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                                  uint64_t, uint32_t, struct NTFSNativeResizeIndexes *, int *);
 int NTFSCommitNativeDate(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t, uint8_t *, int *);
 int NTFSCommitResidentWrite(const struct NTFSNativeIO *, uint64_t, uint16_t,
                              unsigned, const uint8_t *, unsigned, uint8_t *);

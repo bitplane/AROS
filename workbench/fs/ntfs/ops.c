@@ -388,7 +388,8 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
         return ERROR_DISK_WRITE_PROTECTED;
     if (want == 0)
         return 0;
-    if (lock->gl->attr & ATTR_READ_ONLY)
+    if ((lock->gl->attr & ATTR_READ_ONLY) ||
+        (lock->data->native_logging && (lock->gl->protection & FIBF_WRITE)))
         return ERROR_WRITE_PROTECTED;
 
     if (lock->recheck_overwrite) {
@@ -476,7 +477,8 @@ LONG OpSetFileSize(struct ExtFileLock *lock, QUAD offset, LONG offsetfrom, UQUAD
     if (err)
         return err;
     if (!journal) {
-        if (lock->gl->attr & ATTR_READ_ONLY)
+        if ((lock->gl->attr & ATTR_READ_ONLY) ||
+            (lock->data->native_logging && (lock->gl->protection & FIBF_WRITE)))
             return ERROR_WRITE_PROTECTED;
         if (size != lock->gl->size) {
             if (lock->recheck_overwrite) {
@@ -524,7 +526,8 @@ LONG OpSetProtect(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, ULONG
     struct ExtFileLock *lock = dirlock;
     LONG err;
 
-    if (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS)
+    if ((!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS) &&
+        !(glob->data->native_logging && glob->data->overwrite))
         return ERROR_DISK_WRITE_PROTECTED;
     if (namelen) {
         err = LockFileByName(dirlock, name, namelen, SHARED_LOCK, FALSE, &lock);

@@ -1812,38 +1812,57 @@ enum NTFSNativeResize NTFSCommitDOSMetadata(const struct NTFSNativeIO *io, uint6
     return result;
 }
 
-int NTFSCommitNativeDate(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
-                         uint64_t time, uint8_t *committed, int *changed)
+static enum NTFSNativeResize CommitIndexedMetadata(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+                                                     uint64_t value, int set_protection, uint8_t *committed, int *changed)
 {
     struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
     struct NativeResizeWork *work = NULL;
     uint8_t *home = NULL;
     unsigned count;
-    int ok = 0;
+    enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
     if (!image || !io->image.write || !io->image.flush || !sequence || !NTFSLogImageCanRecover(image))
         goto done;
     work = calloc(1, sizeof(*work));
-    if (!work || !(count = NTFSLogImageLoadResizeIndexes(image, &work->edit, id, sequence, &work->indexes)) ||
-        !NTFSLogImagePlanDate(image, &work->edit, id, time, &work->indexes, changed))
+    if (!work || !(count = NTFSLogImageLoadResizeIndexes(image, &work->edit, id, sequence, &work->indexes)))
+        goto done;
+    if (set_protection)
+        result = NTFSLogImagePlanProtection(image, &work->edit, id, value, &work->indexes, changed);
+    else if (NTFSLogImagePlanDate(image, &work->edit, id, value, &work->indexes, changed))
+        result = NTFS_NATIVE_RESIZE_COMPLETE;
+    if (result != NTFS_NATIVE_RESIZE_COMPLETE)
         goto done;
     if (!*changed) {
-        ok = 1;
+        if (set_protection)
+            memcpy(committed, work->edit.before[0], NTFS_NATIVE_FILE_BYTES);
         goto done;
     }
     home = malloc(count * NTFS_NATIVE_FILE_BYTES);
-    if (home && CommitRecordBatch(io, image, work->indexes.changes, count, home, NULL, NULL,
-                                   work->indexes.leaves, work->indexes.leaf_count)) {
-        memcpy(committed, home, NTFS_NATIVE_FILE_BYTES);
-        ok = 1;
+    if (!home || !CommitRecordBatch(io, image, work->indexes.changes, count, home, NULL, NULL,
+                                    work->indexes.leaves, work->indexes.leaf_count)) {
+        result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
+        goto done;
     }
+    memcpy(committed, home, NTFS_NATIVE_FILE_BYTES);
 done:
     if (work)
         FreeResizeIndexes(&work->indexes);
     free(home);
     free(work);
     NTFSCloseLogImage(image);
-    return ok;
+    return result;
+}
+
+int NTFSCommitNativeDate(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+                         uint64_t time, uint8_t *committed, int *changed)
+{
+    return CommitIndexedMetadata(io, id, sequence, time, 0, committed, changed) == NTFS_NATIVE_RESIZE_COMPLETE;
+}
+
+enum NTFSNativeResize NTFSCommitNativeProtection(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+                                                 uint32_t protection, uint8_t *committed, int *changed)
+{
+    return CommitIndexedMetadata(io, id, sequence, protection, 1, committed, changed);
 }
 
 enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
@@ -2768,6 +2787,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
     struct NTFSLogUpdate update;
     struct NTFSResidentWrite change;
     uint64_t time;
+    uint32_t protection;
     unsigned page, files = 1;
 
     if (!indexes)
@@ -2821,6 +2841,12 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
         int changed;
 
         if (!NTFSLogImagePlanDate(image, edit, id, time, indexes, &changed) || !changed)
+            goto done;
+    } else if (NTFSLogImageProtectionEdit(image, edit->before[0], work->scratch, id, &protection)) {
+        int changed;
+
+        if (NTFSLogImagePlanProtection(image, edit, id, protection, indexes, &changed) !=
+            NTFS_NATIVE_RESIZE_COMPLETE || !changed)
             goto done;
     } else if (NTFSLogImageAllocationEdit(edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan;

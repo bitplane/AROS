@@ -38,6 +38,7 @@ BOOL FlushJournalDevice(struct FSData *);
 LONG WriteNativeData(struct NTFSMFTEntry *, UQUAD, const UBYTE *, ULONG);
 LONG ResizeNativeData(struct NTFSMFTEntry *, UQUAD);
 LONG SetNativeDOSMetadata(struct NTFSMFTEntry *, const UBYTE *, ULONG, ULONG, UBYTE *, BOOL *);
+LONG SetNativeProtection(struct NTFSMFTEntry *, ULONG, UBYTE *, BOOL *);
 LONG SetNativeFileDate(struct NTFSMFTEntry *, UQUAD, UBYTE *, BOOL *);
 BOOL CheckWriteMedia(struct FSData *);
 LONG FlushVolume(BOOL discard_stale);

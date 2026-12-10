@@ -23,6 +23,7 @@
 #define BITMAP_FILE_RECORD 6u
 #define UPCASE_FILE_RECORD 10u
 #define FILE_NAME_BYTES 66u
+#define FILE_NAME_FLAGS_OFFSET 56u
 #define INDEX_ROUTE_DEPTH 512u
 #define LOG_INDEX_BYTES 4096u
 #define INDEX_NODE_FLAGS 36u
@@ -3235,9 +3236,17 @@ static int PrepareResizeDirectories(const struct NTFSLogImage *image,
     return 1;
 }
 
+static void UpdateNativeNameField(uint8_t *name, unsigned field, const uint8_t *value, unsigned length, uint8_t mask)
+{
+    if (mask)
+        name[field] = (name[field] & ~mask) | (*value & mask);
+    else
+        memcpy(name + field, value, length);
+}
+
 static int UpdateNativeNames(struct NTFSNativeFileEdit *edit, const struct NTFSNativeResizeIndexes *indexes,
                              const struct NativeSizeNames *names, uint64_t reference, unsigned limit,
-                             unsigned field, const uint8_t *value, unsigned length)
+                             unsigned field, const uint8_t *value, unsigned length, uint8_t mask)
 {
     uint8_t *keys[NATIVE_SIZE_NAMES] = {0}, *file = edit->after[0];
     unsigned offsets[NATIVE_SIZE_NAMES], i, j;
@@ -3270,7 +3279,7 @@ static int UpdateNativeNames(struct NTFSNativeFileEdit *edit, const struct NTFSN
             return 0;
     }
     for (i = 0; i < names->count; ++i)
-        memcpy(file + offsets[i] + field, value, length);
+        UpdateNativeNameField(file + offsets[i], field, value, length, mask);
     if (names->count > 1) {
         uint8_t scratch[FILE_RECORD_BYTES];
 
@@ -3278,7 +3287,7 @@ static int UpdateNativeNames(struct NTFSNativeFileEdit *edit, const struct NTFSN
             return 0;
     }
     for (i = 0; i < names->count; ++i)
-        memcpy(keys[i] + field, value, length);
+        UpdateNativeNameField(keys[i], field, value, length, mask);
     return 1;
 }
 
@@ -3290,7 +3299,7 @@ static int UpdateNativeNameSizes(struct NTFSNativeFileEdit *edit, const struct N
 
     NTFSPut64(value, allocated);
     NTFSPut64(value + 8, size);
-    return UpdateNativeNames(edit, indexes, names, reference, data_offset, 40, value, sizeof(value));
+    return UpdateNativeNames(edit, indexes, names, reference, data_offset, 40, value, sizeof(value), 0);
 }
 
 static int PatchDirectoryEntry(uint8_t *parent, uint8_t *index, int allocated,
@@ -3641,7 +3650,6 @@ static int FindRenamePosition(void *context, const uint8_t *key, unsigned bytes,
 
 #define REPARSE_ATTRIBUTE 0xc0u
 #define FILE_ATTR_REPARSE_POINT 0x0400u
-#define FILE_NAME_FLAGS_OFFSET 56u
 #define FILE_NAME_REPARSE_OFFSET 60u
 
 static int NativeReparsePoint(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
@@ -4842,7 +4850,7 @@ int NTFSLogImagePlanDate(const struct NTFSLogImage *image, struct NTFSNativeFile
     memcpy(after, before, FILE_RECORD_BYTES);
     NTFSPut64(value, time);
     memcpy(after + (mtime - before), value, sizeof(value));
-    if (!UpdateNativeNames(edit, indexes, &names, reference, FILE_RECORD_BYTES, 16, value, sizeof(value)))
+    if (!UpdateNativeNames(edit, indexes, &names, reference, FILE_RECORD_BYTES, 16, value, sizeof(value), 0))
         return 0;
     indexes->changes[0].after_record = after;
     return 1;
@@ -4852,7 +4860,22 @@ static const uint8_t NativeMetadataName[] = {
     'A', 0, 'R', 0, 'O', 0, 'S', 0, '.', 0, 'M', 0, 'e', 0,
     't', 0, 'a', 0, 'd', 0, 'a', 0, 't', 0, 'a', 0
 };
-#define NATIVE_METADATA_UNITS (sizeof(NativeMetadataName) / 2u)
+static const uint8_t NativeProtectionName[] = {
+    'A', 0, 'R', 0, 'O', 0, 'S', 0, '.', 0, 'P', 0, 'r', 0, 'o', 0,
+    't', 0, 'e', 0, 'c', 0, 't', 0, 'i', 0, 'o', 0, 'n', 0
+};
+
+struct NativeDOSStream {
+    const uint8_t *name;
+    unsigned name_bytes, value_limit;
+};
+
+static const struct NativeDOSStream MetadataStream = {
+    NativeMetadataName, sizeof(NativeMetadataName), 4 + NTFS_NATIVE_COMMENT_MAX
+};
+static const struct NativeDOSStream ProtectionStream = {
+    NativeProtectionName, sizeof(NativeProtectionName), 4
+};
 
 struct NativeMetadata {
     const uint8_t *value;
@@ -4860,7 +4883,7 @@ struct NativeMetadata {
 };
 
 static int LocateNativeMetadata(const struct NTFSLogImage *image, const uint8_t *record, uint64_t id,
-                                 struct NativeMetadata *metadata)
+                                 const struct NativeDOSStream *stream, struct NativeMetadata *metadata)
 {
     struct NTFSLogNameCollation *collation = NULL;
     unsigned first, used, at, bytes;
@@ -4883,17 +4906,17 @@ static int LocateNativeMetadata(const struct NTFSLogImage *image, const uint8_t 
         other = IndexAttributeName(attr, bytes);
         if (!collation)
             collation = NTFSLogImageOpenCollation(image);
-        if (!other || !collation || !NTFSLogCompareIndexNames(collation, NativeMetadataName, NATIVE_METADATA_UNITS,
+        if (!other || !collation || !NTFSLogCompareIndexNames(collation, stream->name, stream->name_bytes / 2,
                                                             other, attr[9], &order))
             goto done;
         if (order < 0 && !metadata->offset)
             metadata->offset = at;
         if (order)
             continue;
-        if (attr[9] != NATIVE_METADATA_UNITS || memcmp(NativeMetadataName, other, sizeof(NativeMetadataName)) ||
+        if (2u * attr[9] != stream->name_bytes || memcmp(stream->name, other, stream->name_bytes) ||
             NTFSGet16(attr + 12) || metadata->value ||
             !(metadata->value = ResidentValue(attr, bytes, &metadata->length)) ||
-            metadata->length < 4 || metadata->length > 4 + NTFS_NATIVE_COMMENT_MAX ||
+            metadata->length < 4 || metadata->length > stream->value_limit ||
             memchr(metadata->value + 4, 0, metadata->length - 4))
             goto done;
         metadata->offset = at;
@@ -4910,9 +4933,10 @@ done:
 static enum NTFSNativeResize StoreNativeMetadata(const struct NTFSLogImage *image, uint64_t id,
                                                  struct NTFSResidentWrite *change, const uint8_t *before,
                                                  uint8_t *after, const struct NativeMetadata *metadata,
+                                                 const struct NativeDOSStream *stream,
                                                  const uint8_t *value, unsigned length)
 {
-    const unsigned value_offset = (24 + 2 * NATIVE_METADATA_UNITS + 7u) & ~7u;
+    const unsigned value_offset = (24 + stream->name_bytes + 7u) & ~7u;
     unsigned new_bytes = length ? (value_offset + length + 7u) & ~7u : 0;
     unsigned used = NTFSGet32(before + 24);
     unsigned instance = metadata->bytes ? NTFSGet16(before + metadata->offset + 14) : NTFSGet16(before + 40);
@@ -4931,12 +4955,12 @@ static enum NTFSNativeResize StoreNativeMetadata(const struct NTFSLogImage *imag
         memset(attr, 0, new_bytes);
         NTFSPut32(attr, ATTRIBUTE_DATA);
         NTFSPut32(attr + 4, new_bytes);
-        attr[9] = NATIVE_METADATA_UNITS;
+        attr[9] = stream->name_bytes / 2;
         NTFSPut16(attr + 10, 24);
         NTFSPut16(attr + 14, instance);
         NTFSPut32(attr + 16, length);
         NTFSPut16(attr + 20, value_offset);
-        memcpy(attr + 24, NativeMetadataName, sizeof(NativeMetadataName));
+        memcpy(attr + 24, stream->name, stream->name_bytes);
         memcpy(attr + value_offset, value, length);
         if (!metadata->bytes)
             NTFSPut16(after + 40, instance + 1);
@@ -4955,7 +4979,7 @@ enum NTFSNativeResize NTFSLogImagePlanDOSMetadata(const struct NTFSLogImage *ima
 
     if (length > NTFS_NATIVE_COMMENT_MAX || (comment && memchr(comment, 0, length)) ||
         !ReadNativeFile(image, before, id) || NTFSGet16(before + 16) != sequence ||
-        !LocateNativeMetadata(image, before, id, &metadata))
+        !LocateNativeMetadata(image, before, id, &MetadataStream, &metadata))
         return NTFS_NATIVE_RESIZE_UNSUPPORTED;
     if (!comment) {
         length = metadata.value ? metadata.length - 4 : 0;
@@ -4972,7 +4996,7 @@ enum NTFSNativeResize NTFSLogImagePlanDOSMetadata(const struct NTFSLogImage *ima
         change->after_record = NULL;
         return NTFS_NATIVE_RESIZE_COMPLETE;
     }
-    return StoreNativeMetadata(image, id, change, before, after, &metadata, value, length);
+    return StoreNativeMetadata(image, id, change, before, after, &metadata, &MetadataStream, value, length);
 }
 
 int NTFSLogImageRecoverDOSMetadata(const struct NTFSLogImage *image, uint64_t id, struct NTFSResidentWrite *change,
@@ -4980,11 +5004,64 @@ int NTFSLogImageRecoverDOSMetadata(const struct NTFSLogImage *image, uint64_t id
 {
     struct NativeMetadata old = {0}, next = {0};
 
-    if (!LocateNativeMetadata(image, before, id, &old) || !LocateNativeMetadata(image, logged, id, &next) ||
+    if (!LocateNativeMetadata(image, before, id, &MetadataStream, &old) || !LocateNativeMetadata(image, logged, id, &MetadataStream, &next) ||
         (old.length == next.length && (!old.length || !memcmp(old.value, next.value, old.length))))
         return 0;
-    return StoreNativeMetadata(image, id, change, before, after, &old, next.value, next.length) ==
+    return StoreNativeMetadata(image, id, change, before, after, &old, &MetadataStream, next.value, next.length) ==
         NTFS_NATIVE_RESIZE_COMPLETE;
+}
+
+int NTFSLogImageProtectionEdit(const struct NTFSLogImage *image, const uint8_t *before, const uint8_t *after,
+                               uint64_t id, uint32_t *protection)
+{
+    struct NativeMetadata old = {0}, next = {0};
+    const uint8_t *old_mtime = NativeModifiedTime(before), *next_mtime = NativeModifiedTime(after);
+
+    if (!old_mtime || !next_mtime ||
+        !LocateNativeMetadata(image, before, id, &ProtectionStream, &old) ||
+        !LocateNativeMetadata(image, after, id, &ProtectionStream, &next) || !next.value ||
+        (old.value && !memcmp(old.value, next.value, 4) && !((old_mtime[24] ^ next_mtime[24]) & 1)))
+        return 0;
+    *protection = NTFSGet32(next.value);
+    return 1;
+}
+
+enum NTFSNativeResize NTFSLogImagePlanProtection(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                                  uint64_t id, uint32_t protection,
+                                                  struct NTFSNativeResizeIndexes *indexes, int *changed)
+{
+    const uint8_t *before = edit->before[0], *mtime = NativeModifiedTime(before);
+    uint8_t *after = edit->after[0], mask[4], read_only;
+    struct NativeMetadata metadata = {0};
+    struct NativeSizeNames names = {0};
+    uint64_t reference = id | (uint64_t)NTFSGet16(before + 16) << 48;
+    enum NTFSNativeResize result;
+    unsigned flags_at;
+    uint32_t original_mask;
+
+    if (!mtime || !ReadNativeSizeNames(before, &names) ||
+        !LocateNativeMetadata(image, before, id, &ProtectionStream, &metadata))
+        return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+    read_only = (protection & NTFS_NATIVE_DELETE_WRITE_MASK) == NTFS_NATIVE_DELETE_WRITE_MASK;
+    flags_at = (mtime - before) + 24; /* $STANDARD_INFORMATION flags are at offset 32. */
+    original_mask = metadata.value ? NTFSGet32(metadata.value) :
+        ((before[flags_at] & 1) ? NTFS_NATIVE_DELETE_WRITE_MASK : 0) |
+        ((before[flags_at] & 0x20) ? NTFS_NATIVE_ARCHIVE_MASK : 0);
+    *changed = original_mask != protection || (before[flags_at] & 1) != read_only;
+    if (!*changed)
+        return NTFS_NATIVE_RESIZE_COMPLETE;
+    if (!PrepareResizeDirectories(image, &names, id, indexes))
+        return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+    NTFSPut32(mask, protection);
+    result = StoreNativeMetadata(image, id, &indexes->changes[0], before, after, &metadata,
+                                  &ProtectionStream, mask, sizeof(mask));
+    if (result != NTFS_NATIVE_RESIZE_COMPLETE)
+        return result;
+    after[flags_at] = (after[flags_at] & ~1u) | read_only;
+    if (!UpdateNativeNames(edit, indexes, &names, reference, metadata.offset,
+                            FILE_NAME_FLAGS_OFFSET, &read_only, sizeof(read_only), 1))
+        return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+    return NTFS_NATIVE_RESIZE_COMPLETE;
 }
 
 struct DeleteAttributes {

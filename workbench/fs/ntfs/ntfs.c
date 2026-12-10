@@ -5565,6 +5565,21 @@ static LONG FindMetadataName(struct ExtFileLock *lock, struct NTFSMFTEntry *entr
     return 0;
 }
 
+static void RefreshProtectionLocks(struct ExtFileLock *lock, ULONG protection, const UBYTE *record, ULONG bytes)
+{
+    struct GlobalLock *peer;
+    ULONG attributes = (protection & (FIBF_DELETE | FIBF_WRITE)) == (FIBF_DELETE | FIBF_WRITE) ? ATTR_READ_ONLY : 0;
+
+    ForeachNode(&lock->data->info->locks, peer) {
+        if (peer->first_cluster == lock->gl->first_cluster) {
+            peer->attr = (peer->attr & ~ATTR_READ_ONLY) | attributes;
+            peer->protection = protection;
+        }
+    }
+    RefreshTimestampLocks(lock->entry->entry, record, bytes, FALSE);
+    SendNotifyForDate(lock);
+}
+
 LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
 {
     struct FSData *volume = lock->data;
@@ -5581,10 +5596,25 @@ LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
     BOOL directory = (lock->gl->attr & ATTR_DIRECTORY) != 0, key_changed, alias_changed = FALSE;
     LONG err;
 
-    if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS)
+    if ((!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS) &&
+        !(volume->native_logging && volume->overwrite))
         return ERROR_DISK_WRITE_PROTECTED;
     if (!entry || entry->mftrec_no < MFT_FIRST_USER_RECORD || lock->gl->attr & ATTR_SYSTEM)
         return ERROR_OBJECT_WRONG_TYPE;
+    if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS) {
+        BOOL changed = FALSE;
+
+        _Static_assert((FIBF_DELETE | FIBF_WRITE) == NTFS_NATIVE_DELETE_WRITE_MASK &&
+                       FIBF_ARCHIVE == NTFS_NATIVE_ARCHIVE_MASK, "native DOS protection mask");
+        storage = AllocVec(NTFS_NATIVE_FILE_BYTES, MEMF_ANY);
+        if (!storage)
+            return ERROR_NO_FREE_STORE;
+        err = SetNativeProtection(entry, protection, storage, &changed);
+        if (!err && (changed || lock->gl->protection != protection))
+            RefreshProtectionLocks(lock, protection, storage, NTFS_NATIVE_FILE_BYTES);
+        FreeVec(storage);
+        return err;
+    }
     if (lock->gl->protection == protection)
         return 0;
     err = FindMetadataName(lock, entry, directory, &unnamed, &fields);
@@ -5703,18 +5733,8 @@ LONG SetJournalProtection(struct ExtFileLock *lock, ULONG protection)
             goto done;
     }
     err = CommitJournal(volume, images, mask);
-    if (!err) {
-        struct GlobalLock *peer;
-
-        ForeachNode(&volume->info->locks, peer) {
-            if (peer->first_cluster == lock->gl->first_cluster) {
-                peer->attr = (peer->attr & ~ATTR_READ_ONLY) | attributes;
-                peer->protection = protection;
-            }
-        }
-        RefreshTimestampLocks(entry, record, bytes, FALSE);
-        SendNotifyForDate(lock);
-    }
+    if (!err)
+        RefreshProtectionLocks(lock, protection, record, bytes);
 
 done:
     FreeVec(alias_storage);
