@@ -1748,7 +1748,7 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
         goto done;
     edit = malloc(sizeof(*edit));
     home = malloc(NTFS_NATIVE_RECORDS * NTFS_NATIVE_FILE_BYTES);
-    if (!edit || !home || !NTFSLogImageLoadFileAndParent(image, edit, id) ||
+    if (!edit || !home || !NTFSLogImageLoadNamespaceFile(image, edit, id, UINT32_MAX) ||
         NTFSGet16(edit->before[0] + 16) != sequence ||
         !NTFSLogImageLoadRenameParent(image, edit, parent & 0xffffffffffffULL, &target.parent))
         goto done;
@@ -1855,7 +1855,7 @@ enum NTFSNativeDelete NTFSCommitDelete(const struct NTFSNativeIO *io, uint64_t i
     if (!image || !io->image.write || !io->image.flush || !NTFSLogImageCanRecover(image))
         goto done;
     edit = malloc(sizeof(*edit));
-    if (!edit || !NTFSLogImageLoadDeleteFile(image, edit, id, instance))
+    if (!edit || !NTFSLogImageLoadNamespaceFile(image, edit, id, instance))
         goto done;
     if (NTFSGet16(edit->before[0] + 16) != sequence) {
         result = NTFS_NATIVE_DELETE_STALE;
