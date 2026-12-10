@@ -297,7 +297,7 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
     ULONG file_attributes = 0;
     BOOL have_info = FALSE;
     UQUAD size, initialized, allocated, clusters;
-    struct NTFSNativeDataRun runs[NTFS_NATIVE_DATA_RUNS];
+    struct NTFSNativeDataRun runs[NTFS_NATIVE_INLINE_BITMAPS - 1];
     unsigned count = 0, i;
 
     if (mft->mftrec_no < MFT_FIRST_USER_RECORD ||
@@ -357,7 +357,7 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
     do {
         UQUAD length;
 
-        if (count == (volume->native_logging ? NTFS_NATIVE_DATA_RUNS : 1u))
+        if (count == (volume->native_logging ? sizeof(runs) / sizeof(runs[0]) : 1u))
             return volume->native_logging ? OverwriteNativeExtents(mft, pos, src, bytes, written) :
                 ERROR_NOT_IMPLEMENTED;
         if (ReadNTFSRunList(&run) || (run.flags & RLEFLAG_SPARSE) || run.mappingpair >= run.mappingend ||

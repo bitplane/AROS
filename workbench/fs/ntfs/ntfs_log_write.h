@@ -53,7 +53,8 @@ struct NTFSNativeBitmap {
     int allocate;
 };
 
-#define NTFS_NATIVE_BITMAPS 6u
+#define NTFS_NATIVE_INLINE_BITMAPS 6u
+#define NTFS_NATIVE_BITMAPS 12u
 /* Reserve one operation for the MFT bitmap when deleting a file. */
 #define NTFS_NATIVE_DATA_RUNS (NTFS_NATIVE_BITMAPS - 1u)
 
@@ -125,6 +126,7 @@ struct NTFSNativeIndexReplacement {
 #define NTFS_NATIVE_NAME_EDITS (NTFS_NATIVE_FILE_BYTES / 88u)
 #define NTFS_NATIVE_NAME_DUP_BYTES 56u
 #define NTFS_NATIVE_RESIZE_PAGES (1u + NTFS_NATIVE_NAME_EDITS)
+#define NTFS_NATIVE_TX_PAGES (NTFS_NATIVE_RESIZE_PAGES + 1u)
 
 struct NTFSNativeIndexEdit {
     uint64_t reference, physical, vcn;

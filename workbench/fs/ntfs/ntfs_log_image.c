@@ -8134,7 +8134,7 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
     int tails_written;
 
     if ((major != 1 && major != 2) || !count || count > NTFS_STAGE_MAX_WRITES + 1 ||
-        !preceding || preceding > NTFS_NATIVE_RESIZE_PAGES || image->log.size < end + preceding * NTFS_WRITE_LOG_PAGE ||
+        !preceding || preceding > NTFS_NATIVE_TX_PAGES || image->log.size < end + preceding * NTFS_WRITE_LOG_PAGE ||
         !NTFSLogImageNativePlacement(image) ||
         (reuse && (!ClearLogRange(image, end, image->log.size - NTFS_WRITE_LOG_PAGE) ||
                    (major == 2 && !ClearLogRange(image, 2 * NTFS_WRITE_LOG_PAGE, home)))) ||
