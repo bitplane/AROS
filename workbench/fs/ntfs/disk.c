@@ -794,7 +794,7 @@ LONG ResizeNativeData(struct NTFSMFTEntry *mft, UQUAD size)
     return UpdateNativeData(mft, size, NULL, 0, TRUE);
 }
 
-LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE *name, ULONG units,
+LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, unsigned instance, UQUAD parent, const UBYTE *name, ULONG units,
                            unsigned *ordinal, BOOL *changed, unsigned *old_pivot, unsigned *new_pivot, struct NTFSNativeIndexPositions **positions,
                            struct NTFSNativeIndexPositions **target_positions)
 {
@@ -809,7 +809,7 @@ LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE 
         return ERROR_NOT_IMPLEMENTED;
     if (!CheckWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
-    result = NTFSCommitRename(&io, mft->mftrec_no, mft->indexed_sequence, parent, name, units, ordinal, &vcn,
+    result = NTFSCommitRename(&io, mft->mftrec_no, mft->indexed_sequence, instance, parent, name, units, ordinal, &vcn,
                               old_pivot, new_pivot, &cluster_delta, positions, target_positions);
     if ((result == NTFS_NATIVE_RENAME_COMPLETE || result == NTFS_NATIVE_RENAME_UNCHANGED) &&
         CheckWriteMedia(volume)) {

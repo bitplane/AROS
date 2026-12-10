@@ -1726,7 +1726,7 @@ static void FreeRenameIndex(struct NTFSNativeIndexReplacement *rewrite)
     free(rewrite);
 }
 
-enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence, unsigned instance,
                                        uint64_t parent, const uint8_t *text, unsigned units, unsigned *ordinal,
                                        uint64_t *vcn, unsigned *old_pivot, unsigned *new_pivot, int64_t *cluster_delta,
                                        struct NTFSNativeIndexPositions **positions, struct NTFSNativeIndexPositions **target_positions)
@@ -1748,7 +1748,7 @@ enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *io, uint64_t i
         goto done;
     edit = malloc(sizeof(*edit));
     home = malloc(NTFS_NATIVE_RECORDS * NTFS_NATIVE_FILE_BYTES);
-    if (!edit || !home || !NTFSLogImageLoadNamespaceFile(image, edit, id, UINT32_MAX) ||
+    if (!edit || !home || !NTFSLogImageLoadNamespaceFile(image, edit, id, instance) ||
         NTFSGet16(edit->before[0] + 16) != sequence ||
         !NTFSLogImageLoadRenameParent(image, edit, parent & 0xffffffffffffULL, &target.parent))
         goto done;
@@ -2505,7 +2505,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             NTFSLogImageUnlinkInstance(edit->before[0], work->scratch, &instance));
         if (deleting && !(expected = NTFSLogImageDeleteRecordCount(edit->before[0])))
             goto done;
-        rename = !creating && !deleting && NTFSLogImageRenameTarget(edit->before[0], work->scratch, &target, &expected);
+        rename = !creating && !deleting && NTFSLogImageRenameTarget(edit, work->scratch, &target, &expected);
         if (source->size < NTFSNativeLogHome(work->major) + (expected + 1) * NTFS_WRITE_LOG_PAGE)
             goto done;
         for (i = 1; i < expected; ++i) {

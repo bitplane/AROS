@@ -91,6 +91,7 @@ enum NTFSNativeResize {
 };
 
 struct NTFSNativeFileEdit {
+    unsigned source_instance;
     struct NTFSResidentWrite changes[NTFS_NATIVE_RECORDS];
     uint8_t before[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
     uint8_t after[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
@@ -236,7 +237,7 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct
                                              uint64_t, unsigned, struct NTFSNativeBitmaps *, int, struct NTFSNativeIndexEdit *,
                                              struct NTFSNativeIndexReplacement **, const uint8_t *,
                                              const struct NTFSNativeIndexPreimage *);
-enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t,
+enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, uint16_t, unsigned, uint64_t,
                                        const uint8_t *, unsigned, unsigned *, uint64_t *, unsigned *, unsigned *, int64_t *,
                                        struct NTFSNativeIndexPositions **, struct NTFSNativeIndexPositions **);
 enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
@@ -253,7 +254,7 @@ int NTFSLogImageLoadRenameTarget(const struct NTFSLogImage *, struct NTFSNativeF
 int NTFSLogImageRecoverRenameLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                   const struct NTFSNativeName *, struct NTFSNativeIndexEdit **,
                                   uint64_t, const uint8_t *, unsigned, int, int);
-int NTFSLogImageRenameTarget(const uint8_t *, const uint8_t *, struct NTFSNativeName *, unsigned *);
+int NTFSLogImageRenameTarget(struct NTFSNativeFileEdit *, const uint8_t *, struct NTFSNativeName *, unsigned *);
 int NTFSLogImageLoadRenameParent(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, uint64_t *);
 int NTFSCommitResidentWrite(const struct NTFSNativeIO *, uint64_t, uint16_t,
                              unsigned, const uint8_t *, unsigned, uint8_t *);

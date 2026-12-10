@@ -5061,6 +5061,32 @@ LONG CreateNativeEntry(struct ExtFileLock *relative, UBYTE *name, ULONG length,
     return 0;
 }
 
+static LONG NativeNameInstance(struct ExtFileLock *lock, unsigned *instance)
+{
+    struct NTFSMFTEntry *entry = lock->entry->entry;
+
+    *instance = UINT32_MAX;
+    if (!(lock->gl->attr & ATTR_DIRECTORY) && NTFSGet16(entry->buf + 18) > 1) {
+        struct DirEntry selected = {0};
+        UQUAD identity;
+        LONG err;
+
+        /* Select by the exact UTF-16 index key. A legacy charset can
+         * translate two distinct names to the same AmigaDOS spelling. */
+        err = GetDirEntry(lock->dir, lock->gl->dir_entry, &selected);
+        if (!err && (!selected.entry || selected.entry->mftrec_no != entry->mftrec_no ||
+            selected.entry->indexed_sequence != entry->indexed_sequence ||
+            !GetIndexNameInstance(lock->dir, &selected, &identity) || (identity >> 16) != entry->mftrec_no))
+            err = ERROR_OBJECT_WRONG_TYPE;
+        if (!err)
+            *instance = identity & 0xffff;
+        ReleaseDirEntry(lock->dir, &selected);
+        if (err)
+            return err;
+    }
+    return 0;
+}
+
 LONG DeleteNativeEntry(struct ExtFileLock *lock)
 {
     struct NTFSMFTEntry *entry = lock->entry ? lock->entry->entry : NULL;
@@ -5073,23 +5099,9 @@ LONG DeleteNativeEntry(struct ExtFileLock *lock)
         return ERROR_DELETE_PROTECTED;
     if (lock->fl_Access != EXCLUSIVE_LOCK)
         return ERROR_OBJECT_IN_USE;
-    if (!(lock->gl->attr & ATTR_DIRECTORY) && NTFSGet16(entry->buf + 18) > 1) {
-        struct DirEntry selected = {0};
-        UQUAD identity;
-
-        /* Select by the exact UTF-16 index key. A legacy charset can
-         * translate two distinct names to the same AmigaDOS spelling. */
-        err = GetDirEntry(lock->dir, lock->gl->dir_entry, &selected);
-        if (!err && (!selected.entry || selected.entry->mftrec_no != entry->mftrec_no ||
-            selected.entry->indexed_sequence != entry->indexed_sequence ||
-            !GetIndexNameInstance(lock->dir, &selected, &identity) || (identity >> 16) != entry->mftrec_no))
-            err = ERROR_OBJECT_WRONG_TYPE;
-        if (!err)
-            instance = identity & 0xffff;
-        ReleaseDirEntry(lock->dir, &selected);
-        if (err)
-            return err;
-    }
+    err = NativeNameInstance(lock, &instance);
+    if (err)
+        return err;
     err = DeleteNativeFileRecord(entry, instance, &old_pivot, &new_pivot, &positions);
     if (!err) {
         if (positions) {
@@ -5171,7 +5183,7 @@ LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, c
     ULONG units, visible;
     UQUAD old_parent, parent;
     UWORD parent_sequence = 0;
-    unsigned ordinal, old_pivot, new_pivot;
+    unsigned ordinal, old_pivot, new_pivot, instance;
     struct NTFSNativeIndexPositions *positions = NULL, *target_positions = NULL;
     BOOL repacked;
     BOOL changed, directory = (lock->gl->attr & ATTR_DIRECTORY) != 0;
@@ -5201,7 +5213,10 @@ LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, c
         if (!parent_sequence)
             return ERROR_DEVICE_NOT_MOUNTED;
     }
-    err = RenameNativeFileRecord(entry, parent | ((UQUAD)parent_sequence << 48), encoded, units, &ordinal,
+    err = NativeNameInstance(lock, &instance);
+    if (err)
+        return err;
+    err = RenameNativeFileRecord(entry, instance, parent | ((UQUAD)parent_sequence << 48), encoded, units, &ordinal,
                                  &changed, &old_pivot, &new_pivot, &positions, &target_positions);
     if (err || !changed)
         return err;
