@@ -1797,6 +1797,7 @@ static void FreeResizeIndexes(struct NTFSNativeResizeIndexes *indexes)
     for (i = 0; i < indexes->leaf_count; ++i)
         free(indexes->leaves[i]);
     free(indexes->allocation_runs);
+    free(indexes->replacement_list);
     free(indexes->extent);
     free(indexes->name_extent);
 }
@@ -1906,6 +1907,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
     struct NTFSNativeAllocation plan;
     struct NTFSNativeBitmaps bitmaps = {0};
     struct AllocationWrite allocation = { .plan = &plan, .data = data, .offset = offset };
+    struct AllocationWrite list = {0};
     uint8_t *home = NULL;
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
     int resident, unchanged = 1;
@@ -1942,6 +1944,13 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         if (data && (offset > plan.old_size || size <= plan.old_size))
             goto done;
         allocation.before = resize->before[0];
+        if (indexes->replacement_list) {
+            /* Stage and flush the new list before publishing its mapping.
+             * A shrink still walks this second allocation write. */
+            list.plan = &indexes->replacement_list->allocation;
+            list.data = indexes->replacement_list->value;
+            allocation.next = &list;
+        }
     }
     count += (indexes->extent != NULL) + (indexes->name_extent != NULL);
     for (i = 0; unchanged && i < count; ++i)
@@ -1962,7 +1971,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         goto done;
     memcpy(committed, home, NTFS_NATIVE_FILE_BYTES);
     if (cluster_delta && !resident)
-        *cluster_delta = (int64_t)plan.clusters - (int64_t)plan.old_clusters;
+        *cluster_delta = (int64_t)plan.clusters - (int64_t)plan.old_clusters + indexes->list_cluster_delta;
     result = NTFS_NATIVE_RESIZE_COMPLETE;
 done:
     if (work)
@@ -2926,7 +2935,9 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
                 memcpy(extension->before, record, NTFS_NATIVE_FILE_BYTES);
                 memcpy(extension->after, update.redo_data, NTFS_NATIVE_FILE_BYTES);
                 if (!NTFSDecodeLoggedFile(extension->after, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files) ||
-                    NTFSGet64(extension->after + 32) != base)
+                    (NTFSGet16(extension->after + 22) & LOG_FILE_IN_USE ?
+                     NTFSGet64(extension->after + 32) != base :
+                     owner == &indexes->name_extent || NTFSGet64(extension->after + 32)))
                     goto done;
             } else if (!NTFSLogImageRestoreResizeRoot(image, edit, indexes, parent, record)) {
                 goto done;
