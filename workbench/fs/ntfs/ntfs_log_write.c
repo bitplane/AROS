@@ -1665,7 +1665,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
     uint8_t *home = NULL;
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
     int resident;
-    unsigned count;
+    unsigned i, count;
 
     if (cluster_delta)
         *cluster_delta = 0;
@@ -1673,10 +1673,13 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         !(image = NTFSOpenNativeLogImage(io)) || !NTFSLogImageCanRecover(image))
         goto done;
     resize = malloc(sizeof(*resize));
-    home = malloc(NTFS_RESIZE_RECORDS * NTFS_NATIVE_FILE_BYTES);
-    if (!resize || !home || !NTFSLogImageLoadResizeFile(image, resize, id) ||
+    if (!resize || !(count = NTFSLogImageLoadResizeFile(image, resize, id)) ||
         NTFSGet16(resize->before[0] + 16) != sequence ||
         !NTFSLogImageLoadResizeIndex(image, resize, id, &index, NULL, 0))
+        goto done;
+    count = index ? 1 : count;
+    home = malloc(count * NTFS_NATIVE_FILE_BYTES);
+    if (!home)
         goto done;
     resident = size <= NTFS_NATIVE_FILE_BYTES && NTFSLogImagePlanResize(image, resize, size, index);
     if (resident) {
@@ -1696,14 +1699,14 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
             goto done;
         allocation.before = resize->before[0];
     }
-    if (!memcmp(resize->before[0], resize->after[0], NTFS_NATIVE_FILE_BYTES) &&
-        (index ? !memcmp(index->before, index->after, index->bytes) :
-         !memcmp(resize->before[1], resize->after[1], NTFS_NATIVE_FILE_BYTES))) {
+    for (i = 0; i < count; ++i)
+        if (memcmp(resize->before[i], resize->after[i], NTFS_NATIVE_FILE_BYTES))
+            break;
+    if (i == count && (!index || !memcmp(index->before, index->after, index->bytes))) {
         if (EncodeFilePreimage(resize->before[0], resize->after[0], committed))
             result = NTFS_NATIVE_RESIZE_COMPLETE;
         goto done;
     }
-    count = index ? 1 : NTFS_RESIZE_RECORDS;
     if (!CommitResidentRecords(io, image, resize->changes, count, home, &bitmaps,
                                resident ? NULL : &allocation, index, NULL))
         goto done;
@@ -2566,6 +2569,9 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             goto done;
         linking = !creating && !deleting && NTFSLogImageLinkTarget(edit->before[0], work->scratch, &link);
         rename = !creating && !deleting && !linking && NTFSLogImageRenameTarget(edit, work->scratch, &target, &expected);
+        if (!creating && !deleting && !linking && !rename &&
+            !(expected = NTFSLogImageResizeRecordCount(edit->before[0])))
+            goto done;
         if (source->size < NTFSNativeLogHome(work->major) + (expected + 1) * NTFS_WRITE_LOG_PAGE)
             goto done;
         for (i = 1; i < expected; ++i) {

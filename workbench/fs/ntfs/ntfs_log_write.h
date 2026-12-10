@@ -230,7 +230,8 @@ int NTFSLogImageLoadNamespaceFile(const struct NTFSLogImage *, struct NTFSNative
 int NTFSLogImageUnlinkInstance(const uint8_t *, const uint8_t *, unsigned *);
 int NTFSLogImageLoadParentLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                unsigned, struct NTFSNativeIndexEdit **, const uint8_t *, unsigned);
-int NTFSLogImageLoadResizeFile(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t);
+unsigned NTFSLogImageResizeRecordCount(const uint8_t *);
+unsigned NTFSLogImageLoadResizeFile(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t);
 int NTFSLogImageLoadResizeIndex(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                 uint64_t, struct NTFSNativeIndexEdit **, const uint8_t *, unsigned);
 int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, unsigned,
