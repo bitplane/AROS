@@ -15,7 +15,7 @@
 #include "ntfs_log_write.h"
 
 #define BOOT_SECTOR_BYTES 512u
-#define FILE_RECORD_BYTES 1024u
+#define FILE_RECORD_BYTES NTFS_NATIVE_FILE_BYTES
 #define MAX_RUNS (FILE_RECORD_BYTES / 3)
 #define LOG_FILE_RECORD 2u
 #define VOLUME_FILE_RECORD 3u
@@ -3422,6 +3422,20 @@ static int PrepareResizeDirectories(const struct NTFSLogImage *image,
     return count;
 }
 
+static int PrepareResizeNameExtent(const struct NTFSLogImage *image, struct NTFSNativeResizeIndexes *indexes)
+{
+    struct NTFSNativeResizeExtent *owner = indexes->name_extent;
+    struct NTFSResidentWrite *change = &indexes->changes[1];
+
+    if (!owner)
+        return 1;
+    if (!DescribeLogFileRecord(image, change, owner->before, owner->reference & NTFS_REFERENCE_RECORD))
+        return 0;
+    memcpy(owner->after, owner->before, FILE_RECORD_BYTES);
+    change->after_record = owner->after;
+    return 1;
+}
+
 static void UpdateNativeNameField(uint8_t *name, unsigned field, const uint8_t *value, unsigned length, uint8_t mask)
 {
     if (mask)
@@ -3523,8 +3537,9 @@ int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSNativeFi
 
     if (size > FILE_RECORD_BYTES || NTFSGet16(resize->before[0] + 4) < 48 ||
         !NTFSLogImageDescribeResident(image, file, resize->before[0], id) ||
-        !ReadNativeSizeNames(image, resize->before[0], &names, NULL, 0) ||
-        !PrepareResizeDirectories(image, &names, id, indexes, 1))
+        !ReadNativeSizeNames(image, resize->before[0], &names, indexes, 0) ||
+        !PrepareResizeNameExtent(image, indexes) ||
+        !PrepareResizeDirectories(image, &names, id, indexes, 1 + (indexes->name_extent != NULL)))
         return 0;
     reference = id | ((uint64_t)NTFSGet16(resize->before[0] + 16) << 48);
     memcpy(record, resize->before[0], FILE_RECORD_BYTES);
@@ -3555,7 +3570,8 @@ int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSNativeFi
         if (new_used < used)
             memset(record + new_used, 0, used - new_used);
     }
-    if (!UpdateNativeNameSizes(resize, indexes, &names, reference, pos, (size + 7u) & ~7u, size))
+    if (!UpdateNativeNameSizes(resize, indexes, &names, reference,
+                               indexes->name_extent ? FILE_RECORD_BYTES : pos, (size + 7u) & ~7u, size))
         return 0;
     file->after_record = record;
     return 1;
@@ -5047,7 +5063,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     struct NativeSizeNames names = {0};
     struct NTFSNativeResizeExtent *extension = indexes->extent;
     struct ListedDataTail tail = {0};
-    unsigned attr_at, attr_bytes, files, slot = 1;
+    unsigned attr_at, attr_bytes, files;
     uint64_t reference, bitmap_ref, clusters;
     struct DataStream *bitmap = NULL;
     struct NTFSNativeAllocation old = {0};
@@ -5134,17 +5150,10 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
 
     /* FILE_NAME sorts before DATA. Its value stays in place as the run
      * list changes size, and the directory's duplicate gets both sizes. */
-    if (indexes->name_extent) {
-        struct NTFSNativeResizeExtent *owner = indexes->name_extent;
-        struct NTFSResidentWrite *change = &indexes->changes[slot++];
-
-        memcpy(owner->after, owner->before, FILE_RECORD_BYTES);
-        if (!DescribeLogFileRecord(image, change, owner->before, owner->reference & NTFS_REFERENCE_RECORD))
-            goto done;
-        change->after_record = owner->after;
-    }
+    if (!PrepareResizeNameExtent(image, indexes))
+        goto done;
     if (extension) {
-        struct NTFSResidentWrite *change = &indexes->changes[slot];
+        struct NTFSResidentWrite *change = &indexes->changes[1 + (indexes->name_extent != NULL)];
 
         /* The list entry for this extent stays valid across the resize.
          * Only the base extent carries the stream's total sizes. */

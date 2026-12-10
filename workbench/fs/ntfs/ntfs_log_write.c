@@ -1941,8 +1941,8 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         if (data && (offset > plan.old_size || size <= plan.old_size))
             goto done;
         allocation.before = resize->before[0];
-        count += (indexes->extent != NULL) + (indexes->name_extent != NULL);
     }
+    count += (indexes->extent != NULL) + (indexes->name_extent != NULL);
     for (i = 0; unchanged && i < count; ++i)
         unchanged = !memcmp(indexes->changes[i].before_record, indexes->changes[i].after_record, NTFS_NATIVE_FILE_BYTES);
     for (i = 0; unchanged && i < indexes->leaf_count; ++i) {
@@ -2906,7 +2906,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
         if (NTFSLogImagePlanProtection(image, edit, id, protection, indexes, &changed) !=
             NTFS_NATIVE_RESIZE_COMPLETE || !changed)
             goto done;
-    } else if (indexes->extent || indexes->name_extent || NTFSLogImageAllocationEdit(image, edit->before[0], work->scratch)) {
+    } else if (indexes->extent || NTFSLogImageAllocationEdit(image, edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan;
 
         if (NTFSLogImagePlanAllocation(image, edit, id, 0, work->scratch, &plan, &work->bitmaps, indexes) !=
