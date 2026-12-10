@@ -289,6 +289,13 @@ int NTFSLogImageRestoreResizeLeaf(const struct NTFSLogImage *, struct NTFSNative
                                  const struct NTFSNativeIndexNameUndo *);
 int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, unsigned,
                            struct NTFSNativeResizeIndexes *);
+enum NTFSNativeResize NTFSCommitNativeSparseFill(const struct NTFSNativeIO *, uint64_t, uint16_t,
+                                                 uint64_t, const uint8_t *, unsigned, uint8_t *, int64_t *);
+int NTFSLogImageCanFillSparse(const uint8_t *);
+enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                                uint64_t, uint64_t, unsigned, const uint8_t *,
+                                                struct NTFSNativeAllocation *, struct NTFSNativeBitmaps *,
+                                                struct NTFSNativeResizeIndexes *);
 int NTFSLogImageAllocationEdit(const struct NTFSLogImage *, const uint8_t *, const uint8_t *);
 int NTFSLogImageDateEdit(const uint8_t *, const uint8_t *, uint64_t *);
 int NTFSLogImagePlanDate(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,

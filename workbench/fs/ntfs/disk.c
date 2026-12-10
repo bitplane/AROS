@@ -772,6 +772,14 @@ static LONG UpdateNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
     } else {
         ok = size <= NTFS_NATIVE_FILE_BYTES &&
             NTFSCommitResidentWrite(&io, mft->mftrec_no, mft->indexed_sequence, offset, data, bytes, committed);
+        if (!ok && !write.attempted && NTFSLogImageCanFillSparse(mft->buf)) {
+            enum NTFSNativeResize result = NTFSCommitNativeSparseFill(&io, mft->mftrec_no, mft->indexed_sequence,
+                                                                       offset, data, bytes, committed, &cluster_delta);
+
+            if (result == NTFS_NATIVE_RESIZE_NO_SPACE)
+                return ERROR_DISK_FULL;
+            ok = result == NTFS_NATIVE_RESIZE_COMPLETE;
+        }
     }
     if (ok && CheckWriteMedia(volume) &&
         NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") == NTFS_RECORD_OK) {
