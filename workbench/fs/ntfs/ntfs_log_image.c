@@ -2852,7 +2852,9 @@ static int ReadNativeFileNames(const uint8_t *record, struct NativeFileNames *na
             win32 += name[65] == 1;
             dos += name[65] == 2;
         }
-        if (win32 != 1 || dos != 1)
+        /* Every short name needs a distinct long name. Whether the
+         * pairing is unique matters only when operating on that pair. */
+        if (dos > win32)
             return 0;
     }
     return 1;
@@ -3360,27 +3362,33 @@ static const uint8_t *FindRenamedLink(const uint8_t *before, const uint8_t *afte
                                       unsigned *instance, const uint8_t **old, unsigned *old_bytes,
                                       unsigned *new_bytes)
 {
-    struct NativeFileNames names = {0};
+    struct NativeFileNames names = {0}, after_names = {0};
     unsigned i, removed_alias = 0;
     unsigned links = NTFSGet16(before + 18), after_links = NTFSGet16(after + 18);
     const uint8_t *changed = NULL;
 
-    if (links < after_links || links - after_links > 1 || !ReadNativeFileNames(before, &names))
+    if (links < after_links || links - after_links > 1 ||
+        !ReadNativeFileNames(before, &names) || !ReadNativeFileNames(after, &after_names))
         return NULL;
     for (i = 0; i < names.count; ++i) {
         const uint8_t *original = names.values[i], *name, *old_alias, *new_alias;
-        unsigned id, bytes, original_bytes;
+        unsigned id, j, bytes, original_bytes;
 
         if (original[65] == 2)
             continue;
         id = NTFSGet16(before + names.offsets[i] + 14);
-        name = NamespaceFileName(after, id, &bytes, NULL, &new_alias);
-        if (!name)
+        for (j = 0; j < after_names.count; ++j)
+            if (NTFSGet16(after + after_names.offsets[j] + 14) == id)
+                break;
+        if (j == after_names.count)
             return NULL;
+        name = after_names.values[j];
+        bytes = FILE_NAME_BYTES + 2u * name[64];
         original_bytes = FILE_NAME_BYTES + 2u * original[64];
         if (MatchesFileName(name, bytes, original))
             continue;
-        if (changed || new_alias ||
+        if (changed || name[65] > NTFS_NAME_WIN32 ||
+            (name[65] == NTFS_NAME_WIN32 && (!NamespaceFileName(after, id, &bytes, NULL, &new_alias) || new_alias)) ||
             !NamespaceFileName(before, id, &original_bytes, NULL, &old_alias))
             return NULL;
         changed = name;
