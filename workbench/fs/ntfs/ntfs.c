@@ -337,13 +337,17 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
 
     if ((UBYTE *)entry >= end || end - (UBYTE *)entry < sizeof(ULONG) ||
         !have_info || !data || data->residentflag != ATTR_NONRESIDENT_FORM ||
-        AROS_LE2WORD(data->attrflags) != 0 ||
         AROS_LE2QUAD(data->data.non_resident.lowest_vcn) != 0 ||
         (file_attributes & (ATTR_SYSTEM | ATTR_DOSDIRECTORY | ATTR_DEVICE |
-            ATTR_SPARSE | ATTR_REPARSE | ATTR_COMPRESSED | ATTR_OFFLINE | ATTR_ENCRYPTED)))
+            ATTR_REPARSE | ATTR_COMPRESSED | ATTR_OFFLINE | ATTR_ENCRYPTED)))
         return ERROR_NOT_IMPLEMENTED;
     if (file_attributes & ATTR_READ_ONLY)
         return ERROR_WRITE_PROTECTED;
+    if (file_attributes & ATTR_SPARSE)
+        return volume->native_logging ? OverwriteNativeExtents(mft, pos, src, bytes, written) :
+            ERROR_NOT_IMPLEMENTED;
+    if (AROS_LE2WORD(data->attrflags))
+        return ERROR_NOT_IMPLEMENTED;
 
     size = AROS_LE2QUAD(data->data.non_resident.data_size);
     initialized = AROS_LE2QUAD(data->data.non_resident.valid_size);

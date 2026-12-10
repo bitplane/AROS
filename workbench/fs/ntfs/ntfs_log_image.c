@@ -36,6 +36,8 @@
 #define ATTRIBUTE_INDEX_ALLOCATION 0xa0u
 #define ATTRIBUTE_BITMAP 0xb0u
 #define ATTRIBUTE_REPARSE_POINT 0xc0u
+#define FILE_ATTRIBUTE_SPARSE 0x0200u
+#define ATTRIBUTE_SPARSE_DATA 0x8000u
 #define FILE_ATTRIBUTES_SPECIAL 0x5e55u /* read-only, system, directory, device and special streams */
 #define NTFS_REFERENCE_RECORD 0xffffffffffffULL
 #define NTFS_RECORD_IN_USE 0x01u
@@ -95,8 +97,9 @@ static int DecodeRunsWithFlags(const uint8_t *attribute, uint32_t bytes, const s
     unsigned name_at = NTFSGet16(attribute + 10);
     unsigned name_bytes = 2u * attribute[9];
     const uint8_t *p, *end = attribute + bytes;
+    const int sparse = flags == ATTRIBUTE_SPARSE_DATA;
 
-    if (offset < 64 || offset >= bytes || first >= image->geometry.clusters || NTFSGet16(attribute + 12) != flags ||
+    if (offset < (sparse ? 72u : 64u) || offset >= bytes || first >= image->geometry.clusters || NTFSGet16(attribute + 12) != flags ||
         (name_bytes && (name_at < 64 || name_at > offset || name_bytes > offset - name_at)))
         return 0;
     stream->count = 0;
@@ -105,11 +108,18 @@ static int DecodeRunsWithFlags(const uint8_t *attribute, uint32_t bytes, const s
         unsigned sizes = *p++, count_bytes = sizes & 15, lcn_bytes = sizes >> 4;
         uint64_t count, delta;
 
-        if (!count_bytes || count_bytes > 8 || !lcn_bytes || lcn_bytes > 8 ||
+        if (!count_bytes || count_bytes > 8 || (!lcn_bytes && !sparse) || lcn_bytes > 8 ||
             (size_t)(end - p) < count_bytes + lcn_bytes || (p[count_bytes - 1] & 0x80))
             return 0;
         count = RunInteger(p, count_bytes);
         p += count_bytes;
+        if (!count || count > image->geometry.clusters - vcn || stream->count == MAX_RUNS)
+            return 0;
+        if (!lcn_bytes) {
+            stream->runs[stream->count++] = (struct DataRun){ 0, count };
+            vcn += count;
+            continue;
+        }
         delta = RunInteger(p, lcn_bytes);
         if (p[lcn_bytes - 1] & 0x80) {
             if (lcn_bytes < 8)
@@ -123,8 +133,7 @@ static int DecodeRunsWithFlags(const uint8_t *attribute, uint32_t bytes, const s
                 return 0;
             lcn += delta;
         }
-        if (!count || count > image->geometry.clusters - vcn || !lcn || count > image->geometry.clusters - lcn ||
-            stream->count == MAX_RUNS)
+        if (!lcn || count > image->geometry.clusters - lcn)
             return 0;
         stream->runs[stream->count++] = (struct DataRun){ lcn, count };
         vcn += count;
@@ -4259,6 +4268,24 @@ static int AllocationBits(const struct NTFSLogImage *image, const struct DataStr
     return 1;
 }
 
+static int DecodeSparseData(const uint8_t *data, unsigned bytes, const struct NTFSLogImage *image,
+                            struct DataStream *stream)
+{
+    uint64_t mapped = 0;
+    unsigned i;
+
+    stream->size = NTFSGet64(data + 48);
+    if (NTFSGet64(data + 16) || !stream->size || NTFSGet64(data + 56) != stream->size ||
+        !DecodeRunsWithFlags(data, bytes, image, stream, ATTRIBUTE_SPARSE_DATA) ||
+        NTFSGet64(data + 40) != (NTFSGet64(data + 24) + 1) * image->geometry.cluster_bytes ||
+        stream->size > NTFSGet64(data + 40))
+        return 0;
+    for (i = 0; i < stream->count; ++i)
+        if (stream->runs[i].lcn)
+            mapped += stream->runs[i].clusters;
+    return NTFSGet64(data + 64) == mapped * image->geometry.cluster_bytes;
+}
+
 static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t reference, struct DataStream *stream)
 {
     uint8_t record[FILE_RECORD_BYTES];
@@ -4266,7 +4293,7 @@ static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t referenc
     const uint8_t *data = NULL;
     uint64_t id = reference & NTFS_REFERENCE_RECORD;
     unsigned pos, size, data_bytes = 0, i, j;
-    int have_info = 0;
+    int have_info = 0, sparse = 0;
 
     if (id < 16 || !(reference >> 48) ||
         !ReadFileRecord(image, reference, record, &source.first, &source.used) ||
@@ -4284,8 +4311,9 @@ static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t referenc
             unsigned bytes;
             const uint8_t *value = ResidentValue(attr, size, &bytes);
 
-            if (have_info || !value || bytes < 36 || NTFSGet32(value + 32) & FILE_ATTRIBUTES_SPECIAL)
+            if (have_info || !value || bytes < 36 || (NTFSGet32(value + 32) & (FILE_ATTRIBUTES_SPECIAL & ~FILE_ATTRIBUTE_SPARSE)))
                 return 0;
+            sparse = (NTFSGet32(value + 32) & FILE_ATTRIBUTE_SPARSE) != 0;
             have_info = 1;
         } else if (type == ATTRIBUTE_LIST) {
             if (source.attr || attr[9])
@@ -4301,16 +4329,19 @@ static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t referenc
     if (!have_info || source.used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
         return 0;
     if (source.attr)
-        return LoadListedData(image, &source, stream);
-    if (source.base_extents != 1 || !data[8] || !DecodeStream(data, data_bytes, image, stream))
+        return !sparse && LoadListedData(image, &source, stream);
+    if (source.base_extents != 1 || !data[8] ||
+        !(sparse ? DecodeSparseData(data, data_bytes, image, stream) : DecodeStream(data, data_bytes, image, stream)))
         return 0;
     for (i = 0; i < stream->count; ++i) {
         const struct DataRun *run = &stream->runs[i];
 
+        if (!run->lcn)
+            continue;
         for (j = 0; j < i; ++j) {
             const struct DataRun *prev = &stream->runs[j];
 
-            if (run->lcn < prev->lcn + prev->clusters && prev->lcn < run->lcn + run->clusters)
+            if (prev->lcn && run->lcn < prev->lcn + prev->clusters && prev->lcn < run->lcn + run->clusters)
                 return 0;
         }
     }
@@ -4365,6 +4396,9 @@ int NTFSLogImageOverwriteRanges(const struct NTFSLogImage *image, uint64_t refer
             offset -= run_bytes;
             continue;
         }
+        /* Filling a hole requires an allocation and a metadata transaction. */
+        if (!stream->runs[i].lcn)
+            goto done;
         at = stream->runs[i].lcn * cluster + offset;
         part = bytes < run_bytes - offset ? bytes : (uint32_t)(run_bytes - offset);
         if (!ValidateOverwriteRange(image, bitmap, at, part))
