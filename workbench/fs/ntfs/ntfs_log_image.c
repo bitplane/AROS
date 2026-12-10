@@ -7357,7 +7357,11 @@ static int CountNativeKeys(void *context, const uint8_t *key, unsigned bytes, co
         return 1;
     if (!ValidDirectoryKey(count->leaf, key, bytes))
         return 0;
-    count->count += key[65] != 2; /* DOS aliases do not have visible ordinals. */
+    if (key[65] != 2) { /* DOS aliases do not have visible ordinals. */
+        if (count->count == UINT32_MAX)
+            return 0;
+        ++count->count;
+    }
     return 1;
 }
 
@@ -7382,7 +7386,7 @@ static int LocateNativeLeaf(const struct NTFSLogImage *image, const struct DataS
     key[64] = name->units;
     memcpy(key + FILE_NAME_BYTES, name->text, 2 * name->units);
     walk->allocation = *runs;
-    if (!RouteIndexLeaf(image, root, root_bytes, walk, slots, &leaf, vcn) || *vcn >= MOUNT_INDEX_PAGES)
+    if (!RouteIndexLeaf(image, root, root_bytes, walk, slots, &leaf, vcn))
         goto done;
     if (ordinal) {
         /* DOS enumerates the resident root first, then allocated index
@@ -7503,8 +7507,9 @@ static int LoadNativeLeaf(const struct NTFSLogImage *image, const uint8_t *paren
     index->bitmap_first = 0;
     index->compact = 0;
     index->name_count = 0;
+    /* Resizes can update separator keys and keep enumeration order. */
     if (!ResolveNativeLeaf(image, parent, name, &index->physical, &index->vcn,
-                           saved ? NULL : &index->ordinal_base, allow_separator, preimage) ||
+                           saved || allow_separator ? NULL : &index->ordinal_base, allow_separator, preimage) ||
         !NTFSLogImageRead(image, index->physical, index->before, sizeof(index->before)) ||
         NTFSDecodeRecord(index->before, sizeof(index->before), "INDX") != NTFS_RECORD_OK)
         return 0;
