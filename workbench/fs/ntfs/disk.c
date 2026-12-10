@@ -982,6 +982,8 @@ LONG LinkNativeFileRecord(struct NTFSMFTEntry *mft, UQUAD parent, const UBYTE *n
         return ERROR_OBJECT_EXISTS;
     if (result == NTFS_NATIVE_CREATE_NO_SPACE)
         return ERROR_DISK_FULL;
+    if (result == NTFS_NATIVE_CREATE_STALE)
+        return ERROR_DEVICE_NOT_MOUNTED;
     return NativeWriteError(&write);
 }
 

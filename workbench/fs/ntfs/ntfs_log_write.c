@@ -2002,9 +2002,14 @@ enum NTFSNativeCreate NTFSCommitLink(const struct NTFSNativeIO *io, const struct
     if (!image || !io->image.write || !io->image.flush || !NTFSLogImageCanRecover(image))
         goto done;
     edit = malloc(sizeof(*edit));
-    if (!edit || !NTFSLogImageLoadLink(image, edit, id, &request.name.parent) ||
-        NTFSGet16(edit->before[0] + 16) != sequence)
+    request.name.parent &= UINT64_C(0xffffffffffff);
+    if (!edit || !NTFSLogImageLoadLink(image, edit, id, &request.name.parent))
         goto done;
+    if (NTFSGet16(edit->before[0] + 16) != sequence ||
+        ((link->name.parent >> 48) && request.name.parent != link->name.parent)) {
+        result = NTFS_NATIVE_CREATE_STALE;
+        goto done;
+    }
     result = NTFSLogImagePlanLink(image, edit, id, &request, ordinal, NULL, NULL, NULL, NULL);
     if (result != NTFS_NATIVE_CREATE_COMPLETE && result != NTFS_NATIVE_CREATE_EXISTS) {
         index = malloc(sizeof(*index));

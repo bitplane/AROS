@@ -179,7 +179,8 @@ enum NTFSNativeCreate {
     NTFS_NATIVE_CREATE_EXISTS,
     NTFS_NATIVE_CREATE_NO_SPACE,
     NTFS_NATIVE_CREATE_CANCELLED,
-    NTFS_NATIVE_CREATE_MFT_FULL
+    NTFS_NATIVE_CREATE_MFT_FULL,
+    NTFS_NATIVE_CREATE_STALE
 };
 
 typedef int (*NTFSReserveCreated)(void *, uint64_t, unsigned, uint64_t, const uint8_t *);
