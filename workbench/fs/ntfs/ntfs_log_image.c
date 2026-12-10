@@ -8013,19 +8013,24 @@ int NTFSLogImageRestoreResizeLeaf(const struct NTFSLogImage *image, struct NTFSN
         if (compact) {
             unsigned n;
 
-            /* Sizes and the first-sector LSN come from the log.
-             * Keep the other bytes from the directory block on disk. */
+            /* A pending write can leave either version of the key on
+             * disk. Rebuild the old key for planning. Before publishing,
+             * recovery checks each full sector against the rebuilt images. */
             for (n = 0; n < compact->count; ++n) {
                 const struct NTFSLogPatch patch = { .operation = NTFS_LOG_UPDATE_INDEX_NAME,
                     .attribute_offset = compact->names[n].offset, .bytes = NTFS_NATIVE_NAME_DUP_BYTES,
-                    .replaced = NTFS_NATIVE_NAME_DUP_BYTES, .data = compact->names[n].data };
+                    .replaced = NTFS_NATIVE_NAME_DUP_BYTES, .data = compact->names[n].undo };
                 const unsigned at = patch.attribute_offset + 24;
+                unsigned j;
 
                 if (at > leaf->bytes || patch.bytes > leaf->bytes - at ||
-                    memcmp(leaf->before + at, patch.data, 32) ||
-                    memcmp(leaf->before + at + 48, patch.data + 48, 8) ||
-                    !NTFSLogIsFixedIndexPatch(leaf->before, sizeof(leaf->before), &patch, owner) ||
-                    !NTFSLogPatchIndex(leaf->before, sizeof(leaf->before), &patch))
+                    !NTFSLogIsFixedIndexPatch(leaf->before, sizeof(leaf->before), &patch, owner))
+                    return 0;
+                for (j = 0; j < patch.bytes; ++j)
+                    if (leaf->before[at + j] != patch.data[j] &&
+                        leaf->before[at + j] != compact->names[n].redo[j])
+                        return 0;
+                if (!NTFSLogPatchIndex(leaf->before, sizeof(leaf->before), &patch))
                     return 0;
             }
             NTFSPut64(leaf->before + 8, compact->lsn);

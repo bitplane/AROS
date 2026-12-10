@@ -262,7 +262,7 @@ struct NTFSNativeIndexNameUndo {
     uint64_t lsn, vcn;
     unsigned count;
     struct {
-        const uint8_t *data;
+        const uint8_t *undo, *redo;
         unsigned offset;
     } names[NTFS_NATIVE_NAME_EDITS];
 };

@@ -2759,7 +2759,7 @@ static int ReadIndexNameUndo(const uint8_t *page, uint64_t checkpoint, struct NT
         if (compact->count == NTFS_NATIVE_NAME_EDITS || record.bytes > NTFS_WRITE_LOG_PAGE - at - LOG_HEADER ||
             !NTFSLogUpdate(&record, &update) || update.undo != NTFS_LOG_UPDATE_INDEX_NAME ||
             update.undo_bytes != NTFS_NATIVE_NAME_DUP_BYTES || update.redo_bytes != NTFS_NATIVE_NAME_DUP_BYTES ||
-            NTFSGet16(body + 16) || (compact->count && compact->vcn != vcn))
+            update.redo_present != update.redo_bytes || NTFSGet16(body + 16) || (compact->count && compact->vcn != vcn))
             return 0;
         if (record.bytes != tail + (compact->count ? 0 : 16))
             return 0;
@@ -2772,7 +2772,8 @@ static int ReadIndexNameUndo(const uint8_t *page, uint64_t checkpoint, struct NT
         }
         compact->vcn = vcn;
         compact->names[compact->count].offset = NTFSGet16(body + 18);
-        compact->names[compact->count++].data = update.undo_data;
+        compact->names[compact->count].undo = update.undo_data;
+        compact->names[compact->count++].redo = update.redo_data;
         at += LOG_HEADER + ALIGNED(record.bytes);
     }
     *next = PageLinksToNext(page, at);
