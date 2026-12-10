@@ -1788,6 +1788,30 @@ int NTFSCommitResidentWrite(const struct NTFSNativeIO *io, uint64_t id, uint16_t
     return ok;
 }
 
+enum NTFSNativeResize NTFSCommitDOSMetadata(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+                                            const uint8_t *comment, unsigned length, uint32_t owner,
+                                            uint8_t *committed, int *changed)
+{
+    struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
+    struct NTFSResidentWrite change;
+    uint8_t *records = NULL;
+    enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
+
+    if (image && io->image.write && io->image.flush && sequence && NTFSLogImageCanRecover(image) &&
+        (records = malloc(2 * NTFS_NATIVE_FILE_BYTES))) {
+        result = NTFSLogImagePlanDOSMetadata(image, id, sequence, comment, length, owner, &change,
+                                             records, records + NTFS_NATIVE_FILE_BYTES);
+        if (result == NTFS_NATIVE_RESIZE_COMPLETE) {
+            *changed = change.after_record != NULL;
+            if (*changed && !CommitResidentRecords(io, image, &change, 1, committed, NULL, NULL, NULL, NULL))
+                result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
+        }
+    }
+    free(records);
+    NTFSCloseLogImage(image);
+    return result;
+}
+
 int NTFSCommitNativeDate(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
                          uint64_t time, uint8_t *committed, int *changed)
 {
@@ -2893,7 +2917,11 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
         changes = edit->changes;
         count = 2;
     } else if (NTFSGet16(work->logged + next + LOG_HEADER) == NTFS_LOG_FORGET) {
-        if (creating || !NTFSLogImageDescribeResident(image, &change, before, id))
+        if (creating)
+            goto done;
+        if (raw_file && NTFSLogImageRecoverDOSMetadata(image, id, &change, before, after, edit->after[0]))
+            goto verify;
+        if (!NTFSLogImageDescribeResident(image, &change, before, id))
             goto done;
         change.after = after + change.value_offset;
     } else {

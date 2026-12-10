@@ -515,6 +515,7 @@ static UQUAD DataAllocationBytes(const struct MFTAttr *attr)
  */
 #define DOS_METADATA_STREAM "AROS.Metadata"
 #define DOS_COMMENT_LIMIT (MAXCOMMENTLENGTH - 1u)
+_Static_assert(DOS_COMMENT_LIMIT == NTFS_NATIVE_COMMENT_MAX, "DOS metadata must fit in FileInfoBlock");
 
 static const struct MFTAttr *MetadataAttribute(struct NTFSMFTEntry *entry)
 {
@@ -5738,7 +5739,8 @@ LONG SetJournalMetadata(struct ExtFileLock *lock, const UBYTE *comment, ULONG le
     BOOL directory = (lock->gl->attr & ATTR_DIRECTORY) != 0;
     LONG err;
 
-    if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS)
+    if ((!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS) &&
+        !(volume->native_logging && volume->overwrite))
         return ERROR_DISK_WRITE_PROTECTED;
     if (!entry || entry->mftrec_no < MFT_FIRST_USER_RECORD || lock->gl->attr & ATTR_SYSTEM)
         return ERROR_OBJECT_WRONG_TYPE;
@@ -5746,6 +5748,20 @@ LONG SetJournalMetadata(struct ExtFileLock *lock, const UBYTE *comment, ULONG le
         return ERROR_COMMENT_TOO_BIG;
     if (comment && memchr(comment, 0, length))
         return ERROR_INVALID_COMPONENT_NAME;
+    if (!volume->timestamps || volume->journal_units != NTFS_JOURNAL_UNITS) {
+        BOOL changed = FALSE;
+
+        storage = AllocVec(NTFS_NATIVE_FILE_BYTES, MEMF_ANY);
+        if (!storage)
+            return ERROR_NO_FREE_STORE;
+        err = SetNativeDOSMetadata(entry, comment, length, owner, storage, &changed);
+        if (!err && changed) {
+            RefreshTimestampLocks(entry, storage, NTFS_NATIVE_FILE_BYTES, FALSE);
+            SendNotifyForDate(lock);
+        }
+        FreeVec(storage);
+        return err;
+    }
     err = FindMetadataName(lock, entry, directory, &unnamed, &fields);
     if (err)
         return err;

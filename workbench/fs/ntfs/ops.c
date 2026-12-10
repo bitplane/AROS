@@ -545,7 +545,8 @@ LONG OpSetMetadata(struct ExtFileLock *relative, UBYTE *name, ULONG namelen,
     struct ExtFileLock *lock;
     LONG err;
 
-    if (!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS)
+    if ((!glob->data->timestamps || glob->data->journal_units != NTFS_JOURNAL_UNITS) &&
+        !(glob->data->native_logging && glob->data->overwrite))
         return ERROR_DISK_WRITE_PROTECTED;
     err = LockFileByName(relative, name, namelen, SHARED_LOCK, FALSE, &lock);
     if (err)

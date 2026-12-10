@@ -4848,6 +4848,145 @@ int NTFSLogImagePlanDate(const struct NTFSLogImage *image, struct NTFSNativeFile
     return 1;
 }
 
+static const uint8_t NativeMetadataName[] = {
+    'A', 0, 'R', 0, 'O', 0, 'S', 0, '.', 0, 'M', 0, 'e', 0,
+    't', 0, 'a', 0, 'd', 0, 'a', 0, 't', 0, 'a', 0
+};
+#define NATIVE_METADATA_UNITS (sizeof(NativeMetadataName) / 2u)
+
+struct NativeMetadata {
+    const uint8_t *value;
+    unsigned offset, bytes, length;
+};
+
+static int LocateNativeMetadata(const struct NTFSLogImage *image, const uint8_t *record, uint64_t id,
+                                 struct NativeMetadata *metadata)
+{
+    struct NTFSLogNameCollation *collation = NULL;
+    unsigned first, used, at, bytes;
+    int ok = 0;
+
+    if (!FileBounds(record, &first, &used) || !NTFSGet16(record + 18) ||
+        !NativeFileRecord(image, record, id, NULL, NTFSGet16(record + 18)))
+        return 0;
+    for (at = first; (bytes = AttributeSize(record + at, used - at)) != 0; at += bytes) {
+        const uint8_t *attr = record + at, *other;
+        uint32_t type = NTFSGet32(attr);
+        int order;
+
+        if (type == ATTRIBUTE_LIST)
+            goto done;
+        if (type > ATTRIBUTE_DATA && !metadata->offset)
+            metadata->offset = at;
+        if (type != ATTRIBUTE_DATA || !attr[9])
+            continue;
+        other = IndexAttributeName(attr, bytes);
+        if (!collation)
+            collation = NTFSLogImageOpenCollation(image);
+        if (!other || !collation || !NTFSLogCompareIndexNames(collation, NativeMetadataName, NATIVE_METADATA_UNITS,
+                                                            other, attr[9], &order))
+            goto done;
+        if (order < 0 && !metadata->offset)
+            metadata->offset = at;
+        if (order)
+            continue;
+        if (attr[9] != NATIVE_METADATA_UNITS || memcmp(NativeMetadataName, other, sizeof(NativeMetadataName)) ||
+            NTFSGet16(attr + 12) || metadata->value ||
+            !(metadata->value = ResidentValue(attr, bytes, &metadata->length)) ||
+            metadata->length < 4 || metadata->length > 4 + NTFS_NATIVE_COMMENT_MAX ||
+            memchr(metadata->value + 4, 0, metadata->length - 4))
+            goto done;
+        metadata->offset = at;
+        metadata->bytes = bytes;
+    }
+    if (!metadata->offset)
+        metadata->offset = at;
+    ok = used - at >= 4 && NTFSGet32(record + at) == UINT32_MAX;
+done:
+    free(collation);
+    return ok;
+}
+
+static enum NTFSNativeResize StoreNativeMetadata(const struct NTFSLogImage *image, uint64_t id,
+                                                 struct NTFSResidentWrite *change, const uint8_t *before,
+                                                 uint8_t *after, const struct NativeMetadata *metadata,
+                                                 const uint8_t *value, unsigned length)
+{
+    const unsigned value_offset = (24 + 2 * NATIVE_METADATA_UNITS + 7u) & ~7u;
+    unsigned new_bytes = length ? (value_offset + length + 7u) & ~7u : 0;
+    unsigned used = NTFSGet32(before + 24);
+    unsigned instance = metadata->bytes ? NTFSGet16(before + metadata->offset + 14) : NTFSGet16(before + 40);
+    uint8_t *attr = after + metadata->offset;
+
+    if (new_bytes > FILE_RECORD_BYTES - (used - metadata->bytes) ||
+        (new_bytes && !metadata->bytes && instance == UINT16_MAX))
+        return NTFS_NATIVE_RESIZE_NO_SPACE;
+    if (!DescribeLogFileRecord(image, change, before, id))
+        return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+    memcpy(after, before, FILE_RECORD_BYTES);
+    memmove(attr + new_bytes, attr + metadata->bytes, used - metadata->offset - metadata->bytes);
+    if (new_bytes < metadata->bytes)
+        memset(after + used - (metadata->bytes - new_bytes), 0, metadata->bytes - new_bytes);
+    if (new_bytes) {
+        memset(attr, 0, new_bytes);
+        NTFSPut32(attr, ATTRIBUTE_DATA);
+        NTFSPut32(attr + 4, new_bytes);
+        attr[9] = NATIVE_METADATA_UNITS;
+        NTFSPut16(attr + 10, 24);
+        NTFSPut16(attr + 14, instance);
+        NTFSPut32(attr + 16, length);
+        NTFSPut16(attr + 20, value_offset);
+        memcpy(attr + 24, NativeMetadataName, sizeof(NativeMetadataName));
+        memcpy(attr + value_offset, value, length);
+        if (!metadata->bytes)
+            NTFSPut16(after + 40, instance + 1);
+    }
+    NTFSPut32(after + 24, used - metadata->bytes + new_bytes);
+    change->after_record = after;
+    return NTFS_NATIVE_RESIZE_COMPLETE;
+}
+
+enum NTFSNativeResize NTFSLogImagePlanDOSMetadata(const struct NTFSLogImage *image, uint64_t id, uint16_t sequence,
+                                                 const uint8_t *comment, unsigned length, uint32_t owner,
+                                                 struct NTFSResidentWrite *change, uint8_t *before, uint8_t *after)
+{
+    uint8_t value[4 + NTFS_NATIVE_COMMENT_MAX];
+    struct NativeMetadata metadata = {0};
+
+    if (length > NTFS_NATIVE_COMMENT_MAX || (comment && memchr(comment, 0, length)) ||
+        !ReadNativeFile(image, before, id) || NTFSGet16(before + 16) != sequence ||
+        !LocateNativeMetadata(image, before, id, &metadata))
+        return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+    if (!comment) {
+        length = metadata.value ? metadata.length - 4 : 0;
+        if (length)
+            comment = metadata.value + 4;
+    } else {
+        owner = metadata.value ? NTFSGet32(metadata.value) : 0;
+    }
+    NTFSPut32(value, owner);
+    if (length)
+        memcpy(value + 4, comment, length);
+    length = (owner || length) ? length + 4 : 0;
+    if (length == metadata.length && (!length || !memcmp(value, metadata.value, length))) {
+        change->after_record = NULL;
+        return NTFS_NATIVE_RESIZE_COMPLETE;
+    }
+    return StoreNativeMetadata(image, id, change, before, after, &metadata, value, length);
+}
+
+int NTFSLogImageRecoverDOSMetadata(const struct NTFSLogImage *image, uint64_t id, struct NTFSResidentWrite *change,
+                               const uint8_t *before, const uint8_t *logged, uint8_t *after)
+{
+    struct NativeMetadata old = {0}, next = {0};
+
+    if (!LocateNativeMetadata(image, before, id, &old) || !LocateNativeMetadata(image, logged, id, &next) ||
+        (old.length == next.length && (!old.length || !memcmp(old.value, next.value, old.length))))
+        return 0;
+    return StoreNativeMetadata(image, id, change, before, after, &old, next.value, next.length) ==
+        NTFS_NATIVE_RESIZE_COMPLETE;
+}
+
 struct DeleteAttributes {
     /* Every nonresident stream needs at least one run. */
     struct {
