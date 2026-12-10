@@ -5029,9 +5029,12 @@ static unsigned EncodeAllocationRuns(uint8_t *bytes, unsigned capacity, const st
                                      uint64_t skip, uint64_t end)
 {
     const struct NTFSNativeDataRun *runs = NTFSNativeRunList(plan);
-    uint64_t previous = 0, left = end - skip;
+    uint64_t previous = 0, left;
     unsigned pos = 0, i;
 
+    if (skip > end)
+        return 0;
+    left = end - skip;
     for (i = 0; i < plan->count && left; ++i) {
         const struct NTFSNativeDataRun *run = &runs[i];
         uint64_t lcn, length;
@@ -5343,7 +5346,7 @@ static int ListBaseAttributes(const uint8_t *record, uint8_t *value, uint64_t re
         if (type == ATTRIBUTE_DATA && !name_bytes)
             *data_end = *size;
     }
-    return *list_at && *data_end;
+    return *list_at && *data_end && used - at >= 4 && NTFSGet32(record + at) == UINT32_MAX;
 }
 
 static int SplitDataMapping(uint8_t *file, unsigned at, unsigned bytes, unsigned list_reserve,
@@ -5379,7 +5382,7 @@ static int SplitDataMapping(uint8_t *file, unsigned at, unsigned bytes, unsigned
 }
 
 static enum NTFSNativeResize AddDataExtent(const struct NTFSLogImage *image, const uint8_t *before, uint8_t *file,
-                            unsigned at, unsigned bytes, const struct NTFSNativeAllocation *plan,
+                            uint64_t reference, unsigned at, unsigned bytes, const struct NTFSNativeAllocation *plan,
                             const struct DataStream *bitmap, uint64_t bitmap_ref, struct NTFSNativeBitmaps *changes,
                             struct NTFSNativeResizeIndexes *indexes, const uint8_t *logged_after, uint64_t saved_split)
 {
@@ -5389,12 +5392,15 @@ static enum NTFSNativeResize AddDataExtent(const struct NTFSLogImage *image, con
     struct DataStream *stream = NULL;
     uint8_t *storage = NULL, *value = NULL, *record;
     unsigned size = 0, list_at = 0, data_end = 0, ignored, list_bytes;
-    uint64_t split, number, reference = NTFSGet32(before + 44) | (uint64_t)NTFSGet16(before + 16) << 48;
+    const unsigned entry_bytes = (ATTRIBUTE_LIST_ENTRY_BYTES + 7u) & ~7u;
+    uint64_t split, number;
     uint16_t sequence;
     struct NTFSResidentWrite *change = &indexes->changes[1 + (indexes->name_extent != NULL)];
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
-    if (!FindAllocationData(before, &ignored, &source, 0))
+    /* Listed DATA requires a base record with the record number in its
+     * header. Shorter legacy headers can still use the single-record path. */
+    if (NTFSGet16(before + 4) < 48 || !FindAllocationData(before, &ignored, &source, 0))
         return result;
     if (source.attr) {
         const uint8_t *list;
@@ -5402,8 +5408,8 @@ static enum NTFSNativeResize AddDataExtent(const struct NTFSLogImage *image, con
 
         stream = malloc(sizeof(*stream));
         if (!stream || !(list = ReadAttributeList(image, source.attr, source.attr_bytes, stream, &storage, &size)) ||
-            size > ATTRIBUTE_LIST_MAX_BYTES - 32 ||
-            !(value = malloc(size + 32)))
+            size > ATTRIBUTE_LIST_MAX_BYTES - entry_bytes ||
+            !(value = malloc(size + entry_bytes)))
             goto done;
         memcpy(value, list, size);
         for (pos = 0; pos < size; pos += length) {
@@ -5477,7 +5483,7 @@ static enum NTFSNativeResize AddDataExtent(const struct NTFSLogImage *image, con
         goto done;
     change->after_record = record;
 
-    memmove(value + data_end + 32, value + data_end, size - data_end);
+    memmove(value + data_end + entry_bytes, value + data_end, size - data_end);
     WriteListEntry(value + data_end, ATTRIBUTE_DATA, split, extension->reference, 0, NULL, 0);
     list_bytes = source.attr_bytes;
     if (!list_bytes) {
@@ -5499,7 +5505,7 @@ static enum NTFSNativeResize AddDataExtent(const struct NTFSLogImage *image, con
         !DescribeRecordBitmap(image, number, &changes->maps[changes->count]))
         goto done;
     changes->maps[changes->count++].allocate = 1;
-    result = StoreResizedList(image, file, list_at, list_bytes, value, size + 32, plan, &old_list,
+    result = StoreResizedList(image, file, list_at, list_bytes, value, size + entry_bytes, plan, &old_list,
                               bitmap, bitmap_ref, changes, indexes, logged_after);
 done:
     free(value);
@@ -5523,7 +5529,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     struct DataStream *bitmap = NULL;
     struct NTFSNativeAllocation old = {0};
     int retire, create = 0, logged_retire = 0;
-    int logged_create = extension && !(NTFSGet16(extension->before + 22) & NTFS_RECORD_IN_USE);
+    int logged_create = logged_after && extension && !(NTFSGet16(extension->before + 22) & NTFS_RECORD_IN_USE);
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
     if (!ReadNativeSizeNames(image, edit->before[0], &names, indexes, 0) ||
@@ -5644,7 +5650,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
                                indexes->name_extent ? FILE_RECORD_BYTES : attr_at, clusters * cluster, size))
         goto done;
     if (create) {
-        result = AddDataExtent(image, edit->before[0], file, attr_at, attr_bytes, plan, bitmap,
+        result = AddDataExtent(image, edit->before[0], file, reference, attr_at, attr_bytes, plan, bitmap,
                                bitmap_ref, changes, indexes, logged_after, saved_split);
         if (result != NTFS_NATIVE_RESIZE_COMPLETE)
             goto done;
