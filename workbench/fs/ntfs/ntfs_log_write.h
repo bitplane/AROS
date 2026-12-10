@@ -237,7 +237,7 @@ struct NTFSNativeResizeIndexes {
 };
 
 unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
-                                        struct NTFSNativeResizeIndexes *);
+                                        uint16_t, struct NTFSNativeResizeIndexes *);
 int NTFSLogImageRestoreResizeRoot(struct NTFSNativeFileEdit *, struct NTFSNativeResizeIndexes *,
                                  uint64_t, const uint8_t *);
 int NTFSLogImageRestoreResizeLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,

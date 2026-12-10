@@ -1672,8 +1672,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         !(image = NTFSOpenNativeLogImage(io)) || !NTFSLogImageCanRecover(image))
         goto done;
     resize = malloc(sizeof(*resize));
-    if (!resize || !(count = NTFSLogImageLoadResizeIndexes(image, resize, id, &indexes)) ||
-        NTFSGet16(resize->before[0] + 16) != sequence)
+    if (!resize || !(count = NTFSLogImageLoadResizeIndexes(image, resize, id, sequence, &indexes)))
         goto done;
     home = malloc(count * NTFS_NATIVE_FILE_BYTES);
     if (!home)
@@ -2492,20 +2491,22 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
         unsigned operation;
         int next;
 
-        if (!ReadResidentRecordPage(source, work, page))
+        if (source->size < NTFSNativeLogHome(work->major) + (page + 2) * NTFS_WRITE_LOG_PAGE ||
+            !ReadResidentRecordPage(source, work, page))
             goto done;
         operation = NTFSGet16(work->logged + LOG_DATA + LOG_HEADER);
         if (operation == NTFS_LOG_OPEN_ATTRIBUTE) {
             uint64_t owner = NTFSGet64(work->logged + LOG_DATA + LOG_HEADER + 56);
 
-            if (!ReadIndexPreimage(work->logged, checkpoint, &update, &next) ||
+            if ((files > 1 && !writer->raw_files) ||
+                !ReadIndexPreimage(work->logged, checkpoint, &update, &next) ||
                 (next && (page != 1 || update.undo_bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX ||
                           PrecedingLogPages(source->size, 3, work->major) != 3)) ||
                 !NTFSLogImageRestoreResizeLeaf(image, edit, &indexes, owner, update.undo_data, update.undo_bytes))
                 goto done;
             writer->legacy_named_open = (NTFSGet16(work->logged + LOG_DATA + 40) & 4) != 0;
         } else {
-            uint8_t record[NTFS_NATIVE_FILE_BYTES];
+            uint8_t *record = edit->after[0];
             uint64_t parent;
             unsigned end;
 
@@ -2515,8 +2516,8 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
                 NTFSGet64(update.undo_data + 8) >= checkpoint ||
                 !NativeUpdateFileNumber(image, work->logged + LOG_DATA + LOG_HEADER, &parent))
                 goto done;
-            memcpy(record, update.undo_data, sizeof(record));
-            if ((writer->raw_files && !NTFSDecodeLoggedFile(record, sizeof(record), &writer->decoded_files)) ||
+            memcpy(record, update.undo_data, NTFS_NATIVE_FILE_BYTES);
+            if ((writer->raw_files && !NTFSDecodeLoggedFile(record, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files)) ||
                 !NTFSLogImageRestoreResizeRoot(edit, &indexes, parent, record))
                 goto done;
             ++files;
