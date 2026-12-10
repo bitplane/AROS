@@ -5231,7 +5231,8 @@ static const uint8_t *FindSparseResizeData(const uint8_t *record, unsigned *byte
 {
     const uint8_t *data = FindAllocationData(record, bytes, NULL, ATTRIBUTE_SPARSE_DATA);
 
-    return data && data[8] ? data : NULL;
+    return data && data[8] && *bytes > 72 && !NTFSGet64(data + 16) &&
+        NTFSGet16(data + 32) >= 72 && NTFSGet16(data + 32) < *bytes ? data : NULL;
 }
 
 int NTFSLogImageCanFillSparse(const uint8_t *record)
@@ -5239,6 +5240,17 @@ int NTFSLogImageCanFillSparse(const uint8_t *record)
     unsigned bytes;
 
     return FindSparseResizeData(record, &bytes) != NULL;
+}
+
+/* Only an allocation increase without a change to either logical
+ * size has the shape of a hole fill. Replay also proves the run delta. */
+int NTFSLogImageSparseFillEdit(const uint8_t *before, const uint8_t *after)
+{
+    unsigned bytes;
+    const uint8_t *old = FindSparseResizeData(before, &bytes);
+    const uint8_t *next = FindSparseResizeData(after, &bytes);
+
+    return old && next && !memcmp(old + 40, next + 40, 24) && NTFSGet64(next + 64) > NTFSGet64(old + 64);
 }
 
 static int FillSparseMap(const struct DataStream *before, struct DataStream *after,
@@ -5368,7 +5380,8 @@ enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *imag
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
     attr = FindSparseResizeData(record, &attr_bytes);
-    if (!attr || !ReadNativeSizeNames(image, record, &names, NULL, 0) ||
+    if (!attr || indexes->extent || indexes->name_extent ||
+        !ReadNativeSizeNames(image, record, &names, NULL, 0) ||
         !NativeFileRecord(image, record, id, NULL, names.count) || !PrepareResizeDirectories(image, &names, id, indexes, 1))
         return result;
     maps = calloc(3, sizeof(*maps));

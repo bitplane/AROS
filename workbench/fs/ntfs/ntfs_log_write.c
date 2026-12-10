@@ -2951,7 +2951,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
             NTFS_NATIVE_RESIZE_COMPLETE || !changed)
             goto done;
     } else if (!indexes->extent && !indexes->name_extent &&
-               NTFSLogImageCanFillSparse(edit->before[0])) {
+               NTFSLogImageSparseFillEdit(edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan = {0};
 
         if (NTFSLogImagePlanSparseFill(image, edit, id, 0, 0, work->scratch, &plan, &work->bitmaps, indexes) !=
