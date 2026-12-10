@@ -3136,8 +3136,60 @@ struct NativeSizeNames {
     unsigned count, parent_count;
 };
 
-static int ReadNativeSizeNames(const uint8_t *record, struct NativeSizeNames *names)
+/* A resident resize can leave unrelated attributes in their extension
+ * records. All names and standard information must still be in the base. */
+static int NativeNamesInBaseList(const struct NTFSLogImage *image, const uint8_t *attr,
+                                 unsigned attr_bytes, uint64_t reference, uint16_t info,
+                                 const uint16_t *instances, unsigned count)
 {
+    struct DataStream *stream = malloc(sizeof(*stream));
+    const uint8_t *list;
+    uint8_t *storage = NULL;
+    unsigned at = 0, bytes, found = 0;
+    int have_info = 0, ok = 0;
+
+    if (!stream || !(list = ReadAttributeList(image, attr, attr_bytes, stream, &storage, &bytes)))
+        goto done;
+    while (at < bytes) {
+        const uint8_t *entry = list + at;
+        unsigned length = AttributeListEntrySize(entry, bytes - at), i;
+        uint32_t type;
+
+        if (!length)
+            goto done;
+        type = NTFSGet32(entry);
+        if (type == ATTRIBUTE_REPARSE_POINT)
+            goto done;
+        at += length;
+        if (type != ATTRIBUTE_NAME && type != ATTRIBUTE_STANDARD_INFO)
+            continue;
+        if (entry[6] || NTFSGet64(entry + 8) || NTFSGet64(entry + 16) != reference)
+            goto done;
+        if (type == ATTRIBUTE_STANDARD_INFO) {
+            if (have_info || NTFSGet16(entry + 24) != info)
+                goto done;
+            have_info = 1;
+            continue;
+        }
+        for (i = 0; i < count && instances[i] != NTFSGet16(entry + 24); ++i)
+            ;
+        if (i == count || (found & (1u << i)))
+            goto done;
+        found |= 1u << i;
+    }
+    ok = have_info && found == (1u << count) - 1;
+done:
+    free(storage);
+    free(stream);
+    return ok;
+}
+
+static int ReadNativeSizeNames(const struct NTFSLogImage *image, const uint8_t *record,
+                               struct NativeSizeNames *names)
+{
+    const uint8_t *list = NULL;
+    uint16_t info = 0, instances[NATIVE_SIZE_NAMES];
+    unsigned info_count = 0, list_bytes = 0;
     unsigned first, used, at, bytes, links = NTFSGet16(record + 18);
 
     if (!links || links > NATIVE_SIZE_NAMES || !FileBounds(record, &first, &used))
@@ -3145,10 +3197,18 @@ static int ReadNativeSizeNames(const uint8_t *record, struct NativeSizeNames *na
     for (at = first; (bytes = AttributeSize(record + at, used - at)) != 0; at += bytes) {
         const uint8_t *attr = record + at, *name;
         unsigned size, i;
+        uint32_t type = NTFSGet32(attr);
 
-        if (NTFSGet32(attr) == ATTRIBUTE_LIST)
-            return 0;
-        if (NTFSGet32(attr) != ATTRIBUTE_NAME)
+        if (type == ATTRIBUTE_LIST) {
+            if (!image || list || attr[9])
+                return 0;
+            list = attr;
+            list_bytes = bytes;
+        } else if (type == ATTRIBUTE_STANDARD_INFO) {
+            ++info_count;
+            info = NTFSGet16(attr + 14);
+        }
+        if (type != ATTRIBUTE_NAME)
             continue;
         name = ResidentValue(attr, bytes, &size);
         if (names->count == links || attr[9] || NTFSGet16(attr + 12) || !name ||
@@ -3162,9 +3222,15 @@ static int ReadNativeSizeNames(const uint8_t *record, struct NativeSizeNames *na
         for (i = 0; i < names->count; ++i)
             if (MatchesFileName(name, size, names->name[i]))
                 return 0;
+        instances[names->count] = NTFSGet16(attr + 14);
         names->name[names->count++] = name;
     }
-    return names->count == links && used - at >= 4 && NTFSGet32(record + at) == UINT32_MAX;
+    if (names->count != links || used - at < 4 || NTFSGet32(record + at) != UINT32_MAX)
+        return 0;
+    return !list || (info_count == 1 &&
+        NativeNamesInBaseList(image, list, list_bytes,
+                              NTFSGet32(record + 44) | (uint64_t)NTFSGet16(record + 16) << 48,
+                              info, instances, links));
 }
 
 struct SizeIndexKeys {
@@ -3345,7 +3411,7 @@ int NTFSLogImagePlanResize(const struct NTFSLogImage *image, struct NTFSNativeFi
 
     if (size > FILE_RECORD_BYTES || NTFSGet16(resize->before[0] + 4) < 48 ||
         !NTFSLogImageDescribeResident(image, file, resize->before[0], id) ||
-        !ReadNativeSizeNames(resize->before[0], &names) ||
+        !ReadNativeSizeNames(image, resize->before[0], &names) ||
         !PrepareResizeDirectories(image, &names, id, indexes))
         return 0;
     reference = id | ((uint64_t)NTFSGet16(resize->before[0] + 16) << 48);
@@ -4770,7 +4836,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     struct NTFSNativeAllocation old = {0};
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
-    if (!ReadNativeSizeNames(edit->before[0], &names) ||
+    if (!ReadNativeSizeNames(NULL, edit->before[0], &names) ||
         !NativeFileRecord(image, edit->before[0], id, NULL, names.count) ||
         !DescribeAllocation(image, edit->before[0], &old, &attr_at, &attr_bytes))
         return result;
@@ -4871,7 +4937,7 @@ int NTFSLogImagePlanDate(const struct NTFSLogImage *image, struct NTFSNativeFile
     struct NativeSizeNames names = {0};
     uint64_t reference = id | (uint64_t)NTFSGet16(before + 16) << 48;
 
-    if (!mtime || !ReadNativeSizeNames(before, &names) ||
+    if (!mtime || !ReadNativeSizeNames(NULL, before, &names) ||
         !NativeFileRecord(image, before, id, NULL, names.count) ||
         (NTFSGet16(before + 22) & NTFS_RECORD_DIRECTORY) || time > INT64_MAX)
         return 0;
@@ -5073,7 +5139,7 @@ enum NTFSNativeResize NTFSLogImagePlanProtection(const struct NTFSLogImage *imag
     unsigned flags_at;
     uint32_t original_mask;
 
-    if (!mtime || !ReadNativeSizeNames(before, &names) ||
+    if (!mtime || !ReadNativeSizeNames(NULL, before, &names) ||
         !LocateNativeMetadata(image, before, id, &ProtectionStream, &metadata))
         return NTFS_NATIVE_RESIZE_UNSUPPORTED;
     read_only = (protection & NTFS_NATIVE_DELETE_WRITE_MASK) == NTFS_NATIVE_DELETE_WRITE_MASK;
@@ -7964,7 +8030,7 @@ unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *image, struct 
     uint64_t reference;
 
     if (!ReadNativeFile(image, edit->before[0], id) || NTFSGet16(edit->before[0] + 16) != sequence ||
-        !ReadNativeSizeNames(edit->before[0], &names))
+        !ReadNativeSizeNames(image, edit->before[0], &names))
         return 0;
     reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
     for (group = 0; group < names.parent_count; ++group) {
@@ -8015,14 +8081,14 @@ unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *image, struct 
     return files;
 }
 
-int NTFSLogImageRestoreResizeRoot(struct NTFSNativeFileEdit *edit, struct NTFSNativeResizeIndexes *indexes,
-                                 uint64_t id, const uint8_t *record)
+int NTFSLogImageRestoreResizeRoot(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                 struct NTFSNativeResizeIndexes *indexes, uint64_t id, const uint8_t *record)
 {
     struct NativeSizeNames names = {0};
     uint64_t reference = id | (uint64_t)NTFSGet16(record + 16) << 48;
     unsigned i, first, used;
 
-    if (!ReadNativeSizeNames(edit->before[0], &names) ||
+    if (!ReadNativeSizeNames(image, edit->before[0], &names) ||
         !DirectoryRecordMatches(record, reference, &first, &used))
         return 0;
     for (i = 0; i < names.parent_count; ++i) {
@@ -8045,7 +8111,7 @@ int NTFSLogImageRestoreResizeLeaf(const struct NTFSLogImage *image, struct NTFSN
     const uint8_t *preimage = NULL;
 
     if ((!compact && saved_bytes < 24) || indexes->leaf_count == NTFS_NATIVE_NAME_EDITS ||
-        !ReadNativeSizeNames(edit->before[0], &names))
+        !ReadNativeSizeNames(image, edit->before[0], &names))
         return 0;
     saved_vcn = compact ? compact->vcn : NTFSGet64(saved + 16);
     for (group = 0; group < names.parent_count && names.parents[group] != owner; ++group)

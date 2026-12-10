@@ -2864,7 +2864,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
                 goto done;
             memcpy(record, update.undo_data, NTFS_NATIVE_FILE_BYTES);
             if ((writer->raw_files && !NTFSDecodeLoggedFile(record, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files)) ||
-                !NTFSLogImageRestoreResizeRoot(edit, indexes, parent, record))
+                !NTFSLogImageRestoreResizeRoot(image, edit, indexes, parent, record))
                 goto done;
             ++files;
             next = PageLinksToNext(work->logged, end);

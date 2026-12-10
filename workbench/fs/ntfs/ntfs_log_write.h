@@ -256,8 +256,8 @@ struct NTFSNativeResizeIndexes {
 
 unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
                                         uint16_t, struct NTFSNativeResizeIndexes *);
-int NTFSLogImageRestoreResizeRoot(struct NTFSNativeFileEdit *, struct NTFSNativeResizeIndexes *,
-                                 uint64_t, const uint8_t *);
+int NTFSLogImageRestoreResizeRoot(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                 struct NTFSNativeResizeIndexes *, uint64_t, const uint8_t *);
 struct NTFSNativeIndexNameUndo {
     uint64_t lsn, vcn;
     unsigned count;
