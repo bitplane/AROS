@@ -2875,6 +2875,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
                                  struct LogWriter *writer, struct NTFSNativeFileEdit *edit, uint64_t id,
                                  uint64_t checkpoint)
 {
+    static const uint8_t blank[NTFS_NATIVE_FILE_BYTES];
     const struct NTFSLogSource *source = NTFSLogImageSource(image);
     struct NTFSNativeResizeIndexes *indexes = calloc(1, sizeof(*indexes));
     struct NTFSLogUpdate update;
@@ -2909,7 +2910,8 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
             writer->legacy_named_open = (NTFSGet16(work->logged + LOG_DATA + 40) & 4) != 0;
         } else {
             uint8_t *record = edit->after[0];
-            uint64_t parent;
+            uint64_t parent, base = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
+            int inactive;
             unsigned end;
 
             if (indexes->leaves[0] ||
@@ -2919,26 +2921,28 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
                 !NativeUpdateFileNumber(image, work->logged + LOG_DATA + LOG_HEADER, &parent))
                 goto done;
             memcpy(record, update.undo_data, NTFS_NATIVE_FILE_BYTES);
-            if (writer->raw_files && !NTFSDecodeLoggedFile(record, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files))
+            if (writer->raw_files && memcmp(record, blank, sizeof(blank)) &&
+                !NTFSDecodeLoggedFile(record, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files))
                 goto done;
-            if (NTFSGet64(record + 32)) {
-                uint64_t base = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
-                struct NTFSNativeResizeExtent **owner = NTFSLogImageIsNameExtent(record) ?
+            inactive = !(NTFSGet16(record + 22) & LOG_FILE_IN_USE);
+            if (NTFSGet64(record + 32) || inactive) {
+                struct NTFSNativeResizeExtent **owner = !inactive && NTFSLogImageIsNameExtent(record) ?
                     &indexes->name_extent : &indexes->extent;
                 struct NTFSNativeResizeExtent *extension;
 
-                if (!writer->raw_files || *owner || NTFSGet64(record + 32) != base ||
+                if (!writer->raw_files || *owner || NTFSGet64(record + 32) != (inactive ? 0 : base) ||
                     !(extension = malloc(sizeof(*extension))))
                     goto done;
                 *owner = extension;
-                extension->reference = parent | (uint64_t)NTFSGet16(record + 16) << 48;
                 memcpy(extension->before, record, NTFS_NATIVE_FILE_BYTES);
                 memcpy(extension->after, update.redo_data, NTFS_NATIVE_FILE_BYTES);
                 if (!NTFSDecodeLoggedFile(extension->after, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files) ||
                     (NTFSGet16(extension->after + 22) & LOG_FILE_IN_USE ?
                      NTFSGet64(extension->after + 32) != base :
-                     owner == &indexes->name_extent || NTFSGet64(extension->after + 32)))
+                     inactive || owner == &indexes->name_extent || NTFSGet64(extension->after + 32)))
                     goto done;
+                extension->reference = parent |
+                    (uint64_t)NTFSGet16((inactive ? extension->after : record) + 16) << 48;
             } else if (!NTFSLogImageRestoreResizeRoot(image, edit, indexes, parent, record)) {
                 goto done;
             }

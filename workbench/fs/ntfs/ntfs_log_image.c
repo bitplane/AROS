@@ -5025,15 +5025,16 @@ static unsigned EncodeAllocationRun(uint8_t *bytes, unsigned capacity,
     return pos;
 }
 
-static unsigned EncodeAllocationRuns(uint8_t *bytes, unsigned capacity, const struct NTFSNativeAllocation *plan, uint64_t skip)
+static unsigned EncodeAllocationRuns(uint8_t *bytes, unsigned capacity, const struct NTFSNativeAllocation *plan,
+                                     uint64_t skip, uint64_t end)
 {
     const struct NTFSNativeDataRun *runs = NTFSNativeRunList(plan);
-    uint64_t previous = 0;
+    uint64_t previous = 0, left = end - skip;
     unsigned pos = 0, i;
 
-    for (i = 0; i < plan->count; ++i) {
+    for (i = 0; i < plan->count && left; ++i) {
         const struct NTFSNativeDataRun *run = &runs[i];
-        uint64_t lcn;
+        uint64_t lcn, length;
         unsigned used;
 
         if (skip >= run->clusters) {
@@ -5041,14 +5042,20 @@ static unsigned EncodeAllocationRuns(uint8_t *bytes, unsigned capacity, const st
             continue;
         }
         lcn = run->lcn + skip;
-        used = EncodeAllocationRun(bytes + pos, capacity - pos - 1, lcn, run->clusters - skip, previous);
+        length = run->clusters - skip;
+        if (length > left)
+            length = left;
+        used = EncodeAllocationRun(bytes + pos, capacity - pos - 1, lcn, length, previous);
         skip = 0;
 
         if (!used)
             return 0;
         pos += used;
+        left -= length;
         previous = lcn;
     }
+    if (left)
+        return 0;
     bytes[pos++] = 0;
     return pos;
 }
@@ -5093,7 +5100,7 @@ static int ReplaceAllocationAttribute(uint8_t *record, unsigned at, unsigned old
                                       const struct NTFSNativeAllocation *plan, unsigned cluster, uint64_t first)
 {
     uint8_t runs[FILE_RECORD_BYTES - 64];
-    unsigned run_bytes = plan->clusters ? EncodeAllocationRuns(runs, sizeof(runs), plan, first) : 0;
+    unsigned run_bytes = plan->clusters ? EncodeAllocationRuns(runs, sizeof(runs), plan, first, plan->clusters) : 0;
 
     if (plan->clusters && !run_bytes)
         return 0;
@@ -5113,6 +5120,78 @@ static int AllocationsDisjoint(const struct NTFSNativeAllocation *first, const s
     return 1;
 }
 
+/* Stage a nonresident list in free clusters before publishing its FILE
+ * record. The old value remains available until the transaction commits. */
+static enum NTFSNativeResize StoreResizedList(const struct NTFSLogImage *image, uint8_t *file,
+                             unsigned at, unsigned old_bytes, const uint8_t *value, unsigned size,
+                             const struct NTFSNativeAllocation *data, const struct NTFSNativeAllocation *old,
+                             const struct DataStream *bitmap, uint64_t bitmap_ref, struct NTFSNativeBitmaps *changes,
+                             struct NTFSNativeResizeIndexes *indexes, const uint8_t *logged_after)
+{
+    const uint64_t cluster = image->geometry.cluster_bytes;
+    unsigned used = NTFSGet32(file + 24), length = (24 + size + 7u) & ~7u;
+    uint8_t *attr = file + at;
+
+    if (length <= FILE_RECORD_BYTES - (used - old_bytes)) {
+        uint16_t instance = NTFSGet16(attr + 14);
+
+        memmove(attr + length, attr + old_bytes, used - at - old_bytes);
+        memset(attr, 0, length);
+        if (length < old_bytes)
+            memset(file + used - old_bytes + length, 0, old_bytes - length);
+        NTFSPut32(file + 24, used - old_bytes + length);
+        NTFSPut32(attr, ATTRIBUTE_LIST);
+        NTFSPut32(attr + 4, length);
+        NTFSPut16(attr + 14, instance);
+        NTFSPut32(attr + 16, size);
+        NTFSPut16(attr + 20, 24);
+        memcpy(attr + 24, value, size);
+    } else {
+        const uint64_t clusters = (size + cluster - 1) / cluster;
+        struct NTFSNativeListReplacement *replacement = calloc(1, sizeof(*replacement) + size);
+        struct NTFSNativeAllocation *plan;
+
+        if (!replacement)
+            return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+        indexes->replacement_list = replacement;
+        plan = &replacement->allocation;
+        memcpy(replacement->value, value, size);
+        if (logged_after) {
+            struct DataList saved = {0};
+            struct DataStream *stream = malloc(sizeof(*stream));
+            uint8_t *storage = NULL;
+            const uint8_t *saved_value = NULL;
+            unsigned ignored, saved_bytes;
+            int match;
+
+            if (stream && FindAllocationData(logged_after, &ignored, &saved, 0) && saved.attr && saved.attr[8] &&
+                DescribeAllocatedStream(image, saved.attr, saved.attr_bytes, plan))
+                saved_value = ReadAttributeList(image, saved.attr, saved.attr_bytes, stream, &storage, &saved_bytes);
+            match = saved_value && saved_bytes == size && !memcmp(value, saved_value, size);
+            free(storage);
+            free(stream);
+            if (!match)
+                return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+        } else {
+            enum NTFSNativeResize result = ResizeAllocation(image, bitmap, plan, clusters, changes, bitmap_ref);
+
+            if (result != NTFS_NATIVE_RESIZE_COMPLETE)
+                return result;
+        }
+        plan->size = size;
+        if (plan->clusters != clusters || !CheckAllocationRuns(image, bitmap, plan) ||
+            !AllocationsDisjoint(plan, data) || !AllocationsDisjoint(plan, old) ||
+            !ReplaceAllocationAttribute(file, at, old_bytes, plan, cluster, 0) ||
+            !ChangeAllocationTail(image, bitmap, bitmap_ref, plan, 0, 1, changes))
+            return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+        indexes->list_cluster_delta += (int64_t)plan->clusters;
+    }
+    if (!ChangeAllocationTail(image, bitmap, bitmap_ref, old, 0, 0, changes))
+        return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+    indexes->list_cluster_delta -= (int64_t)old->clusters;
+    return NTFS_NATIVE_RESIZE_COMPLETE;
+}
+
 /* Drop the final DATA extent when the retained data fits in the base.
  * Keep any independent attributes in the former extent record. A
  * nonresident list can lose a trailing entry by shrinking its size. Larger rewrites use a staged replacement stream. */
@@ -5125,11 +5204,11 @@ static enum NTFSNativeResize RetireDataExtent(const struct NTFSLogImage *image, 
     struct DataList source = {0};
     struct NTFSNativeAllocation allocation = {0};
     struct DataStream *stream = NULL;
-    uint8_t *storage = NULL, *saved_storage = NULL, *attr;
+    uint8_t *storage = NULL, *value = NULL;
     const uint8_t *list;
     unsigned ignored, first, used, at, bytes, length, removed = 0, remove_at = 0;
     unsigned data_entries = 0;
-    uint16_t instance, sequence;
+    uint16_t sequence;
     int empty;
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
     struct NTFSLogPatch patch = { .operation = NTFS_LOG_DELETE_ATTRIBUTE, .record_offset = tail->offset };
@@ -5177,71 +5256,25 @@ static enum NTFSNativeResize RetireDataExtent(const struct NTFSLogImage *image, 
             !CheckAllocationRuns(image, bitmap, &allocation) || !AllocationsDisjoint(old, &allocation))
             goto done;
     }
-    indexes->list_cluster_delta = -(int64_t)allocation.clusters;
     if (source.attr[8] && remove_at + removed == bytes &&
         length > FILE_RECORD_BYTES - (used - source.attr_bytes)) {
         /* Retired bytes lie beyond the shorter value. No list data is
          * overwritten or reallocated, so this works on a full volume. */
         NTFSPut64(file + at + 48, bytes - removed);
         NTFSPut64(file + at + 56, bytes - removed);
-        allocation.count = 0;
-        indexes->list_cluster_delta = 0;
-    } else if (length <= FILE_RECORD_BYTES - (used - source.attr_bytes)) {
-        attr = file + at;
-        instance = NTFSGet16(attr + 14);
-        memmove(attr + length, attr + source.attr_bytes, used - at - source.attr_bytes);
-        memset(attr, 0, length);
-        if (length < source.attr_bytes)
-            memset(file + used - source.attr_bytes + length, 0, source.attr_bytes - length);
-        NTFSPut32(file + 24, used - source.attr_bytes + length);
-        NTFSPut32(attr, ATTRIBUTE_LIST);
-        NTFSPut32(attr + 4, length);
-        NTFSPut16(attr + 14, instance);
-        NTFSPut32(attr + 16, bytes - removed);
-        NTFSPut16(attr + 20, 24);
-        memcpy(attr + 24, list, remove_at);
-        memcpy(attr + 24 + remove_at, list + remove_at + removed, bytes - remove_at - removed);
     } else {
-        const uint64_t cluster = image->geometry.cluster_bytes;
-        const unsigned size = bytes - removed;
-        const uint64_t clusters = (size + cluster - 1) / cluster;
-        struct NTFSNativeListReplacement *replacement = calloc(1, sizeof(*replacement) + size);
-        struct NTFSNativeAllocation *plan;
-
-        if (!replacement)
+        value = malloc(bytes - removed);
+        if (!value)
             goto done;
-        indexes->replacement_list = replacement;
-        plan = &replacement->allocation;
-        memcpy(replacement->value, list, remove_at);
-        memcpy(replacement->value + remove_at, list + remove_at + removed, bytes - remove_at - removed);
-        if (logged_after) {
-            struct DataList saved = {0};
-            const uint8_t *value;
-            unsigned saved_bytes;
-
-            if (!FindAllocationData(logged_after, &ignored, &saved, 0) || !saved.attr || !saved.attr[8] ||
-                !DescribeAllocatedStream(image, saved.attr, saved.attr_bytes, plan))
-                goto done;
-            value = ReadAttributeList(image, saved.attr, saved.attr_bytes, stream, &saved_storage, &saved_bytes);
-            if (!value || saved_bytes != size || memcmp(replacement->value, value, size))
-                goto done;
-        } else {
-            result = ResizeAllocation(image, bitmap, plan, clusters, changes, bitmap_ref);
-            if (result != NTFS_NATIVE_RESIZE_COMPLETE)
-                goto done;
-            result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
-        }
-        plan->size = size;
-        if (plan->clusters != clusters || !CheckAllocationRuns(image, bitmap, plan) ||
-            !AllocationsDisjoint(plan, old) || !AllocationsDisjoint(plan, &allocation))
+        memcpy(value, list, remove_at);
+        memcpy(value + remove_at, list + remove_at + removed, bytes - remove_at - removed);
+        result = StoreResizedList(image, file, at, source.attr_bytes, value, bytes - removed, old,
+                                  &allocation, bitmap, bitmap_ref, changes, indexes, logged_after);
+        if (result != NTFS_NATIVE_RESIZE_COMPLETE)
             goto done;
-        if (!ReplaceAllocationAttribute(file, at, source.attr_bytes, plan, cluster, 0) ||
-            !ChangeAllocationTail(image, bitmap, bitmap_ref, plan, 0, 1, changes))
-            goto done;
-        indexes->list_cluster_delta += (int64_t)plan->clusters;
+        result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
     }
-    if (!NTFSLogPatchFile(extension->after, FILE_RECORD_BYTES, &patch) ||
-        !ChangeAllocationTail(image, bitmap, bitmap_ref, &allocation, 0, 0, changes))
+    if (!NTFSLogPatchFile(extension->after, FILE_RECORD_BYTES, &patch))
         goto done;
     empty = NTFSGet32(extension->after + first) == UINT32_MAX;
     if (empty) {
@@ -5259,7 +5292,217 @@ static enum NTFSNativeResize RetireDataExtent(const struct NTFSLogImage *image, 
     }
     result = NTFS_NATIVE_RESIZE_COMPLETE;
 done:
-    free(saved_storage);
+    free(value);
+    free(storage);
+    free(stream);
+    return result;
+}
+
+static int FreeCreateRecord(const uint8_t *record, uint64_t number);
+static enum NTFSNativeCreate FindFreeRecord(const struct NTFSLogImage *image, uint8_t *record, uint64_t *id);
+
+static unsigned WriteListEntry(uint8_t *entry, uint32_t type, uint64_t vcn, uint64_t reference,
+                               uint16_t instance, const uint8_t *name, unsigned name_bytes)
+{
+    unsigned length = (ATTRIBUTE_LIST_ENTRY_BYTES + name_bytes + 7u) & ~7u;
+
+    memset(entry, 0, length);
+    NTFSPut32(entry, type);
+    NTFSPut16(entry + 4, length);
+    entry[6] = name_bytes / 2;
+    entry[7] = ATTRIBUTE_LIST_ENTRY_BYTES;
+    NTFSPut64(entry + 8, vcn);
+    NTFSPut64(entry + 16, reference);
+    NTFSPut16(entry + 24, instance);
+    if (name_bytes)
+        memcpy(entry + ATTRIBUTE_LIST_ENTRY_BYTES, name, name_bytes);
+    return length;
+}
+
+/* Before inserting the first list attribute, list every existing
+ * attribute in the same order as it appears in the base record. */
+static int ListBaseAttributes(const uint8_t *record, uint8_t *value, uint64_t reference,
+                              unsigned *list_at, unsigned *data_end, unsigned *size)
+{
+    unsigned first, used, at, length;
+
+    if (!FileBounds(record, &first, &used))
+        return 0;
+    for (at = first; (length = AttributeSize(record + at, used - at)) != 0; at += length) {
+        const uint8_t *attr = record + at;
+        unsigned name_bytes = 2u * attr[9], name_at = NTFSGet16(attr + 10);
+        uint32_t type = NTFSGet32(attr);
+
+        if (name_bytes && (name_at < (attr[8] ? 64u : 24u) ||
+                           name_at > length || name_bytes > length - name_at))
+            return 0;
+        if (!*list_at && type > ATTRIBUTE_LIST)
+            *list_at = at;
+        *size += WriteListEntry(value + *size, type, attr[8] ? NTFSGet64(attr + 16) : 0,
+                               reference, NTFSGet16(attr + 14), name_bytes ? attr + name_at : NULL, name_bytes);
+        if (type == ATTRIBUTE_DATA && !name_bytes)
+            *data_end = *size;
+    }
+    return *list_at && *data_end;
+}
+
+static int SplitDataMapping(uint8_t *file, unsigned at, unsigned bytes, unsigned list_reserve,
+                            const struct NTFSNativeAllocation *plan, unsigned cluster, uint64_t *split)
+{
+    const struct NTFSNativeDataRun *runs = NTFSNativeRunList(plan);
+    unsigned room = FILE_RECORD_BYTES - NTFSGet32(file + 24) + bytes;
+    uint8_t encoded[FILE_RECORD_BYTES - 64];
+    uint64_t end = plan->clusters;
+    unsigned i = plan->count;
+
+    if (room < 72 + list_reserve)
+        return 0;
+    room = ((room - list_reserve) & ~7u) - 64;
+    while (i && end - runs[i - 1].clusters >= plan->old_clusters)
+        end -= runs[--i].clusters;
+    *split = plan->old_clusters;
+    while (*split) {
+        unsigned length = EncodeAllocationRuns(encoded, room, plan, 0, *split);
+
+        if (length) {
+            if (!ReplacePlainAttribute(file, at, bytes, cluster, 0, *split, plan->size, encoded, length))
+                return 0;
+            NTFSPut64(file + at + 40, plan->clusters * cluster);
+            return 1;
+        }
+        if (!i)
+            break;
+        end -= runs[--i].clusters;
+        *split = end;
+    }
+    return 0;
+}
+
+static enum NTFSNativeResize AddDataExtent(const struct NTFSLogImage *image, const uint8_t *before, uint8_t *file,
+                            unsigned at, unsigned bytes, const struct NTFSNativeAllocation *plan,
+                            const struct DataStream *bitmap, uint64_t bitmap_ref, struct NTFSNativeBitmaps *changes,
+                            struct NTFSNativeResizeIndexes *indexes, const uint8_t *logged_after, uint64_t saved_split)
+{
+    struct DataList source = {0};
+    struct NTFSNativeAllocation old_list = {0};
+    struct NTFSNativeResizeExtent *extension = indexes->extent;
+    struct DataStream *stream = NULL;
+    uint8_t *storage = NULL, *value = NULL, *record;
+    unsigned size = 0, list_at = 0, data_end = 0, ignored, list_bytes;
+    uint64_t split, number, reference = NTFSGet32(before + 44) | (uint64_t)NTFSGet16(before + 16) << 48;
+    uint16_t sequence;
+    struct NTFSResidentWrite *change = &indexes->changes[1 + (indexes->name_extent != NULL)];
+    enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
+
+    if (!FindAllocationData(before, &ignored, &source, 0))
+        return result;
+    if (source.attr) {
+        const uint8_t *list;
+        unsigned pos, length;
+
+        stream = malloc(sizeof(*stream));
+        if (!stream || !(list = ReadAttributeList(image, source.attr, source.attr_bytes, stream, &storage, &size)) ||
+            size > ATTRIBUTE_LIST_MAX_BYTES - 32 ||
+            !(value = malloc(size + 32)))
+            goto done;
+        memcpy(value, list, size);
+        for (pos = 0; pos < size; pos += length) {
+            const uint8_t *entry = value + pos;
+
+            length = AttributeListEntrySize(entry, size - pos);
+            if (!length)
+                goto done;
+            if (NTFSGet32(entry) == ATTRIBUTE_DATA && !entry[6])
+                data_end = pos + length;
+        }
+        if (!data_end || (source.attr[8] &&
+            (!DescribeAllocatedStream(image, source.attr, source.attr_bytes, &old_list) ||
+             !CheckAllocationRuns(image, bitmap, &old_list) || !AllocationsDisjoint(plan, &old_list))))
+            goto done;
+        list_at = source.attr - before;
+    } else {
+        value = malloc(2 * FILE_RECORD_BYTES);
+        if (!value || !ListBaseAttributes(before, value, reference, &list_at, &data_end, &size))
+            goto done;
+    }
+    list_bytes = source.attr_bytes > 72 ? source.attr_bytes : 72;
+    if (!SplitDataMapping(file, at, bytes, list_bytes - source.attr_bytes, plan,
+                          image->geometry.cluster_bytes, &split) ||
+        (logged_after && split != saved_split))
+        goto done;
+    if (!extension) {
+        enum NTFSNativeCreate found;
+
+        if (!(extension = calloc(1, sizeof(*extension))))
+            goto done;
+        indexes->extent = extension;
+        found = FindFreeRecord(image, extension->before, &number);
+        if (found != NTFS_NATIVE_CREATE_COMPLETE) {
+            if (found == NTFS_NATIVE_CREATE_NO_SPACE || found == NTFS_NATIVE_CREATE_MFT_FULL)
+                result = NTFS_NATIVE_RESIZE_NO_SPACE;
+            goto done;
+        }
+    } else {
+        number = extension->reference & NTFS_REFERENCE_RECORD;
+        if (number < 24 || number > UINT32_MAX || !FreeCreateRecord(extension->before, number))
+            goto done;
+    }
+    sequence = NTFSGet16(extension->before + 16) + 1;
+    if (!sequence)
+        sequence = 1;
+    if (logged_after && (extension->reference >> 48) != sequence)
+        goto done;
+    extension->reference = number | (uint64_t)sequence << 48;
+
+    record = extension->after;
+    memset(record, 0, FILE_RECORD_BYTES);
+    memcpy(record, "FILE", 4);
+    NTFSPut16(record + 4, 48);
+    NTFSPut16(record + 6, 3);
+    NTFSPut16(record + 16, sequence);
+    NTFSPut16(record + 20, 56);
+    NTFSPut16(record + 22, NTFS_RECORD_IN_USE);
+    NTFSPut32(record + 24, 88);
+    NTFSPut32(record + 28, FILE_RECORD_BYTES);
+    NTFSPut64(record + 32, reference);
+    NTFSPut16(record + 40, 1);
+    NTFSPut32(record + 44, number);
+    if (!memcmp(extension->before, "FILE", 4))
+        NTFSPut16(record + 48, NTFSGet16(extension->before + NTFSGet16(extension->before + 4)));
+    NTFSPut32(record + 56, ATTRIBUTE_DATA);
+    NTFSPut32(record + 60, 24);
+    NTFSPut32(record + 80, UINT32_MAX);
+    if (!ReplaceAllocationAttribute(record, 56, 24, plan, image->geometry.cluster_bytes, split) ||
+        !DescribeLogFileRecord(image, change, extension->before, number))
+        goto done;
+    change->after_record = record;
+
+    memmove(value + data_end + 32, value + data_end, size - data_end);
+    WriteListEntry(value + data_end, ATTRIBUTE_DATA, split, extension->reference, 0, NULL, 0);
+    list_bytes = source.attr_bytes;
+    if (!list_bytes) {
+        unsigned used = NTFSGet32(file + 24);
+        uint16_t instance = NTFSGet16(file + 40);
+
+        if (instance == UINT16_MAX)
+            goto done;
+        list_bytes = 24;
+        memmove(file + list_at + list_bytes, file + list_at, used - list_at);
+        memset(file + list_at, 0, list_bytes);
+        NTFSPut32(file + list_at, ATTRIBUTE_LIST);
+        NTFSPut32(file + list_at + 4, list_bytes);
+        NTFSPut16(file + list_at + 14, instance);
+        NTFSPut16(file + 40, instance + 1);
+        NTFSPut32(file + 24, used + list_bytes);
+    }
+    if (changes->count == NTFS_NATIVE_BITMAPS ||
+        !DescribeRecordBitmap(image, number, &changes->maps[changes->count]))
+        goto done;
+    changes->maps[changes->count++].allocate = 1;
+    result = StoreResizedList(image, file, list_at, list_bytes, value, size + 32, plan, &old_list,
+                              bitmap, bitmap_ref, changes, indexes, logged_after);
+done:
+    free(value);
     free(storage);
     free(stream);
     return result;
@@ -5276,10 +5519,11 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     struct NTFSNativeResizeExtent *extension = indexes->extent;
     struct ListedDataTail tail = {0};
     unsigned attr_at, attr_bytes, files;
-    uint64_t reference, bitmap_ref, clusters;
+    uint64_t reference, bitmap_ref, clusters, saved_split = 0;
     struct DataStream *bitmap = NULL;
     struct NTFSNativeAllocation old = {0};
-    int retire, logged_retire = 0;
+    int retire, create = 0, logged_retire = 0;
+    int logged_create = extension && !(NTFSGet16(extension->before + 22) & NTFS_RECORD_IN_USE);
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
     if (!ReadNativeSizeNames(image, edit->before[0], &names, indexes, 0) ||
@@ -5290,6 +5534,8 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
         return result;
     old.extended_runs = indexes->allocation_runs;
     if (!DescribeAllocation(image, edit->before[0], &old, &attr_at, &attr_bytes)) {
+        if (logged_create)
+            return result;
         if (!extension) {
             if (logged_after || !(extension = calloc(1, sizeof(*extension))))
                 return result;
@@ -5300,7 +5546,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
                                       extension->reference, logged_after ? extension->before : NULL))
             return result;
         extension->reference = tail.reference;
-    } else if (extension) {
+    } else if (extension && !logged_create) {
         return result;
     }
     if (extension && indexes->name_extent && extension->reference == indexes->name_extent->reference)
@@ -5314,8 +5560,9 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
 
             if (!extension || !DescribeListedAllocation(image, logged_after, plan, &at, &bytes, &next,
                                                         extension->reference, extension->after) ||
-                next.first_vcn != tail.first_vcn)
+                (!logged_create && next.first_vcn != tail.first_vcn))
                 return result;
+            saved_split = next.first_vcn;
         } else {
             if (plan->resident_offset && (old.resident_offset || plan->size))
                 return result;
@@ -5328,15 +5575,12 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
         plan->count = old.count;
         memcpy(plan->extended_runs, old.extended_runs, old.count * sizeof(*old.extended_runs));
     }
-    if (size > INT64_MAX || (old.resident_offset && size <= old.size) ||
-        !(files = PrepareResizeDirectories(image, &names, id, indexes,
-                                          1 + (extension != NULL) + (indexes->name_extent != NULL))) ||
-        files + indexes->leaf_count > NTFS_NATIVE_RESIZE_PAGES)
+    if (size > INT64_MAX || (old.resident_offset && size <= old.size))
         return result;
     reference = id | (uint64_t)NTFSGet16(edit->before[0] + 16) << 48;
     memcpy(file, edit->before[0], FILE_RECORD_BYTES);
     clusters = (size + cluster - 1) / cluster;
-    retire = extension && clusters <= tail.first_vcn;
+    retire = extension && !logged_create && clusters <= tail.first_vcn;
     if (logged_after && retire != logged_retire)
         return result;
     bitmap = malloc(sizeof(*bitmap));
@@ -5363,11 +5607,23 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
         goto done;
     }
 
+    if ((!extension || retire || logged_create) &&
+        !ReplaceAllocationAttribute(file, attr_at, attr_bytes, plan, cluster, 0)) {
+        if (retire || old.resident_offset || !old.clusters || clusters <= old.clusters)
+            goto done;
+        create = 1;
+    }
+    if ((logged_after && create != logged_create) ||
+        !(files = PrepareResizeDirectories(image, &names, id, indexes,
+                                           1 + (extension != NULL || create) + (indexes->name_extent != NULL))) ||
+        files + indexes->leaf_count > NTFS_NATIVE_RESIZE_PAGES)
+        goto done;
+
     /* FILE_NAME sorts before DATA. Its value stays in place as the run
      * list changes size, and the directory's duplicate gets both sizes. */
     if (!PrepareResizeNameExtent(image, indexes))
         goto done;
-    if (extension) {
+    if (extension && !create) {
         struct NTFSResidentWrite *change = &indexes->changes[1 + (indexes->name_extent != NULL)];
 
         /* The list entry for this extent stays valid across the resize.
@@ -5383,14 +5639,16 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
             NTFSPut64(file + attr_at + 56, size);
         }
     }
-    if ((!extension || retire) && !ReplaceAllocationAttribute(file, attr_at, attr_bytes, plan, cluster, 0)) {
-        goto done;
-    }
     if (!DescribeLogFileRecord(image, &indexes->changes[0], edit->before[0], id) ||
         !UpdateNativeNameSizes(edit, indexes, &names, reference,
                                indexes->name_extent ? FILE_RECORD_BYTES : attr_at, clusters * cluster, size))
         goto done;
-    if (retire) {
+    if (create) {
+        result = AddDataExtent(image, edit->before[0], file, attr_at, attr_bytes, plan, bitmap,
+                               bitmap_ref, changes, indexes, logged_after, saved_split);
+        if (result != NTFS_NATIVE_RESIZE_COMPLETE)
+            goto done;
+    } else if (retire) {
         result = RetireDataExtent(image, edit->before[0], file, extension, &tail, &old, bitmap,
                                   bitmap_ref, changes, indexes, logged_after);
         if (result != NTFS_NATIVE_RESIZE_COMPLETE)
@@ -6778,8 +7036,7 @@ static int FreeCreateRecord(const uint8_t *record, uint64_t number)
          !(NTFSGet16(record + 22) & ~NTFS_RECORD_DIRECTORY) && !NTFSGet16(record + 18) && !NTFSGet64(record + 32));
 }
 
-enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *image,
-                                                 struct NTFSNativeFileEdit *edit, uint64_t *id)
+static enum NTFSNativeCreate FindFreeRecord(const struct NTFSLogImage *image, uint8_t *record, uint64_t *id)
 {
     static const uint8_t blank[FILE_RECORD_BYTES];
     const uint64_t records = image->mft.size / FILE_RECORD_BYTES;
@@ -6801,8 +7058,6 @@ enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *imag
         if (end > records)
             end = records;
         for (number = at ? at * 8 : 24; number < end && number <= UINT32_MAX; ++number) {
-            uint8_t *record = edit->before[0];
-
             if (sector[number / 8 - at] & (1u << (number & 7)))
                 continue;
             if (!ReadStream(image, &image->mft, number * FILE_RECORD_BYTES, record, FILE_RECORD_BYTES))
@@ -6824,6 +7079,12 @@ enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *imag
 done:
     free(bitmap);
     return result;
+}
+
+enum NTFSNativeCreate NTFSLogImageFindCreateSlot(const struct NTFSLogImage *image,
+                                                 struct NTFSNativeFileEdit *edit, uint64_t *id)
+{
+    return FindFreeRecord(image, edit->before[0], id);
 }
 
 int NTFSLogImageLoadCreateParent(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit, uint64_t *parent)
@@ -7025,7 +7286,7 @@ static int InstallNativeIndex(uint8_t *parent, uint8_t *index, const struct NTFS
                                const uint8_t *old_allocation, const uint8_t *old_bitmap, const uint8_t *pivot)
 {
     uint8_t runs[17 * NTFS_NATIVE_DATA_RUNS + 1], *next = index, *root, *allocation;
-    unsigned run_bytes = EncodeAllocationRuns(runs, sizeof(runs), plan, 0);
+    unsigned run_bytes = EncodeAllocationRuns(runs, sizeof(runs), plan, 0, plan->clusters);
     unsigned allocation_bytes = (72 + run_bytes + 7u) & ~7u;
     unsigned old_bytes = NTFSGet32(index + 4), used = NTFSGet32(parent + 24);
     unsigned pivot_bytes = pivot ? NTFSGet16(pivot + 8) + 8 : 0;
