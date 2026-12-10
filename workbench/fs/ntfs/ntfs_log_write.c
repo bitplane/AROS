@@ -606,9 +606,9 @@ static int AppendBitmapChanges(struct LogWriter *writer, const struct NTFSNative
 }
 
 static int SplitBitmapPages(unsigned count, const struct NTFSNativeBitmaps *bitmaps,
-                            const struct NTFSNativeIndexEdit *index, const struct NTFSNativeIndexEdit *second)
+                            const struct NTFSNativeIndexEdit *index)
 {
-    return count == 1 && index && !second && !index->bitmap_first &&
+    return count < NTFS_NATIVE_RECORDS && index && !index->bitmap_first &&
         bitmaps && bitmaps->count > NTFS_NATIVE_INDEX_BITMAPS;
 }
 
@@ -658,9 +658,10 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
             return 0;
     }
 
-    if (SplitBitmapPages(count, bitmaps, writer->index, writer->second_index)) {
-        /* Keep the first page's records inside its backup prefix. Use
-         * any remaining room there before placing the INDX redo/undo. */
+    if (SplitBitmapPages(count, bitmaps, writer->index)) {
+        /* Keep the last FILE page inside its backup prefix. Use
+         * any remaining room there before placing the INDX redo/undo.
+         * The final INDX page holds at most two more bitmap operations. */
         const unsigned limit = LOG_BACKUP_BYTES - LOG_HEADER - LOG_OPERATION_BYTES;
         unsigned end = page->next;
 
@@ -676,7 +677,7 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
         }
         if (maps - early > NTFS_NATIVE_INDEX_BITMAPS ||
             !AppendBitmapChanges(writer, bitmaps, 0, early, indexes, checkpoint) ||
-            writer->count != 1 || page->next > limit)
+            writer->count != count || page->next > limit)
             return 0;
     }
     if (!bitmap_first) {
@@ -1480,7 +1481,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
         source->size < NTFS_WRITE_LOG_HOME + (log_count + 1) * NTFS_WRITE_LOG_PAGE ||
         (index && index->bitmap_first && (count != (second_index ? 1u : 2u) || allocation)) ||
         (index && !index->bitmap_first && bitmaps && bitmaps->count > NTFS_NATIVE_INDEX_BITMAPS &&
-         !SplitBitmapPages(count, bitmaps, index, second_index)) ||
+         !SplitBitmapPages(count, bitmaps, index)) ||
         (second_index && (!index || count != 1 || index->physical == second_index->physical ||
                           index->bytes > LOG_EARLY_INDEX_PREFIX)) ||
         source->size > NTFS_NATIVE_LOG_BYTES || source->size % NTFS_WRITE_LOG_PAGE)
@@ -1502,7 +1503,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
         goto done;
     preceding = PrecedingLogPages(source->size, log_count, 1);
     if ((second_index || (index && index->bitmap_first) ||
-         SplitBitmapPages(count, bitmaps, index, second_index)) && preceding != log_count)
+         SplitBitmapPages(count, bitmaps, index)) && preceding != log_count)
         goto done;
     scratch = calloc(2 + preceding + log_count, NTFS_WRITE_LOG_PAGE);
     if (!scratch)
@@ -1566,7 +1567,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
         goto done;
     preceding = PrecedingLogPages(source->size, log_count, writer.page.major);
     if ((second_index || (index && index->bitmap_first) ||
-         SplitBitmapPages(count, bitmaps, index, second_index)) && preceding != log_count)
+         SplitBitmapPages(count, bitmaps, index)) && preceding != log_count)
         goto done;
     previous = page - preceding * NTFS_WRITE_LOG_PAGE;
     step = UINT64_C(1) << LogOffsetBits(source->size);
@@ -2458,8 +2459,9 @@ static int ReadIndexPreimage(const uint8_t *page, uint64_t checkpoint,
     return 1;
 }
 
-/* AdvanceLogPage emits a no-op that fills the page. A final FILE
- * page instead ends with ForgetTransaction and the closing checkpoint. */
+/* Walk any bitmap operations after the FILE update. AdvanceLogPage
+ * fills a nonfinal page with a no-op. The final page ends with
+ * ForgetTransaction and the closing checkpoint. */
 static int PageLinksToNext(const uint8_t *page, unsigned at)
 {
     while (at <= NTFS_WRITE_LOG_PAGE - LOG_HEADER) {
