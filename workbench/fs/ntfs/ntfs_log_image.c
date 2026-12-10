@@ -2140,32 +2140,52 @@ static int AppendListedIndexExtent(void *context, const uint8_t *attr, unsigned 
     return 1;
 }
 
-static int WalkListedDirectoryIndex(const struct NTFSLogImage *image, const struct IndexListSource *source,
-                                    NTFSVisitIndexKey visit, void *context, int check_bitmap, const struct DirectoryLeaf *leaf)
+static void FreeListedDirectoryIndex(struct ListedDirectoryIndex *index)
 {
-    struct DirectoryIndexWalk *walk = calloc(1, sizeof(*walk));
+    if (index)
+        free(index->bitmap.stream);
+    free(index);
+}
+
+static struct ListedDirectoryIndex *LoadListedDirectoryIndex(const struct NTFSLogImage *image,
+                                                             const struct IndexListSource *source,
+                                                             struct DataStream *allocation, int check_bitmap)
+{
     struct ListedDirectoryIndex *index = calloc(1, sizeof(*index));
     struct DataStream *extent = malloc(sizeof(*extent));
     int ok = 0;
 
-    if (walk && index && extent) {
+    if (index && extent) {
         index->image = image;
-        index->allocation = &walk->allocation;
+        index->allocation = allocation;
         index->bitmap.cached_at = UINT64_MAX;
-        if (VisitIndexList(image, source, extent, 1, check_bitmap, AppendListedIndexExtent, index) &&
+        ok = VisitIndexList(image, source, extent, 1, check_bitmap, AppendListedIndexExtent, index) &&
             index->root_bytes && index->layout[0].next_vcn == index->layout[0].clusters &&
-            index->layout[1].next_vcn == index->layout[1].clusters) {
-            walk->allocation.size = index->layout[0].bytes;
+            index->layout[1].next_vcn == index->layout[1].clusters;
+        if (ok) {
+            allocation->size = index->layout[0].bytes;
             if (index->bitmap.stream)
                 index->bitmap.stream->size = index->layout[1].bytes;
-            ok = WalkIndexTree(image, index->root, index->root_bytes, walk,
-                               check_bitmap ? &index->bitmap : NULL, visit, context, leaf);
         }
     }
-    if (index)
-        free(index->bitmap.stream);
-    free(index);
     free(extent);
+    if (ok)
+        return index;
+    FreeListedDirectoryIndex(index);
+    return NULL;
+}
+
+static int WalkListedDirectoryIndex(const struct NTFSLogImage *image, const struct IndexListSource *source,
+                                    NTFSVisitIndexKey visit, void *context, int check_bitmap, const struct DirectoryLeaf *leaf)
+{
+    struct DirectoryIndexWalk *walk = calloc(1, sizeof(*walk));
+    struct ListedDirectoryIndex *index = NULL;
+    int ok = 0;
+
+    if (walk && (index = LoadListedDirectoryIndex(image, source, &walk->allocation, check_bitmap)))
+        ok = WalkIndexTree(image, index->root, index->root_bytes, walk,
+                           check_bitmap ? &index->bitmap : NULL, visit, context, leaf);
+    FreeListedDirectoryIndex(index);
     free(walk);
     return ok;
 }
@@ -7093,7 +7113,7 @@ static int LocateNativeLeaf(const struct NTFSLogImage *image, const struct DataS
     uint64_t slot;
     int ok = 0;
 
-    if (!name->units || name->units > 255 || !slots->resident ||
+    if (!name->units || name->units > 255 || (!slots->resident && !slots->stream) ||
         !(walk = malloc(sizeof(*walk))))
         return 0;
     leaf.collation = NTFSLogImageOpenCollation(image);
@@ -7128,11 +7148,12 @@ static int ResolveNativeLeaf(const struct NTFSLogImage *image, const uint8_t *pa
                               const struct NTFSNativeName *name, uint64_t *physical, uint64_t *vcn,
                               unsigned *ordinal, int allow_separator)
 {
-    const uint8_t *allocation = NULL;
+    const uint8_t *allocation = NULL, *list = NULL;
     uint8_t *root = NULL;
     struct DataStream *runs;
+    struct ListedDirectoryIndex *listed = NULL;
     struct DirectoryIndexBitmap slots = {0};
-    unsigned first, used, pos, size, allocation_bytes = 0, root_bytes = 0, i;
+    unsigned first, used, pos, size, allocation_bytes = 0, root_bytes = 0, list_bytes = 0, i;
     uint64_t cluster;
     int ok = 0;
 
@@ -7143,9 +7164,13 @@ static int ResolveNativeLeaf(const struct NTFSLogImage *image, const uint8_t *pa
         const uint8_t *attr = parent + pos;
         uint32_t type = NTFSGet32(attr);
 
-        if (type == ATTRIBUTE_LIST)
-            return 0;
-        if (!HasFilenameIndexName(attr, size))
+        if (type == ATTRIBUTE_LIST) {
+            if (list || attr[9])
+                return 0;
+            list = attr;
+            list_bytes = size;
+        }
+        if (list || !HasFilenameIndexName(attr, size))
             continue;
         if (type == ATTRIBUTE_INDEX_ROOT) {
             if (root || !(root = DirectoryRootValue(attr, size, &root_bytes)) || root[28] != 1)
@@ -7161,13 +7186,29 @@ static int ResolveNativeLeaf(const struct NTFSLogImage *image, const uint8_t *pa
                 return 0;
         }
     }
-    if (!root || !allocation || used - pos < 4 || NTFSGet32(parent + pos) != UINT32_MAX ||
-        !(runs = malloc(sizeof(*runs))))
+    if (used - pos < 4 || NTFSGet32(parent + pos) != UINT32_MAX ||
+        (!list && (!root || !allocation)) || !(runs = calloc(1, sizeof(*runs))))
         return 0;
-    if (!DecodeStream(allocation, allocation_bytes, image, runs) || runs->size % NTFS_NATIVE_INDEX_BYTES)
+    if (list) {
+        const struct IndexListSource source = {
+            .reference = name->parent, .base = parent, .list = list, .name = FilenameIndexName,
+            .first = first, .used = used, .list_bytes = list_bytes, .name_units = sizeof(FilenameIndexName) / 2
+        };
+
+        listed = LoadListedDirectoryIndex(image, &source, runs, 1);
+        if (!listed || listed->root[28] != 1 || (!listed->bitmap.resident && !listed->bitmap.stream))
+            goto done;
+        root = listed->root;
+        root_bytes = listed->root_bytes;
+        slots = listed->bitmap;
+    } else if (!DecodeStream(allocation, allocation_bytes, image, runs)) {
+        goto done;
+    }
+    if (!runs->size || runs->size % NTFS_NATIVE_INDEX_BYTES)
         goto done;
     if (runs->size == NTFS_NATIVE_INDEX_BYTES) {
-        if (!NTFSLogVisitIndexKeys(root, root_bytes, 1, SingleIndexChild, NULL))
+        if ((listed && !IndexSlotAllocated(image, &slots, 0)) ||
+            !NTFSLogVisitIndexKeys(root, root_bytes, 1, SingleIndexChild, NULL))
             goto done;
         *vcn = 0;
         if (ordinal)
@@ -7186,6 +7227,7 @@ static int ResolveNativeLeaf(const struct NTFSLogImage *image, const uint8_t *pa
         cluster -= runs->runs[i].clusters;
     }
 done:
+    FreeListedDirectoryIndex(listed);
     free(runs);
     return ok;
 }
