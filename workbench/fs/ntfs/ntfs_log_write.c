@@ -64,7 +64,8 @@ struct LogWriter {
     uint64_t undo_head;
     uint64_t clean_lsn;
     uint8_t *home;
-    struct NTFSNativeIndexEdit *index, *second_index;
+    struct NTFSNativeIndexEdit *indexes[NTFS_NATIVE_NAME_EDITS];
+    unsigned index_count;
 };
 
 _Static_assert(LOG_DATA + 5 * LOG_HEADER + 2 * LOG_CHECKPOINT_BYTES + LOG_OPEN_ATTRIBUTE_BYTES +
@@ -357,7 +358,7 @@ static int AppendResidentUpdate(struct LogWriter *writer, const struct NTFSResid
     NTFSPut16(record + 14, clusters);
     if (change->mft_mirror)
         NTFSPut16(record + 12, LOG_INDEX_SLOT);
-    if (raw_file && (writer->raw_files || writer->index)) {
+    if (raw_file && (writer->raw_files || writer->indexes[0])) {
         /* Nonresident updates express their offset in bytes. Use that
          * field so readers place the image in the correct FILE slot. */
         NTFSPut16(record + 16, change->sector_in_cluster * NTFS_LOG_SECTOR_BYTES);
@@ -663,7 +664,7 @@ static int AppendBitmapChanges(struct LogWriter *writer, const struct NTFSNative
 static int SplitBitmapPages(unsigned count, const struct NTFSNativeBitmaps *bitmaps,
                             const struct NTFSNativeIndexEdit *index)
 {
-    return count < NTFS_NATIVE_RECORDS && index && !index->bitmap_first &&
+    return count < NTFS_NATIVE_RESIZE_PAGES && index && !index->bitmap_first &&
         bitmaps && bitmaps->count > NTFS_NATIVE_INDEX_BITMAPS;
 }
 
@@ -679,8 +680,8 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
     /* A growth transaction contains only record zero and its mirror.
      * Both homes must agree byte for byte across bootstrap replay. */
     int growing_mft = count == 2 && changes[1].mft_mirror;
-    unsigned indexes = (writer->index != NULL) + (writer->second_index != NULL) + growing_mft;
-    int bitmap_first = writer->index && writer->index->bitmap_first;
+    unsigned indexes = writer->index_count + growing_mft;
+    int bitmap_first = writer->indexes[0] && writer->indexes[0]->bitmap_first;
     uint64_t checkpoint, step, last;
     struct LogPage *page = &writer->page;
     uint8_t *record;
@@ -713,7 +714,7 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
             return 0;
     }
 
-    if (SplitBitmapPages(count, bitmaps, writer->index)) {
+    if (SplitBitmapPages(count, bitmaps, writer->indexes[0])) {
         /* Keep the last FILE page inside its backup prefix. Use
          * any remaining room there before placing the INDX redo/undo.
          * The final INDX page holds at most two more bitmap operations. */
@@ -735,13 +736,10 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
             writer->count != count || page->next > limit)
             return 0;
     }
-    if (!bitmap_first) {
-        if (writer->index && !AppendIndexEdit(writer, writer->index, LOG_INDEX_SLOT, checkpoint))
-            return 0;
-        if (writer->second_index &&
-            !AppendIndexEdit(writer, writer->second_index, LOG_INDEX_SLOT + LOG_OPERATION_BYTES, checkpoint))
-            return 0;
-    }
+    if (!bitmap_first)
+        for (i = 0; i < writer->index_count; ++i)
+            if (!AppendIndexEdit(writer, writer->indexes[i], LOG_INDEX_SLOT + i * LOG_OPERATION_BYTES, checkpoint))
+                return 0;
 
     if (!AppendBitmapChanges(writer, bitmaps, early, maps, indexes, checkpoint))
         return 0;
@@ -750,10 +748,10 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
      * changes with the parent so the final page can hold both INDX images. */
     if (bitmap_first) {
         if (page->next > LOG_BACKUP_BYTES - LOG_HEADER - LOG_OPERATION_BYTES ||
-            !AppendIndexEdit(writer, writer->index, LOG_INDEX_SLOT, checkpoint))
+            !AppendIndexEdit(writer, writer->indexes[0], LOG_INDEX_SLOT, checkpoint))
             return 0;
-        if (writer->second_index &&
-            !AppendIndexEdit(writer, writer->second_index, LOG_INDEX_SLOT + LOG_OPERATION_BYTES, checkpoint))
+        if (writer->indexes[1] &&
+            !AppendIndexEdit(writer, writer->indexes[1], LOG_INDEX_SLOT + LOG_OPERATION_BYTES, checkpoint))
             return 0;
     }
 
@@ -1360,7 +1358,7 @@ static int PublishClosedRestartPair(const struct NTFSLogImage *image, const stru
 static uint16_t NextLogPageTag(const struct NTFSLogSource *source, uint8_t *sector, unsigned count,
                                unsigned preceding, unsigned major)
 {
-    uint16_t previous[2 * NTFS_NATIVE_RECORDS + 2], tag;
+    uint16_t previous[2 * NTFS_NATIVE_RESIZE_PAGES + 2], tag;
     const unsigned slots = count + 2 + preceding;
     unsigned i;
 
@@ -1510,37 +1508,70 @@ static int WriteIndexHome(const struct NTFSLogImage *image, const struct NTFSNat
         NTFSLogImageWrite(image, index->physical, index->home, NTFS_LOG_SECTOR_BYTES);
 }
 
-static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTFSLogImage *image,
-                                 const struct NTFSResidentWrite *changes,
-                                 unsigned count, uint8_t *committed, const struct NTFSNativeBitmaps *bitmaps,
-                                 const struct AllocationWrite *allocation, struct NTFSNativeIndexEdit *index,
-                                 struct NTFSNativeIndexEdit *second_index)
+static int DisjointIndexHomes(const struct NTFSLogImage *image, struct NTFSNativeIndexEdit *const *indexes,
+                              unsigned index_count, const uint64_t *files, unsigned file_count,
+                              const struct BitmapWrite *writes, unsigned count, const struct NTFSNativeBitmaps *maps)
+{
+    unsigned i, j;
+
+    for (i = 0; i < index_count; ++i) {
+        const struct NTFSNativeIndexEdit *index = indexes[i];
+
+        if (!DisjointIndexEdit(index, files, file_count, writes, count) || !IndexOutsideChangedClusters(image, index, maps))
+            return 0;
+        for (j = 0; j < i; ++j)
+            if (index->physical == indexes[j]->physical)
+                return 0;
+    }
+    return 1;
+}
+
+static int WriteIndexHomes(const struct NTFSLogImage *image, struct NTFSNativeIndexEdit *const *indexes,
+                           unsigned count, unsigned changed)
+{
+    unsigned i;
+
+    for (i = 0; i < count; ++i)
+        if ((changed & (1u << i)) && !WriteIndexHome(image, indexes[i]))
+            return 0;
+    return 1;
+}
+
+static int CommitRecordBatch(const struct NTFSNativeIO *io, const struct NTFSLogImage *image,
+                             const struct NTFSResidentWrite *changes,
+                             unsigned count, uint8_t *committed, const struct NTFSNativeBitmaps *bitmaps,
+                             const struct AllocationWrite *allocation, struct NTFSNativeIndexEdit *const *indexes,
+                             unsigned index_count)
 {
     const struct NTFSLogSource *source = NTFSLogImageSource(image);
     struct NTFSNativeWriteState *state = io->state;
-    const unsigned log_count = count + (index != NULL) + (second_index != NULL);
+    const unsigned log_count = count + index_count;
+    const struct NTFSNativeIndexEdit *index = index_count ? indexes[0] : NULL;
     struct LogWriter writer = {
         .page = { .next = LOG_DATA },
         .count = 1, .capacity = log_count, .raw_files = 1, .decoded_files = 1, .home = committed,
-        .index = index, .second_index = second_index
+        .index_count = index_count
     };
     const uint32_t scratch_bytes = 2 * NTFS_WRITE_LOG_PAGE;
     struct BitmapWrite *bitmap_writes = NULL;
     struct ClosedRestartPair repaired = {0};
     uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL, *restart_copy = NULL, *baseline, *previous, *page;
-    uint64_t floor, log_lsn, empty, step, sectors[NTFS_NATIVE_RECORDS];
+    uint64_t floor, log_lsn, empty, step, sectors[NTFS_NATIVE_RESIZE_PAGES];
     unsigned i, old_tag, restart_bytes, bitmap_count = 0, preceding;
     int erased = 0, ok = 0;
 
-    if (!count || log_count > NTFS_NATIVE_RECORDS ||
+    if (!count || log_count > NTFS_NATIVE_RESIZE_PAGES ||
         source->size < NTFS_WRITE_LOG_HOME + (log_count + 1) * NTFS_WRITE_LOG_PAGE ||
-        (index && index->bitmap_first && (count != (second_index ? 1u : 2u) || allocation)) ||
+        (index && index->bitmap_first && (index_count > 2 || count != (index_count == 2 ? 1u : 2u) || allocation)) ||
         (index && !index->bitmap_first && bitmaps && bitmaps->count > NTFS_NATIVE_INDEX_BITMAPS &&
          !SplitBitmapPages(count, bitmaps, index)) ||
-        (second_index && (!index || count != 1 || index->physical == second_index->physical ||
-                          (!index->compact && index->bytes > LOG_EARLY_INDEX_PREFIX))) ||
         source->size > NTFS_NATIVE_LOG_BYTES || source->size % NTFS_WRITE_LOG_PAGE)
         goto done;
+    for (i = 0; i < index_count; ++i) {
+        if (i + 1 < index_count && !indexes[i]->compact && indexes[i]->bytes > LOG_EARLY_INDEX_PREFIX)
+            goto done;
+        writer.indexes[i] = indexes[i];
+    }
     for (i = 0; i < count; ++i)
         sectors[i] = ResidentHome(&changes[i]);
     if (!DisjointHomes(image, sectors, changes, count))
@@ -1552,12 +1583,10 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
         if (!bitmap_writes || !PrepareBitmapWrites(image, bitmaps, BITMAP_BEFORE, bitmap_writes, &bitmap_count))
             goto done;
     }
-    if ((index && !DisjointIndexEdit(index, sectors, count, bitmap_writes, bitmap_count)) ||
-        (second_index && !DisjointIndexEdit(second_index, sectors, count, bitmap_writes, bitmap_count)) ||
-        !IndexOutsideChangedClusters(image, index, bitmaps) || !IndexOutsideChangedClusters(image, second_index, bitmaps))
+    if (!DisjointIndexHomes(image, indexes, index_count, sectors, count, bitmap_writes, bitmap_count, bitmaps))
         goto done;
     preceding = PrecedingLogPages(source->size, log_count, 1);
-    if ((second_index || (index && index->bitmap_first) ||
+    if ((log_count > NTFS_NATIVE_RECORDS || index_count > 1 || (index && index->bitmap_first) ||
          SplitBitmapPages(count, bitmaps, index)) && preceding != log_count)
         goto done;
     scratch = calloc(2 + preceding + log_count, NTFS_WRITE_LOG_PAGE);
@@ -1621,7 +1650,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
     if (source->size < writer.page.home + (log_count + 1) * NTFS_WRITE_LOG_PAGE)
         goto done;
     preceding = PrecedingLogPages(source->size, log_count, writer.page.major);
-    if ((second_index || (index && index->bitmap_first) ||
+    if ((log_count > NTFS_NATIVE_RECORDS || index_count > 1 || (index && index->bitmap_first) ||
          SplitBitmapPages(count, bitmaps, index)) && preceding != log_count)
         goto done;
     previous = page - preceding * NTFS_WRITE_LOG_PAGE;
@@ -1672,8 +1701,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
     if (RetainRestartTail(scratch, previous))
         restart_bytes = NTFS_LOG_SECTOR_BYTES;
     ok = WriteResidentHomes(image, sectors, committed, count, (1u << count) - 1, NULL, 0) &&
-        (!index || WriteIndexHome(image, index)) &&
-        (!second_index || WriteIndexHome(image, second_index)) &&
+        WriteIndexHomes(image, indexes, index_count, ~0u) &&
         (!bitmap_count || WriteBitmaps(image, bitmap_writes, bitmap_count)) &&
         NTFSLogImageFlush(image);
     if (ok)
@@ -1688,6 +1716,29 @@ done:
     free(bitmap_writes);
     free(scratch);
     return ok;
+}
+
+static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTFSLogImage *image,
+                                 const struct NTFSResidentWrite *changes,
+                                 unsigned count, uint8_t *committed, const struct NTFSNativeBitmaps *bitmaps,
+                                 const struct AllocationWrite *allocation, struct NTFSNativeIndexEdit *index,
+                                 struct NTFSNativeIndexEdit *second)
+{
+    struct NTFSNativeIndexEdit *indexes[] = { index, second };
+
+    return (!second || index) &&
+        CommitRecordBatch(io, image, changes, count, committed, bitmaps, allocation, indexes,
+                          (index != NULL) + (second != NULL));
+}
+
+static void FreeResizeIndexes(struct NTFSNativeResizeIndexes *indexes)
+{
+    unsigned i;
+
+    for (i = 0; i < NTFS_NATIVE_NAME_EDITS; ++i)
+        free(indexes->roots[i]);
+    for (i = 0; i < indexes->leaf_count; ++i)
+        free(indexes->leaves[i]);
 }
 
 int NTFSCommitResidentWrite(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
@@ -1735,7 +1786,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         goto done;
     resident = size <= NTFS_NATIVE_FILE_BYTES && NTFSLogImagePlanResize(image, resize, size, &indexes);
     if (resident) {
-        const struct NTFSResidentWrite *file = &resize->changes[0];
+        const struct NTFSResidentWrite *file = &indexes.changes[0];
 
         if (data) {
             if (offset > file->bytes || size <= file->bytes)
@@ -1752,8 +1803,8 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         allocation.before = resize->before[0];
     }
     for (i = 0; unchanged && i < count; ++i)
-        unchanged = !memcmp(resize->changes[i].before_record, resize->changes[i].after_record, NTFS_NATIVE_FILE_BYTES);
-    for (i = 0; unchanged && i < 2 && indexes.leaves[i]; ++i) {
+        unchanged = !memcmp(indexes.changes[i].before_record, indexes.changes[i].after_record, NTFS_NATIVE_FILE_BYTES);
+    for (i = 0; unchanged && i < indexes.leaf_count; ++i) {
         const struct NTFSNativeIndexEdit *leaf = indexes.leaves[i];
 
         unchanged = !memcmp(leaf->before, leaf->after, leaf->bytes);
@@ -1763,16 +1814,15 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
             result = NTFS_NATIVE_RESIZE_COMPLETE;
         goto done;
     }
-    if (!CommitResidentRecords(io, image, resize->changes, count, home, &bitmaps,
-                               resident ? NULL : &allocation, indexes.leaves[0], indexes.leaves[1]))
+    if (!CommitRecordBatch(io, image, indexes.changes, count, home, &bitmaps,
+                           resident ? NULL : &allocation, indexes.leaves, indexes.leaf_count))
         goto done;
     memcpy(committed, home, NTFS_NATIVE_FILE_BYTES);
     if (cluster_delta && !resident)
         *cluster_delta = (int64_t)plan.clusters - (int64_t)plan.old_clusters;
     result = NTFS_NATIVE_RESIZE_COMPLETE;
 done:
-    free(indexes.leaves[1]);
-    free(indexes.leaves[0]);
+    FreeResizeIndexes(&indexes);
     free(home);
     free(resize);
     NTFSCloseLogImage(image);
@@ -2193,17 +2243,16 @@ enum ResidentRestart {
 struct ResidentRecovery {
     uint8_t restarts[2][NTFS_WRITE_LOG_PAGE];
     uint8_t logged[NTFS_WRITE_LOG_PAGE];
-    uint8_t records[NTFS_NATIVE_RECORDS * NTFS_WRITE_LOG_PAGE];
+    uint8_t *records;
     uint8_t scratch[NTFS_WRITE_LOG_PAGE];
     uint8_t pending[NTFS_WRITE_LOG_PAGE];
     uint8_t clean[NTFS_WRITE_LOG_PAGE];
-    uint8_t committed[NTFS_NATIVE_RECORDS * NTFS_NATIVE_FILE_BYTES];
-    uint8_t original[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
-    uint8_t home[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
-    uint8_t short_headers[NTFS_NATIVE_RECORDS * NTFS_LOG_SECTOR_BYTES];
-    uint64_t sectors[NTFS_NATIVE_RECORDS];
+    uint8_t *committed, *short_headers;
+    uint8_t (*original)[NTFS_NATIVE_FILE_BYTES], (*home)[NTFS_NATIVE_FILE_BYTES];
+    uint64_t sectors[NTFS_NATIVE_RESIZE_PAGES];
     struct NTFSNativeBitmaps bitmaps;
     struct NTFSNativeIndexEdit *index, *second_index;
+    struct NTFSNativeResizeIndexes *resize_indexes;
     const uint8_t *root_preimage;
     unsigned shortened;
     unsigned preceding_pages;
@@ -2211,6 +2260,21 @@ struct ResidentRecovery {
     unsigned repair_pages, repair_homes, repair_backups;
     int log_read_failed;
 };
+
+static int AllocateRecoveryOutput(struct ResidentRecovery *work, struct LogWriter *writer, unsigned count)
+{
+    unsigned log_bytes = writer->capacity * NTFS_WRITE_LOG_PAGE, file_bytes = count * NTFS_NATIVE_FILE_BYTES;
+
+    work->records = calloc(1, log_bytes + 3 * file_bytes + count * NTFS_LOG_SECTOR_BYTES);
+    if (!work->records)
+        return 0;
+    writer->page.page = work->records;
+    writer->home = work->committed = work->records + log_bytes;
+    work->original = (void *)(work->committed + file_bytes);
+    work->home = work->original + count;
+    work->short_headers = (uint8_t *)(work->home + count);
+    return 1;
+}
 
 static int ReadResidentLog(const struct NTFSLogSource *source, struct ResidentRecovery *work,
                             uint64_t at, uint32_t bytes)
@@ -2283,7 +2347,7 @@ static int ReadResidentBackup(const struct NTFSLogSource *source, struct Residen
 
     /* Check the anchor's first sector before reading a backup. Old logs
      * can have leftover backup pages after a later one-page write. */
-    if (index + 1 >= NTFS_NATIVE_RECORDS ||
+    if (index + 1 >= NTFS_NATIVE_RESIZE_PAGES ||
         PrecedingLogPages(source->size, index + 2, work->major) == 1 ||
         !ReadResidentLog(source, work, anchor, NTFS_LOG_SECTOR_BYTES) ||
         memcmp(page, "RCRD", 4) || memcmp(page + LOG_BACKUP_OFFSET, LOG_BACKUP_ANCHOR, 8))
@@ -2579,12 +2643,16 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
                                  uint64_t checkpoint)
 {
     const struct NTFSLogSource *source = NTFSLogImageSource(image);
-    struct NTFSNativeResizeIndexes indexes = {0};
+    struct NTFSNativeResizeIndexes *indexes = calloc(1, sizeof(*indexes));
     struct NTFSLogUpdate update;
     struct NTFSResidentWrite change;
-    unsigned page, files = 1, count = 0;
+    unsigned page, files = 1;
 
-    for (page = 1; page < NTFS_NATIVE_RECORDS; ++page) {
+    if (!indexes)
+        return 0;
+    work->resize_indexes = indexes;
+
+    for (page = 1; page < NTFS_NATIVE_RESIZE_PAGES; ++page) {
         unsigned operation;
         int next;
 
@@ -2599,9 +2667,8 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
 
             if ((files > 1 && !writer->raw_files) ||
                 (!whole && (!writer->raw_files || !ReadIndexNameUndo(work->logged, checkpoint, &compact, &next))) ||
-                (next && (page != 1 || (whole && update.undo_bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX) ||
-                          PrecedingLogPages(source->size, 3, work->major) != 3)) ||
-                !NTFSLogImageRestoreResizeLeaf(image, edit, &indexes, owner, whole ? update.undo_data : NULL,
+                (next && whole && update.undo_bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX) ||
+                !NTFSLogImageRestoreResizeLeaf(image, edit, indexes, owner, whole ? update.undo_data : NULL,
                                                whole ? update.undo_bytes : 0, whole ? NULL : &compact))
                 goto done;
             writer->legacy_named_open = (NTFSGet16(work->logged + LOG_DATA + 40) & 4) != 0;
@@ -2610,7 +2677,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
             uint64_t parent;
             unsigned end;
 
-            if (indexes.leaves[0] ||
+            if (indexes->leaves[0] ||
                 operation != (writer->raw_files ? NTFS_LOG_UPDATE_NONRESIDENT : NTFS_LOG_INITIALIZE_FILE) ||
                 !(end = ResidentLogUpdate(work->logged, LOG_DATA, &update, operation)) ||
                 NTFSGet64(update.undo_data + 8) >= checkpoint ||
@@ -2618,7 +2685,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
                 goto done;
             memcpy(record, update.undo_data, NTFS_NATIVE_FILE_BYTES);
             if ((writer->raw_files && !NTFSDecodeLoggedFile(record, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files)) ||
-                !NTFSLogImageRestoreResizeRoot(edit, &indexes, parent, record))
+                !NTFSLogImageRestoreResizeRoot(edit, indexes, parent, record))
                 goto done;
             ++files;
             next = PageLinksToNext(work->logged, end);
@@ -2626,26 +2693,26 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
         if (!next)
             break;
     }
-    if (page == NTFS_NATIVE_RECORDS)
+    if (page == NTFS_NATIVE_RESIZE_PAGES)
         goto done;
     if (NTFSLogImageAllocationEdit(edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan;
 
-        if (NTFSLogImagePlanAllocation(image, edit, id, 0, work->scratch, &plan, &work->bitmaps, &indexes) !=
+        if (NTFSLogImagePlanAllocation(image, edit, id, 0, work->scratch, &plan, &work->bitmaps, indexes) !=
             NTFS_NATIVE_RESIZE_COMPLETE)
             goto done;
     } else {
         if (!NTFSLogImageDescribeResident(image, &change, work->scratch, id) ||
-            !NTFSLogImagePlanResize(image, edit, change.bytes, &indexes))
+            !NTFSLogImagePlanResize(image, edit, change.bytes, indexes))
             goto done;
-        if (change.bytes > edit->changes[0].bytes)
-            memcpy(edit->after[0] + edit->changes[0].value_offset, work->scratch + change.value_offset, change.bytes);
+        if (change.bytes > indexes->changes[0].bytes)
+            memcpy(edit->after[0] + indexes->changes[0].value_offset, work->scratch + change.value_offset, change.bytes);
     }
-    count = files;
+    memcpy(writer->indexes, indexes->leaves, indexes->leaf_count * sizeof(*writer->indexes));
+    writer->index_count = indexes->leaf_count;
+    return files;
 done:
-    work->index = writer->index = indexes.leaves[0];
-    work->second_index = writer->second_index = indexes.leaves[1];
-    return count;
+    return 0;
 }
 
 /* Prove the exact log layout produced by the live writer. Ordinary replay
@@ -2745,7 +2812,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             count = RestoreResizeLog(image, work, writer, edit, id, *checkpoint);
             if (!count)
                 goto done;
-            changes = edit->changes;
+            changes = work->resize_indexes->changes;
             goto verify;
         }
         if (source->size < NTFSNativeLogHome(work->major) + (expected + 1) * NTFS_WRITE_LOG_PAGE)
@@ -2869,8 +2936,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                        !NTFSLogImageLoadParentLeaf(image, edit, instance, &work->index, update.undo_data, update.undo_bytes)) {
                 goto done;
             }
-            writer->index = work->index;
-            writer->second_index = work->second_index;
+            writer->indexes[0] = work->index;
+            writer->indexes[1] = work->second_index;
             expected = i;
             break;
         }
@@ -2899,8 +2966,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                 work->index = promotion->in_place;
                 work->second_index = promotion->second_in_place;
                 promotion->in_place = promotion->second_in_place = NULL;
-                writer->index = work->index;
-                writer->second_index = work->second_index;
+                writer->indexes[0] = work->index;
+                writer->indexes[1] = work->second_index;
             }
         } else if (linking) {
             if (NTFSLogImagePlanLink(image, edit, id, &link, &ordinal, work->index, &work->bitmaps,
@@ -2919,7 +2986,14 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
     }
 
 verify:
-    writer->capacity = count + (writer->index != NULL) + (writer->second_index != NULL);
+    if (!work->resize_indexes)
+        writer->index_count = (writer->indexes[0] != NULL) + (writer->indexes[1] != NULL);
+    writer->capacity = count + writer->index_count;
+    if (writer->capacity > NTFS_NATIVE_RESIZE_PAGES ||
+        ((writer->capacity > NTFS_NATIVE_RECORDS || writer->index_count > 1) &&
+         PrecedingLogPages(source->size, writer->capacity, work->major) != writer->capacity) ||
+        !AllocateRecoveryOutput(work, writer, count))
+        goto done;
     /* The offline staging command publishes the same pending restart,
      * but omits the closing checkpoint. It belongs to generic replay. */
     if (BuildResidentWrites(writer, work->pending, source->size,
@@ -2975,7 +3049,7 @@ static unsigned ReadPreparation(const uint8_t *raw, uint8_t *scratch, uint64_t s
     const uint64_t step = UINT64_C(1) << LogOffsetBits(size);
     unsigned pages = NTFSGet32(receipt + 16), area;
 
-    if (memcmp(receipt, LOG_PREPARE_MAGIC, 8) || !pages || pages > NTFS_NATIVE_RECORDS ||
+    if (memcmp(receipt, LOG_PREPARE_MAGIC, 8) || !pages || pages > NTFS_NATIVE_RESIZE_PAGES ||
         NTFSGet32(receipt + 20) != ~pages || size < NTFSNativeLogHome(NTFSGet16(raw + 28)) + (pages + 1) * NTFS_WRITE_LOG_PAGE)
         return 0;
     memcpy(scratch, raw, NTFS_WRITE_LOG_PAGE);
@@ -3113,9 +3187,9 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
         .count = 1, .capacity = 1
     };
     uint64_t checkpoint;
-    unsigned copy, authority, other, at, i, count, close_bytes, changed = 0, bitmap_count = 0;
+    unsigned copy, authority, other, at, i, count, close_bytes, changed = 0, bitmap_count = 0, index_changed = 0;
     enum NTFSResidentRecovery result = NTFS_RESIDENT_RECOVERY_NONE;
-    int staged, repairing, change_bitmap = 0, change_index = 0, change_second = 0;
+    int staged, repairing, change_bitmap = 0;
 
     if (!io->image.write || !io->image.flush || !(image = NTFSOpenNativeLogImage(io)) ||
         !NTFSLogImageCanRecover(image) || !NTFSLogImageNativePlacement(image))
@@ -3168,8 +3242,6 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
         if (result != NTFS_RESIDENT_RECOVERY_NONE)
             goto done;
     }
-    writer.page.page = work->records;
-    writer.home = work->committed;
     count = VerifyResidentLog(image, work, &writer, &checkpoint);
     if (!count)
         goto preparation;
@@ -3214,12 +3286,18 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
         goto done;
     other = authority ^ 1u;
     if (!CheckLogBody(source, &restart[authority], writer.clean_lsn, writer.count, work->preceding_pages) ||
-        (work->index ?
-         NTFSLogImageCheckIndexMount(image, work->index, work->second_index, work->root_preimage) :
-         NTFSLogImageCheckWritableMount(image, work->root_preimage)) != 1 ||
-        (work->index && !CheckIndexHomeImages(image, work->index, state[authority], &change_index)) ||
-        (work->second_index && !CheckIndexHomeImages(image, work->second_index, state[authority], &change_second)))
+        (writer.index_count ?
+         NTFSLogImageCheckIndexMount(image, writer.indexes, writer.index_count, work->root_preimage) :
+         NTFSLogImageCheckWritableMount(image, work->root_preimage)) != 1)
         goto done;
+    for (i = 0; i < writer.index_count; ++i) {
+        int changed_index = 0;
+
+        if (!CheckIndexHomeImages(image, writer.indexes[i], state[authority], &changed_index))
+            goto done;
+        if (changed_index)
+            index_changed |= 1u << i;
+    }
 
     /* Staging leaves the slot untouched. A closed restart proves the
      * final bit durable. A pending restart allows either state. */
@@ -3233,10 +3311,8 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
         for (i = 0; i < bitmap_count; ++i)
             change_bitmap |= bitmap_writes[i].end != 0;
     }
-    if ((work->index && !DisjointIndexEdit(work->index, work->sectors, count, bitmap_writes, bitmap_count)) ||
-        (work->second_index && !DisjointIndexEdit(work->second_index, work->sectors, count, bitmap_writes, bitmap_count)) ||
-        !IndexOutsideChangedClusters(image, work->index, &work->bitmaps) ||
-        !IndexOutsideChangedClusters(image, work->second_index, &work->bitmaps))
+    if (!DisjointIndexHomes(image, writer.indexes, writer.index_count, work->sectors, count,
+                            bitmap_writes, bitmap_count, &work->bitmaps))
         goto done;
     for (i = 0; i < count; ++i) {
         if (!NTFSLogImageRead(image, work->sectors[i], work->home[i], NTFS_NATIVE_FILE_BYTES))
@@ -3278,11 +3354,10 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
     }
     /* A remount after an I/O failure can still see a pending restart in
      * the device cache. Make its publication durable before changing home. */
-    if (((changed || change_bitmap || change_index || change_second) && !staged && !NTFSLogImageFlush(image)) ||
+    if (((changed || change_bitmap || index_changed) && !staged && !NTFSLogImageFlush(image)) ||
         (changed && !WriteResidentHomes(image, work->sectors, work->committed, count, changed, work->short_headers,
                                         work->shortened)) ||
-        (change_index && !WriteIndexHome(image, work->index)) ||
-        (change_second && !WriteIndexHome(image, work->second_index)) ||
+        !WriteIndexHomes(image, writer.indexes, writer.index_count, index_changed) ||
         (change_bitmap && !WriteBitmaps(image, bitmap_writes, bitmap_count)))
         goto done;
     /* Keep the authoritative restart until its peer is durably closed.
@@ -3328,6 +3403,11 @@ done:
     if (work) {
         free(work->second_index);
         free(work->index);
+        if (work->resize_indexes) {
+            FreeResizeIndexes(work->resize_indexes);
+            free(work->resize_indexes);
+        }
+        free(work->records);
     }
     free(work);
     NTFSCloseLogImage(image);
