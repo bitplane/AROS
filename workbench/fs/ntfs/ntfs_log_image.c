@@ -4213,8 +4213,9 @@ static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t referenc
 {
     uint8_t record[FILE_RECORD_BYTES];
     struct DataList source = { .base = record, .reference = reference, .type = ATTRIBUTE_DATA, .ordinary_file = 1 };
+    const uint8_t *data = NULL;
     uint64_t id = reference & NTFS_REFERENCE_RECORD;
-    unsigned pos, size;
+    unsigned pos, size, data_bytes = 0, i, j;
     int have_info = 0;
 
     if (id < 16 || !(reference >> 48) ||
@@ -4242,11 +4243,28 @@ static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t referenc
             source.attr = attr;
             source.attr_bytes = size;
         } else if (type == ATTRIBUTE_DATA && !attr[9]) {
+            data = attr;
+            data_bytes = size;
             ++source.base_extents;
         }
     }
-    return have_info && source.attr && source.used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX &&
-        LoadListedData(image, &source, stream);
+    if (!have_info || source.used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return 0;
+    if (source.attr)
+        return LoadListedData(image, &source, stream);
+    if (source.base_extents != 1 || !data[8] || !DecodeStream(data, data_bytes, image, stream))
+        return 0;
+    for (i = 0; i < stream->count; ++i) {
+        const struct DataRun *run = &stream->runs[i];
+
+        for (j = 0; j < i; ++j) {
+            const struct DataRun *prev = &stream->runs[j];
+
+            if (run->lcn < prev->lcn + prev->clusters && prev->lcn < run->lcn + run->clusters)
+                return 0;
+        }
+    }
+    return 1;
 }
 
 static int ValidateOverwriteRange(const struct NTFSLogImage *image, const struct DataStream *bitmap,

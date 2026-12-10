@@ -357,8 +357,10 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
     do {
         UQUAD length;
 
-        if (count == (volume->native_logging ? NTFS_NATIVE_DATA_RUNS : 1u) ||
-            ReadNTFSRunList(&run) || (run.flags & RLEFLAG_SPARSE) || run.mappingpair >= run.mappingend ||
+        if (count == (volume->native_logging ? NTFS_NATIVE_DATA_RUNS : 1u))
+            return volume->native_logging ? OverwriteNativeExtents(mft, pos, src, bytes, written) :
+                ERROR_NOT_IMPLEMENTED;
+        if (ReadNTFSRunList(&run) || (run.flags & RLEFLAG_SPARSE) || run.mappingpair >= run.mappingend ||
             !run.curr_lcn || run.curr_lcn >= clusters)
             return ERROR_NOT_IMPLEMENTED;
         length = run.next_vcn - run.curr_vcn;
