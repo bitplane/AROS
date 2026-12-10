@@ -2803,7 +2803,7 @@ static const uint8_t *SingleFileName(const uint8_t *record, unsigned *bytes, uns
     return FileNames(record, bytes, attribute, NULL);
 }
 
-#define NATIVE_SIZE_NAMES (FILE_RECORD_BYTES / 88u)
+#define NATIVE_SIZE_NAMES NTFS_NATIVE_NAME_EDITS
 
 struct NativeFileNames {
     const uint8_t *values[NATIVE_SIZE_NAMES];
@@ -3128,6 +3128,7 @@ struct SizeIndexKeys {
     const struct NativeSizeNames *names;
     uint64_t reference, parent;
     uint8_t **keys;
+    struct NTFSNativeIndexEdit *leaf;
 };
 
 static int FindSizeIndexKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
@@ -3146,6 +3147,13 @@ static int FindSizeIndexKey(void *context, const uint8_t *key, unsigned bytes, c
         if (match->keys[i])
             return 0;
         match->keys[i] = (uint8_t *)key;
+        if (match->leaf && match->leaf->compact) {
+            struct NTFSNativeIndexEdit *leaf = match->leaf;
+
+            if (leaf->name_count == NTFS_NATIVE_NAME_EDITS)
+                return 0;
+            leaf->name_offsets[leaf->name_count++] = key - leaf->after - 16;
+        }
         return 1;
     }
     return 0;
@@ -3155,7 +3163,7 @@ static int CollectResizeKeys(uint8_t *parent, struct NTFSNativeIndexEdit *leaf, 
                               unsigned group, uint64_t reference, uint8_t **keys)
 {
     const uint64_t owner = names->parents[group];
-    struct SizeIndexKeys match = { .names = names, .reference = reference, .parent = owner, .keys = keys };
+    struct SizeIndexKeys match = { .names = names, .reference = reference, .parent = owner, .keys = keys, .leaf = leaf };
     uint8_t *index = leaf ? leaf->after : DirectoryIndexRoot(parent, owner, 1);
     unsigned bytes;
 
@@ -3202,6 +3210,8 @@ static int UpdateNativeNameSizes(struct NTFSNativeFileEdit *edit, const struct N
     uint8_t *keys[NATIVE_SIZE_NAMES] = {0}, *file = edit->after[0];
     unsigned offsets[NATIVE_SIZE_NAMES], i, j;
 
+    for (j = 0; j < 2 && indexes->leaves[j]; ++j)
+        indexes->leaves[j]->name_count = 0;
     for (i = 0; i < names->parent_count; ++i) {
         if (indexes->resident & (1u << i)) {
             if (!CollectResizeKeys(edit->after[i + 1], NULL, names, i, reference, keys))
@@ -6678,6 +6688,7 @@ static int PrepareRetainedIndex(struct NativeTree *tree, struct NTFSNativeIndexR
     change->physical = lcn * NTFS_NATIVE_INDEX_BYTES;
     change->reference = tree->reference;
     change->bitmap_first = 1;
+    change->compact = 0;
     staged->allocation = (struct NTFSNativeAllocation){
         .size = NTFS_NATIVE_INDEX_BYTES, .clusters = 1, .count = 1, .runs = {{lcn, 1}}
     };
@@ -6998,6 +7009,7 @@ static int OpenDeleteIndex(const struct NativeTree *tree, unsigned block, struct
     change->vcn = block - 1;
     change->physical = IndexCluster(&tree->retired, change->vcn) * NTFS_NATIVE_INDEX_BYTES;
     change->bitmap_first = 1;
+    change->compact = 0;
     memcpy(change->after, change->before, sizeof(change->after));
     return 1;
 }
@@ -7463,11 +7475,13 @@ done:
 
 static int LoadNativeLeaf(const struct NTFSLogImage *image, const uint8_t *parent, const struct NTFSNativeName *name,
                           struct NTFSNativeIndexEdit *index, const uint8_t *saved, unsigned saved_bytes,
-                          int allow_separator, const uint8_t *preimage)
+                          int allow_separator, const uint8_t *preimage, unsigned max_prefix)
 {
     index->reference = name->parent;
     index->ordinal_base = 0;
     index->bitmap_first = 0;
+    index->compact = 0;
+    index->name_count = 0;
     if (!ResolveNativeLeaf(image, parent, name, &index->physical, &index->vcn,
                            saved ? NULL : &index->ordinal_base, allow_separator, preimage) ||
         !NTFSLogImageRead(image, index->physical, index->before, sizeof(index->before)) ||
@@ -7484,7 +7498,7 @@ static int LoadNativeLeaf(const struct NTFSLogImage *image, const uint8_t *paren
         !NTFSLogValidateIndex(index->before, sizeof(index->before)))
         return 0;
     index->bytes = 24 + NTFSGet32(index->before + 28);
-    if (index->bytes > NTFS_NATIVE_INDEX_PREFIX || (saved && index->bytes > saved_bytes))
+    if (index->bytes > max_prefix || (saved && index->bytes > saved_bytes))
         return 0;
     memcpy(index->after, index->before, sizeof(index->after));
     return 1;
@@ -7496,7 +7510,7 @@ static int PrepareParentLeaf(const struct NTFSLogImage *image, uint8_t *parent, 
     if (ResidentDirectoryIndex(parent, name->parent))
         return saved == NULL;
     *index = malloc(sizeof(**index));
-    return *index && LoadNativeLeaf(image, parent, name, *index, saved, saved_bytes, 0, NULL);
+    return *index && LoadNativeLeaf(image, parent, name, *index, saved, saved_bytes, 0, NULL, NTFS_NATIVE_INDEX_PREFIX);
 }
 
 /* A resident parent keeps its existing two-FILE transaction. For an
@@ -7556,7 +7570,7 @@ unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *image, struct 
                 return 0;
             target = NativeNameFromValue(names.name[i]);
             leaf = indexes->leaves[leaves++] = malloc(sizeof(*leaf));
-            if (!leaf || !LoadNativeLeaf(image, parent, &target, leaf, NULL, 0, 1, NULL) ||
+            if (!leaf || !LoadNativeLeaf(image, parent, &target, leaf, NULL, 0, 1, NULL, NTFS_NATIVE_INDEX_BYTES) ||
                 !CollectResizeKeys(NULL, leaf, &names, group, reference, keys) || !keys[i])
                 return 0;
         }
@@ -7568,9 +7582,10 @@ unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *image, struct 
 
         indexes->leaves[0] = indexes->leaves[1];
         indexes->leaves[1] = first_leaf;
-        if (indexes->leaves[0]->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX)
-            return 0;
     }
+    for (i = 0; i < leaves; ++i)
+        indexes->leaves[i]->compact = indexes->leaves[i]->bytes >
+            (i == 0 && leaves == 2 ? NTFS_NATIVE_EARLY_INDEX_PREFIX : NTFS_NATIVE_INDEX_PREFIX);
     return files;
 }
 
@@ -7598,7 +7613,8 @@ int NTFSLogImageRestoreResizeRoot(struct NTFSNativeFileEdit *edit, struct NTFSNa
 
 int NTFSLogImageRestoreResizeLeaf(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                  struct NTFSNativeResizeIndexes *indexes, uint64_t owner,
-                                 const uint8_t *saved, unsigned saved_bytes)
+                                 const uint8_t *saved, unsigned saved_bytes,
+                                 const struct NTFSNativeIndexNameUndo *compact)
 {
     struct NativeSizeNames names = {0};
     uint64_t saved_vcn;
@@ -7606,9 +7622,9 @@ int NTFSLogImageRestoreResizeLeaf(const struct NTFSLogImage *image, struct NTFSN
     uint8_t *parent;
     const uint8_t *preimage = NULL;
 
-    if (saved_bytes < 24 || indexes->leaves[slot] || !ReadNativeSizeNames(edit->before[0], &names))
+    if ((!compact && saved_bytes < 24) || indexes->leaves[slot] || !ReadNativeSizeNames(edit->before[0], &names))
         return 0;
-    saved_vcn = NTFSGet64(saved + 16);
+    saved_vcn = compact ? compact->vcn : NTFSGet64(saved + 16);
     for (group = 0; group < names.parent_count && names.parents[group] != owner; ++group)
         ;
     if (group == names.parent_count)
@@ -7631,7 +7647,32 @@ int NTFSLogImageRestoreResizeLeaf(const struct NTFSLogImage *image, struct NTFSN
         if (slot && indexes->leaves[0]->physical == physical)
             return 0;
         leaf = indexes->leaves[slot] = malloc(sizeof(*leaf));
-        return leaf && LoadNativeLeaf(image, parent, &target, leaf, saved, saved_bytes, 1, preimage);
+        if (!leaf || !LoadNativeLeaf(image, parent, &target, leaf, saved, saved_bytes, 1, preimage,
+                                    compact ? NTFS_NATIVE_INDEX_BYTES : NTFS_NATIVE_INDEX_PREFIX))
+            return 0;
+        if (compact) {
+            unsigned n;
+
+            /* Sizes and the first-sector LSN come from the log.
+             * Keep the other bytes from the directory block on disk. */
+            for (n = 0; n < compact->count; ++n) {
+                const struct NTFSLogPatch patch = { .operation = NTFS_LOG_UPDATE_INDEX_NAME,
+                    .attribute_offset = compact->names[n].offset, .bytes = NTFS_NATIVE_NAME_DUP_BYTES,
+                    .replaced = NTFS_NATIVE_NAME_DUP_BYTES, .data = compact->names[n].data };
+                const unsigned at = patch.attribute_offset + 24;
+
+                if (at > leaf->bytes || patch.bytes > leaf->bytes - at ||
+                    memcmp(leaf->before + at, patch.data, 32) ||
+                    memcmp(leaf->before + at + 48, patch.data + 48, 8) ||
+                    !NTFSLogIsFixedIndexPatch(leaf->before, sizeof(leaf->before), &patch, owner) ||
+                    !NTFSLogPatchIndex(leaf->before, sizeof(leaf->before), &patch))
+                    return 0;
+            }
+            NTFSPut64(leaf->before + 8, compact->lsn);
+            memcpy(leaf->after, leaf->before, sizeof(leaf->after));
+            leaf->compact = 1;
+        }
+        return 1;
     }
     return 0;
 }
@@ -7728,7 +7769,7 @@ enum NTFSNativeCreate NTFSLogImagePlanIndexCreate(const struct NTFSLogImage *ima
     if (id < 24 || id > UINT32_MAX || id == (file->name.parent & NTFS_REFERENCE_RECORD) ||
         id >= image->mft.size / FILE_RECORD_BYTES || !ValidRenameName(file->name.text, file->name.units) ||
         !FreeCreateRecord(edit->before[0], id) ||
-        !LoadNativeLeaf(image, edit->before[1], &file->name, index, saved, saved_bytes, 0, NULL))
+        !LoadNativeLeaf(image, edit->before[1], &file->name, index, saved, saved_bytes, 0, NULL, NTFS_NATIVE_INDEX_PREFIX))
         return result;
     scan = calloc(1, sizeof(*scan));
     if (!scan)
@@ -7789,7 +7830,7 @@ int NTFSLogImageLoadLinkLeaf(const struct NTFSLogImage *image, struct NTFSNative
     uint64_t parent = name->parent;
 
     return (!saved || (NTFSLogImageLoadCreateParent(image, edit, &parent) && parent == name->parent)) &&
-        LoadNativeLeaf(image, edit->before[1], name, leaf, saved, saved_bytes, 0, NULL);
+        LoadNativeLeaf(image, edit->before[1], name, leaf, saved, saved_bytes, 0, NULL, NTFS_NATIVE_INDEX_PREFIX);
 }
 
 int NTFSLogImageLinkTarget(const uint8_t *before, const uint8_t *after, struct NTFSNativeNewFile *link)

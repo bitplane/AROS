@@ -122,10 +122,14 @@ struct NTFSNativeIndexReplacement {
     uint8_t blocks[];
 };
 
+#define NTFS_NATIVE_NAME_EDITS (NTFS_NATIVE_FILE_BYTES / 88u)
+#define NTFS_NATIVE_NAME_DUP_BYTES 56u
+
 struct NTFSNativeIndexEdit {
     uint64_t reference, physical, vcn;
-    unsigned bytes, ordinal_base;
-    int bitmap_first;
+    unsigned bytes, ordinal_base, name_count;
+    int bitmap_first, compact;
+    uint16_t name_offsets[NTFS_NATIVE_NAME_EDITS];
     uint8_t before[NTFS_NATIVE_INDEX_BYTES], after[NTFS_NATIVE_INDEX_BYTES];
     uint8_t original[NTFS_NATIVE_INDEX_BYTES], home[NTFS_NATIVE_INDEX_BYTES];
 };
@@ -240,8 +244,18 @@ unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *, struct NTFSN
                                         uint16_t, struct NTFSNativeResizeIndexes *);
 int NTFSLogImageRestoreResizeRoot(struct NTFSNativeFileEdit *, struct NTFSNativeResizeIndexes *,
                                  uint64_t, const uint8_t *);
+struct NTFSNativeIndexNameUndo {
+    uint64_t lsn, vcn;
+    unsigned count;
+    struct {
+        const uint8_t *data;
+        unsigned offset;
+    } names[NTFS_NATIVE_NAME_EDITS];
+};
+
 int NTFSLogImageRestoreResizeLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
-                                 struct NTFSNativeResizeIndexes *, uint64_t, const uint8_t *, unsigned);
+                                 struct NTFSNativeResizeIndexes *, uint64_t, const uint8_t *, unsigned,
+                                 const struct NTFSNativeIndexNameUndo *);
 int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, unsigned,
                            const struct NTFSNativeResizeIndexes *);
 int NTFSLogImageAllocationEdit(const uint8_t *, const uint8_t *);

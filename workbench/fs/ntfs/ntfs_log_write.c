@@ -33,6 +33,7 @@
 #define LOG_PREPARE_MAGIC "AROSPREP"
 #define LOG_BACKUP_ANCHOR "AROSBAK1"
 #define LOG_BACKUP_PAGE "AROSCPY1"
+#define LOG_INDEX_NAME_UNDO "AROSIDX1"
 #define LOG_BACKUP_OFFSET (LOG_DATA + 2 * LOG_HEADER + LOG_CHECKPOINT_BYTES + 32u)
 #define LOG_BACKUP_BYTES 3072u
 /* A non-final INDX page includes two images and the padding record's
@@ -84,6 +85,14 @@ _Static_assert(LOG_DATA + 4 * LOG_HEADER + LOG_OPEN_ATTRIBUTE_BYTES + LOG_INDEX_
                2 * LOG_OPERATION_BYTES + LOG_CHECKPOINT_BYTES + 2 * NTFS_NATIVE_INDEX_PREFIX +
                NTFS_NATIVE_INDEX_BITMAPS * (2 * LOG_HEADER + LOG_OPEN_ATTRIBUTE_BYTES + LOG_OPERATION_BYTES + 16) <=
                NTFS_WRITE_LOG_PAGE, "index and bitmap updates must fit on the final log page");
+
+#define LOG_COMPACT_INDEX_BYTES (LOG_DATA + LOG_HEADER + LOG_OPEN_ATTRIBUTE_BYTES + LOG_INDEX_NAME_BYTES + 16u + \
+    NTFS_NATIVE_NAME_EDITS * (LOG_HEADER + LOG_OPERATION_BYTES + 2u * NTFS_NATIVE_NAME_DUP_BYTES))
+_Static_assert(LOG_COMPACT_INDEX_BYTES + LOG_HEADER + LOG_OPERATION_BYTES <= LOG_BACKUP_BYTES,
+               "compact index edits must fit inside a non-final page backup");
+_Static_assert(LOG_COMPACT_INDEX_BYTES + 2 * LOG_HEADER + LOG_OPERATION_BYTES + LOG_CHECKPOINT_BYTES +
+               NTFS_NATIVE_INDEX_BITMAPS * (2 * LOG_HEADER + LOG_OPEN_ATTRIBUTE_BYTES + LOG_OPERATION_BYTES + 16) <=
+               NTFS_WRITE_LOG_PAGE, "compact index and bitmap changes must fit on the final page");
 
 _Static_assert(NTFS_NATIVE_EARLY_INDEX_PREFIX == LOG_EARLY_INDEX_PREFIX,
                "early index edits must fit inside the backup");
@@ -477,7 +486,7 @@ static void BuildLogRestart(uint8_t *restart, uint64_t size, uint64_t last,
     ProtectPage(restart, 30, 1);
 }
 
-static int AppendOpenAttribute(struct LogWriter *writer, unsigned slot, uint32_t type,
+static uint8_t *AppendOpenAttribute(struct LogWriter *writer, unsigned slot, uint32_t type,
                                uint64_t reference, unsigned sectors, uint64_t checkpoint, const uint8_t *name)
 {
     unsigned bytes = name ? LOG_INDEX_NAME_BYTES : 0;
@@ -488,7 +497,7 @@ static int AppendOpenAttribute(struct LogWriter *writer, unsigned slot, uint32_t
                                       LOG_OPEN_ATTRIBUTE_BYTES + bytes, flags);
 
     if (!record)
-        return 0;
+        return NULL;
     NTFSPut16(record + 6, LOG_OPEN_ATTRIBUTE_BYTES - LOG_OPERATION_BYTES);
     NTFSPut16(record + 8, LOG_OPEN_ATTRIBUTE_BYTES);
     NTFSPut16(record + 10, bytes);
@@ -505,7 +514,7 @@ static int AppendOpenAttribute(struct LogWriter *writer, unsigned slot, uint32_t
         NTFSPut32(record + 44, NTFS_NATIVE_INDEX_BYTES);
         memcpy(record + LOG_OPEN_ATTRIBUTE_BYTES, name, bytes);
     }
-    return 1;
+    return record;
 }
 
 /* Keep the original update sequence valid while publishing trailing
@@ -521,6 +530,47 @@ static int EncodeIndexHome(uint8_t *decoded, uint8_t *raw)
     return 1;
 }
 
+static int AppendIndexNames(struct LogWriter *writer, struct NTFSNativeIndexEdit *index, unsigned slot)
+{
+    const unsigned undo = LOG_OPERATION_BYTES + NTFS_NATIVE_NAME_DUP_BYTES;
+    const unsigned sectors = NTFS_NATIVE_INDEX_BYTES / NTFS_LOG_SECTOR_BYTES;
+    uint8_t *body;
+    unsigned i;
+
+    if (!index->name_count)
+        return 0;
+    for (i = 0; i < index->name_count; ++i) {
+        const unsigned tail = undo + NTFS_NATIVE_NAME_DUP_BYTES;
+        unsigned entry = index->name_offsets[i];
+
+        body = AppendOperation(writer, NTFS_LOG_UPDATE_INDEX_NAME, NTFS_LOG_UPDATE_INDEX_NAME,
+                               tail + (i ? 0 : 16), 0);
+        if (!body)
+            return 0;
+        NTFSPut64(body - LOG_HEADER + 16, writer->undo_head);
+        writer->undo_head = writer->page.last;
+        NTFSPut16(body + 6, NTFS_NATIVE_NAME_DUP_BYTES);
+        NTFSPut16(body + 8, undo);
+        NTFSPut16(body + 10, NTFS_NATIVE_NAME_DUP_BYTES);
+        NTFSPut16(body + 12, slot);
+        NTFSPut16(body + 14, 1);
+        NTFSPut16(body + 18, entry);
+        NTFSPut16(body + 22, sectors);
+        NTFSPut64(body + 24, index->vcn);
+        NTFSPut64(body + 32, index->physical / NTFS_NATIVE_INDEX_BYTES);
+        memcpy(body + LOG_OPERATION_BYTES, index->after + entry + 24, NTFS_NATIVE_NAME_DUP_BYTES);
+        memcpy(body + undo, index->before + entry + 24, NTFS_NATIVE_NAME_DUP_BYTES);
+        if (!i) {
+            /* The native verifier also needs the original first-sector LSN.
+             * The extra bytes are outside the redo and undo payloads. */
+            memcpy(body + tail, LOG_INDEX_NAME_UNDO, 8);
+            NTFSPut64(body + tail + 8, NTFSGet64(index->before + 8));
+        }
+    }
+    NTFSPut64(index->after + 8, writer->page.last);
+    return EncodeIndexHome(index->before, index->original) && EncodeIndexHome(index->after, index->home);
+}
+
 static int AppendIndexEdit(struct LogWriter *writer, struct NTFSNativeIndexEdit *index,
                            unsigned slot, uint64_t checkpoint)
 {
@@ -530,8 +580,13 @@ static int AppendIndexEdit(struct LogWriter *writer, struct NTFSNativeIndexEdit 
     uint8_t *record;
 
     if (!AdvanceLogPage(writer) ||
-        !AppendOpenAttribute(writer, slot, 0xa0, index->reference, sectors, checkpoint, name))
+        !(record = AppendOpenAttribute(writer, slot, 0xa0, index->reference, sectors, checkpoint, name)))
         return 0;
+    if (index->compact) {
+        NTFSPut16(record + 20, 0);
+        NTFSPut16(record + 22, sectors);
+        return AppendIndexNames(writer, index, slot);
+    }
     record = AppendOperation(writer, NTFS_LOG_UPDATE_NONRESIDENT, NTFS_LOG_UPDATE_NONRESIDENT, undo + bytes, 0);
     if (!record)
         return 0;
@@ -1483,7 +1538,7 @@ static int CommitResidentRecords(const struct NTFSNativeIO *io, const struct NTF
         (index && !index->bitmap_first && bitmaps && bitmaps->count > NTFS_NATIVE_INDEX_BITMAPS &&
          !SplitBitmapPages(count, bitmaps, index)) ||
         (second_index && (!index || count != 1 || index->physical == second_index->physical ||
-                          index->bytes > LOG_EARLY_INDEX_PREFIX)) ||
+                          (!index->compact && index->bytes > LOG_EARLY_INDEX_PREFIX))) ||
         source->size > NTFS_NATIVE_LOG_BYTES || source->size % NTFS_WRITE_LOG_PAGE)
         goto done;
     for (i = 0; i < count; ++i)
@@ -2479,6 +2534,46 @@ static int PageLinksToNext(const uint8_t *page, unsigned at)
     return 0;
 }
 
+static int ReadIndexNameUndo(const uint8_t *page, uint64_t checkpoint, struct NTFSNativeIndexNameUndo *compact,
+                              int *next)
+{
+    unsigned at = LOG_DATA + LOG_HEADER + LOG_OPEN_ATTRIBUTE_BYTES + LOG_INDEX_NAME_BYTES;
+    const unsigned tail = LOG_OPERATION_BYTES + 2 * NTFS_NATIVE_NAME_DUP_BYTES;
+    while (at <= NTFS_WRITE_LOG_PAGE - LOG_HEADER - LOG_OPERATION_BYTES) {
+        struct NTFSLogUpdate update;
+        const struct NTFSLogRecord record = {
+            .bytes = NTFSGet32(page + at + 24), .type = NTFSGet32(page + at + 32),
+            .flags = NTFSGet16(page + at + 40), .data = page + at + LOG_HEADER
+        };
+        const uint8_t *body = record.data;
+        uint64_t vcn;
+
+        if (NTFSGet16(body) != NTFS_LOG_UPDATE_INDEX_NAME)
+            break;
+        vcn = NTFSGet64(body + 24);
+        if (compact->count == NTFS_NATIVE_NAME_EDITS || record.bytes > NTFS_WRITE_LOG_PAGE - at - LOG_HEADER ||
+            !NTFSLogUpdate(&record, &update) || update.undo != NTFS_LOG_UPDATE_INDEX_NAME ||
+            update.undo_bytes != NTFS_NATIVE_NAME_DUP_BYTES || update.redo_bytes != NTFS_NATIVE_NAME_DUP_BYTES ||
+            NTFSGet16(body + 16) || (compact->count && compact->vcn != vcn))
+            return 0;
+        if (record.bytes != tail + (compact->count ? 0 : 16))
+            return 0;
+        if (!compact->count) {
+            if (memcmp(body + tail, LOG_INDEX_NAME_UNDO, 8))
+                return 0;
+            compact->lsn = NTFSGet64(body + tail + 8);
+            if (compact->lsn >= checkpoint)
+                return 0;
+        }
+        compact->vcn = vcn;
+        compact->names[compact->count].offset = NTFSGet16(body + 18);
+        compact->names[compact->count++].data = update.undo_data;
+        at += LOG_HEADER + ALIGNED(record.bytes);
+    }
+    *next = PageLinksToNext(page, at);
+    return compact->count != 0;
+}
+
 static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct ResidentRecovery *work,
                                  struct LogWriter *writer, struct NTFSNativeFileEdit *edit, uint64_t id,
                                  uint64_t checkpoint)
@@ -2499,12 +2594,15 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
         operation = NTFSGet16(work->logged + LOG_DATA + LOG_HEADER);
         if (operation == NTFS_LOG_OPEN_ATTRIBUTE) {
             uint64_t owner = NTFSGet64(work->logged + LOG_DATA + LOG_HEADER + 56);
+            struct NTFSNativeIndexNameUndo compact = {0};
+            int whole = ReadIndexPreimage(work->logged, checkpoint, &update, &next);
 
             if ((files > 1 && !writer->raw_files) ||
-                !ReadIndexPreimage(work->logged, checkpoint, &update, &next) ||
-                (next && (page != 1 || update.undo_bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX ||
+                (!whole && (!writer->raw_files || !ReadIndexNameUndo(work->logged, checkpoint, &compact, &next))) ||
+                (next && (page != 1 || (whole && update.undo_bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX) ||
                           PrecedingLogPages(source->size, 3, work->major) != 3)) ||
-                !NTFSLogImageRestoreResizeLeaf(image, edit, &indexes, owner, update.undo_data, update.undo_bytes))
+                !NTFSLogImageRestoreResizeLeaf(image, edit, &indexes, owner, whole ? update.undo_data : NULL,
+                                               whole ? update.undo_bytes : 0, whole ? NULL : &compact))
                 goto done;
             writer->legacy_named_open = (NTFSGet16(work->logged + LOG_DATA + 40) & 4) != 0;
         } else {
