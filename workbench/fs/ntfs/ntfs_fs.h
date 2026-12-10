@@ -149,6 +149,8 @@ struct NTFSNameLookup {
     BOOL by_reference;
     BOOL ambiguous_alias;
     UQUAD alias_reference;
+    const UBYTE *alias_name;
+    ULONG alias_units;
 };
 
 struct DirEntry {

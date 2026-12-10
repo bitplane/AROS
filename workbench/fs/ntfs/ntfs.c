@@ -6503,6 +6503,27 @@ IPTR InitMFTEntry(struct NTFSMFTEntry *mft, ULONG mft_id)
 
     return 0;
 }
+LONG ResolveNativeDOSAlias(const struct DirHandle *dir, struct NTFSNameLookup *lookup, UBYTE *text)
+{
+    struct FSData *volume = dir->ioh.mft.data;
+    struct NTFSMFTEntry file = { .data = volume, .indexed_sequence = lookup->alias_reference >> 48 };
+    UQUAD number = lookup->alias_reference & MFTREF_MASK;
+    UQUAD parent = dir->ioh.mft.mftrec_no | ((UQUAD)NTFSGet16(dir->ioh.mft.buf + 16) << 48);
+    LONG err = InitMFTEntry(&file, number);
+
+    if (!err && NTFSGet16(file.buf + 18) > 2) {
+        lookup->alias_units = NTFSNativeDOSAlias(file.buf, parent, text);
+        if (lookup->alias_units)
+            lookup->alias_name = text;
+        else
+            err = ERROR_OBJECT_NOT_FOUND;
+    }
+    FreeMFTAttrib(&file.attr);
+    if (file.buf)
+        FreeMem(file.buf, volume->mft_size << SECTORSIZE_SHIFT);
+    return err;
+}
+
 /* Attribute instances distinguish visible names of the same file. */
 BOOL GetIndexNameInstance(const struct DirHandle *dir, const struct DirEntry *entry, UQUAD *id)
 {
@@ -6646,7 +6667,9 @@ ProcessFSEntry(struct NTFSMFTEntry *diro, struct DirEntry *de, ULONG **countptr,
             }
             if (lookup) {
                 if (lookup->by_reference) {
-                    matches = !alias && lookup->alias_reference == reference;
+                    matches = !alias && lookup->alias_reference == reference &&
+                        (!lookup->alias_name || (ns_type == 1 && ns_len == lookup->alias_units &&
+                          !memcmp(np, lookup->alias_name, 2u * ns_len)));
                 } else {
                     LONG err = MatchIndexName(diro->data, lookup, np, ns_len, &matches);
 

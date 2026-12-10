@@ -61,6 +61,7 @@ LONG ReleaseDirHandle(struct DirHandle *);
 void ReleaseDirEntry(const struct DirHandle *, struct DirEntry *);
 LONG UpdateListedLink(struct DirHandle *, UQUAD, struct ListedName, BOOL);
 BOOL GetIndexNameInstance(const struct DirHandle *, const struct DirEntry *, UQUAD *);
+LONG ResolveNativeDOSAlias(const struct DirHandle *, struct NTFSNameLookup *, UBYTE *);
 LONG GetDirEntry(struct DirHandle *, ULONG, struct DirEntry *);
 LONG GetNextDirEntry(struct DirHandle *, struct DirEntry *, BOOL);
 LONG GetDirEntryByCluster(struct DirHandle *, UQUAD, struct DirEntry *);

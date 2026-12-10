@@ -726,9 +726,13 @@ static LONG GetDirEntryByName(struct DirHandle *dh, CONST_STRPTR name, ULONG len
     RESET_DIRHANDLE(dh);
     err = ReadDirEntry(dh, 0, de, &lookup);
     if (err == ERROR_OBJECT_NOT_FOUND && lookup.alias_reference && !lookup.ambiguous_alias) {
-        /* Names in the DOS namespace are alternate paths to a visible key.
-         * Resolve the full reference so both names use the same DOS lock.
-         */
+        /* A short name must resolve to its Win32 partner even when
+         * another hard link in this directory has the same reference. */
+        if (volume->native_logging && volume->mft_size == NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT) {
+            err = ResolveNativeDOSAlias(dh, &lookup, encoded);
+            if (err)
+                return err;
+        }
         lookup.by_reference = TRUE;
         ReleaseIndexKey(dh, de);
         RESET_DIRHANDLE(dh);

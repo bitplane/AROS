@@ -194,6 +194,7 @@ enum NTFSNativeCreate NTFSCommitLink(const struct NTFSNativeIO *, const struct N
 int NTFSLogImageLoadLink(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, uint64_t *);
 int NTFSLogImageLoadLinkLeaf(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, const struct NTFSNativeName *,
                              struct NTFSNativeIndexEdit *, const uint8_t *, unsigned);
+unsigned NTFSNativeDOSAlias(const uint8_t *, uint64_t, uint8_t *);
 int NTFSLogImageLinkTarget(const uint8_t *, const uint8_t *, struct NTFSNativeNewFile *);
 enum NTFSNativeCreate NTFSLogImagePlanLink(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
                                            const struct NTFSNativeNewFile *, unsigned *, struct NTFSNativeIndexEdit *,
