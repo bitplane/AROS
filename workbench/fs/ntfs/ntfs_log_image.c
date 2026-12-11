@@ -4769,7 +4769,7 @@ static int ReservedClusters(const struct NTFSNativeBitmaps *reserved, uint64_t r
     unsigned i;
 
     for (i = 0; reserved && i < reserved->count; ++i) {
-        const struct NTFSNativeBitmap *map = &reserved->maps[i];
+        const struct NTFSNativeBitmap *map = NTFSNativeBitmapAt(reserved, i);
         uint64_t first = map->vcn * window + map->bit;
 
         if (map->allocate && map->reference == reference && map->type == ATTRIBUTE_DATA &&
@@ -4811,7 +4811,7 @@ static int ChooseAllocation(const struct NTFSLogImage *image, const struct DataS
                 page[bit / 8] |= 1u << (bit % 8);
         }
         for (j = 0; reserved && j < reserved->count; ++j) {
-            const struct NTFSNativeBitmap *map = &reserved->maps[j];
+            const struct NTFSNativeBitmap *map = NTFSNativeBitmapAt(reserved, j);
             unsigned bit, end;
 
             if (!map->allocate || map->type != ATTRIBUTE_DATA || map->reference != reference ||
@@ -4996,6 +4996,35 @@ int NTFSLogImageCheckAllocationReplay(const struct NTFSLogImage *updated, uint64
     return ok;
 }
 
+static int AppendNativeBitmap(struct NTFSNativeBitmaps *changes, const struct NTFSNativeBitmap *map)
+{
+    unsigned index = changes->count;
+
+    if (index == NTFS_NATIVE_BITMAPS)
+        return 0;
+    if (index < NTFS_NATIVE_BITMAPS_LOCAL) {
+        changes->maps[index] = *map;
+    } else {
+        index -= NTFS_NATIVE_BITMAPS_LOCAL;
+        if (index == changes->extra_capacity) {
+            const unsigned limit = NTFS_NATIVE_BITMAPS - NTFS_NATIVE_BITMAPS_LOCAL;
+            unsigned capacity = changes->extra_capacity ? 2 * changes->extra_capacity : NTFS_NATIVE_BITMAPS_LOCAL;
+            struct NTFSNativeBitmap *extra;
+
+            if (capacity > limit)
+                capacity = limit;
+            extra = realloc(changes->extra, capacity * sizeof(*extra));
+            if (!extra)
+                return 0;
+            changes->extra = extra;
+            changes->extra_capacity = capacity;
+        }
+        changes->extra[index] = *map;
+    }
+    ++changes->count;
+    return 1;
+}
+
 static int ChangeAllocationTail(const struct NTFSLogImage *image, const struct DataStream *bitmap,
                                  uint64_t reference, const struct NTFSNativeAllocation *plan, uint64_t keep,
                                  int allocate, struct NTFSNativeBitmaps *changes)
@@ -5005,16 +5034,15 @@ static int ChangeAllocationTail(const struct NTFSLogImage *image, const struct D
 
     for (i = 0; i < plan->count; ++i) {
         const struct NTFSNativeDataRun *run = &runs[i];
+        struct NTFSNativeBitmap map;
 
         if (keep >= run->clusters) {
             keep -= run->clusters;
             continue;
         }
-        if (changes->count == NTFS_NATIVE_BITMAPS ||
-            !VolumeBitmapRange(image, bitmap, reference, run->lcn + keep, run->clusters - keep,
-                               allocate, &changes->maps[changes->count]))
+        if (!VolumeBitmapRange(image, bitmap, reference, run->lcn + keep, run->clusters - keep, allocate, &map) ||
+            !AppendNativeBitmap(changes, &map))
             return 0;
-        ++changes->count;
         keep = 0;
     }
     return !keep;
@@ -5381,13 +5409,13 @@ static enum NTFSNativeResize RetireDataExtents(const struct NTFSLogImage *image,
     }
     for (i = 0; i < count; ++i) {
         const struct NTFSNativeResizeExtent *extent = indexes->data_extents[i];
+        struct NTFSNativeBitmap map;
 
         if (NTFSGet16(extent->after + 22) & NTFS_RECORD_IN_USE)
             continue;
-        if (changes->count == NTFS_NATIVE_BITMAPS ||
-            !DescribeRecordBitmap(image, extent->reference & NTFS_REFERENCE_RECORD, &changes->maps[changes->count]))
+        if (!DescribeRecordBitmap(image, extent->reference & NTFS_REFERENCE_RECORD, &map) ||
+            !AppendNativeBitmap(changes, &map))
             goto done;
-        ++changes->count;
     }
     result = NTFS_NATIVE_RESIZE_COMPLETE;
 done:
@@ -5607,10 +5635,15 @@ static enum NTFSNativeResize AddDataExtent(const struct NTFSLogImage *image, con
         NTFSPut16(file + 40, instance + 1);
         NTFSPut32(file + 24, used + list_bytes);
     }
-    if (changes->count == NTFS_NATIVE_BITMAPS ||
-        !DescribeRecordBitmap(image, number, &changes->maps[changes->count]))
-        goto done;
-    changes->maps[changes->count++].allocate = 1;
+    {
+        struct NTFSNativeBitmap map;
+
+        if (!DescribeRecordBitmap(image, number, &map))
+            goto done;
+        map.allocate = 1;
+        if (!AppendNativeBitmap(changes, &map))
+            goto done;
+    }
     result = StoreResizedList(image, file, list_at, list_bytes, value, size + entry_bytes, plan, &old_list,
                               bitmap, bitmap_ref, changes, indexes, logged_after);
 done:
@@ -7653,9 +7686,12 @@ static int IndexAllocationDisjoint(const struct NTFSNativeAllocation *plan, cons
         const struct NTFSNativeDataRun *run = &plan->runs[i];
         uint64_t first = run->lcn * NTFS_NATIVE_INDEX_BYTES, limit = first + run->clusters * NTFS_NATIVE_INDEX_BYTES;
 
-        for (j = 0; j < bitmaps->count; ++j)
-            if (first <= bitmaps->maps[j].at && bitmaps->maps[j].at < limit)
+        for (j = 0; j < bitmaps->count; ++j) {
+            uint64_t at = NTFSNativeBitmapAt(bitmaps, j)->at;
+
+            if (first <= at && at < limit)
                 return 0;
+        }
     }
     return 1;
 }

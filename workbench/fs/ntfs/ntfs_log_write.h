@@ -58,18 +58,23 @@ struct NTFSNativeBitmap {
 
 #define NTFS_NATIVE_INLINE_BITMAPS 6u
 #define NTFS_NATIVE_BITMAPS_PER_PAGE 12u
-#define NTFS_NATIVE_BITMAP_PAGES 4u
-#define NTFS_NATIVE_BITMAPS (NTFS_NATIVE_BITMAPS_PER_PAGE * NTFS_NATIVE_BITMAP_PAGES)
-/* Reserve one operation for the MFT bitmap when deleting a file. */
-#define NTFS_NATIVE_DATA_RUNS (NTFS_NATIVE_BITMAPS - 1u)
-/* A resize keeps the complete mapping across the base and continuation
- * records, including runs untouched by this transaction. */
+/* A resize can keep the complete mapping across multiple FILE records. */
 #define NTFS_NATIVE_FILE_RUNS NTFS_NATIVE_FILE_BYTES
+#define NTFS_NATIVE_BITMAP_PAGES 96u
+#define NTFS_NATIVE_BITMAPS (NTFS_NATIVE_BITMAPS_PER_PAGE * NTFS_NATIVE_BITMAP_PAGES)
+#define NTFS_NATIVE_BITMAPS_LOCAL (4u * NTFS_NATIVE_BITMAPS_PER_PAGE)
+/* Preserve the inline allocation plan for the simpler metadata edits. */
+#define NTFS_NATIVE_DATA_RUNS (NTFS_NATIVE_BITMAPS_LOCAL - 1u)
 
 struct NTFSNativeBitmaps {
-    struct NTFSNativeBitmap maps[NTFS_NATIVE_BITMAPS];
-    unsigned count;
+    struct NTFSNativeBitmap maps[NTFS_NATIVE_BITMAPS_LOCAL], *extra;
+    unsigned count, extra_capacity;
 };
+
+static inline const struct NTFSNativeBitmap *NTFSNativeBitmapAt(const struct NTFSNativeBitmaps *bitmaps, unsigned i)
+{
+    return i < NTFS_NATIVE_BITMAPS_LOCAL ? &bitmaps->maps[i] : &bitmaps->extra[i - NTFS_NATIVE_BITMAPS_LOCAL];
+}
 
 struct NTFSNativeDataRun {
     uint64_t lcn, clusters;
