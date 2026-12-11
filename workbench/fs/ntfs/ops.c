@@ -574,7 +574,7 @@ LONG OpSetDate(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, struct D
         if (err)
             return err;
     }
-    if (!lock || !lock->entry || !lock->entry->entry || (lock->gl->attr & ATTR_DIRECTORY))
+    if (!lock || !lock->entry || !lock->entry->entry)
         err = ERROR_OBJECT_WRONG_TYPE;
     else
         err = SetMFTDate(lock, ds, &changed);

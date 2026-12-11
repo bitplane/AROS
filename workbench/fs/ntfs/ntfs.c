@@ -1533,6 +1533,8 @@ LONG SetMFTDate(struct ExtFileLock *lock, const struct DateStamp *date, BOOL *ch
             RefreshTimestampLocks(mft, updated, sizeof(updated), FALSE);
         return err;
     }
+    if (lock->gl->attr & ATTR_DIRECTORY)
+        return ERROR_OBJECT_WRONG_TYPE;
     sector = JournalMFTRecordSector(volume, mft->mftrec_no);
     home = volume->journal_home[JOURNAL_MFT];
     if (volume->journal_units == NTFS_JOURNAL_UNITS) {

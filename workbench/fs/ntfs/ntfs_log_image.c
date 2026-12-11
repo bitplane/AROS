@@ -6709,8 +6709,7 @@ int NTFSLogImagePlanDate(const struct NTFSLogImage *image, struct NTFSNativeFile
     uint64_t reference = id | (uint64_t)NTFSGet16(before + 16) << 48;
 
     if (!mtime || !ReadNativeSizeNames(NULL, before, &names, NULL, 0) ||
-        !NativeFileRecord(image, before, id, NULL, names.count) ||
-        (NTFSGet16(before + 22) & NTFS_RECORD_DIRECTORY) || time > INT64_MAX)
+        !NativeFileRecord(image, before, id, NULL, names.count) || time > INT64_MAX)
         return 0;
     *changed = NTFSGet64(mtime) != time;
     if (!*changed)
