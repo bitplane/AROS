@@ -10203,7 +10203,7 @@ int NTFSLogImageLinkTarget(const uint8_t *before, const uint8_t *after, struct N
     return 1;
 }
 
-static int BuildLinkRecord(struct NTFSNativeFileEdit *edit, const struct NTFSNativeNewFile *link,
+static enum NTFSNativeCreate BuildLinkRecord(struct NTFSNativeFileEdit *edit, const struct NTFSNativeNewFile *link,
                             uint8_t *entry)
 {
     const uint8_t *before = edit->before[0], *info = NULL, *name = NULL;
@@ -10217,7 +10217,7 @@ static int BuildLinkRecord(struct NTFSNativeFileEdit *edit, const struct NTFSNat
     struct NTFSLogPatch patch;
 
     if (instance == UINT16_MAX || !ReadNativeFileNames(before, &names) || !FileBounds(before, &first, &used))
-        return 0;
+        return NTFS_NATIVE_CREATE_UNSUPPORTED;
     for (i = 0; i < names.count; ++i) {
         if (names.values[i][65] != 2) {
             name = names.values[i];
@@ -10230,23 +10230,23 @@ static int BuildLinkRecord(struct NTFSNativeFileEdit *edit, const struct NTFSNat
         unsigned type = NTFSGet32(a), value_bytes;
 
         if (type == ATTRIBUTE_LIST || NTFSGet16(a + 14) == instance)
-            return 0;
+            return NTFS_NATIVE_CREATE_UNSUPPORTED;
         if (type == 0x10) {
             if (info || !(info = ResidentValue(a, bytes, &value_bytes)) || value_bytes < 36)
-                return 0;
+                return NTFS_NATIVE_CREATE_UNSUPPORTED;
         } else if (type == ATTRIBUTE_DATA && !a[9]) {
             if (have_data || NTFSGet16(a + 12))
-                return 0;
+                return NTFS_NATIVE_CREATE_UNSUPPORTED;
             if (a[8]) {
                 if (bytes < 64 || NTFSGet64(a + 16))
-                    return 0;
+                    return NTFS_NATIVE_CREATE_UNSUPPORTED;
                 allocated = NTFSGet64(a + 40);
                 size = NTFSGet64(a + 48);
                 if (size > allocated)
-                    return 0;
+                    return NTFS_NATIVE_CREATE_UNSUPPORTED;
             } else {
                 if (!ResidentValue(a, bytes, &value_bytes))
-                    return 0;
+                    return NTFS_NATIVE_CREATE_UNSUPPORTED;
                 size = value_bytes;
                 allocated = (value_bytes + 7u) & ~7u;
             }
@@ -10256,8 +10256,10 @@ static int BuildLinkRecord(struct NTFSNativeFileEdit *edit, const struct NTFSNat
             insert = pos + bytes;
     }
     if (!info || !name || !have_data || used - pos < 4 || NTFSGet32(before + pos) != UINT32_MAX)
-        return 0;
+        return NTFS_NATIVE_CREATE_UNSUPPORTED;
     value = AppendCreateAttribute(&next, ATTRIBUTE_NAME, instance, key_bytes, 0);
+    if ((unsigned)(next - attr) > FILE_RECORD_BYTES - used)
+        return NTFS_NATIVE_CREATE_NO_SPACE;
     memcpy(value, name, FILE_NAME_BYTES);
     NTFSPut64(value, link->name.parent);
     memcpy(value + 8, info, 32);
@@ -10275,12 +10277,12 @@ static int BuildLinkRecord(struct NTFSNativeFileEdit *edit, const struct NTFSNat
         .data = attr, .bytes = next - attr };
     if (!NTFSLogPatchFile(file, FILE_RECORD_BYTES, &patch) ||
         !NTFSOrderFileNames(file, edit->after[2], FILE_RECORD_BYTES))
-        return 0;
+        return NTFS_NATIVE_CREATE_UNSUPPORTED;
     NTFSPut16(file + 18, count + 1);
     NTFSPut16(entry + 8, (16u + key_bytes + 7u) & ~7u);
     NTFSPut16(entry + 10, key_bytes);
     memcpy(entry + 16, value, key_bytes);
-    return 1;
+    return NTFS_NATIVE_CREATE_COMPLETE;
 }
 
 enum NTFSNativeCreate NTFSLogImagePlanLink(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
@@ -10300,8 +10302,12 @@ enum NTFSNativeCreate NTFSLogImagePlanLink(const struct NTFSLogImage *image, str
         !ValidRenameName(link->name.text, link->name.units) ||
         !NativeFileRecord(image, edit->before[0], id, NULL, NTFSGet16(edit->before[0] + 18)) ||
         !DirectoryRecordMatches(edit->before[1], link->name.parent, &first, &used) ||
-        (leaf && leaf->reference != link->name.parent) || !BuildLinkRecord(edit, link, entry))
+        (leaf && leaf->reference != link->name.parent))
         return result;
+    result = BuildLinkRecord(edit, link, entry);
+    if (result != NTFS_NATIVE_CREATE_COMPLETE)
+        return result;
+    result = NTFS_NATIVE_CREATE_UNSUPPORTED;
     NTFSPut64(entry, id | (uint64_t)sequence << 48);
     if (!DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
         (!leaf && !DescribeLogFileRecord(image, &edit->changes[1], edit->before[1], parent_id)))
