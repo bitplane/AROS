@@ -786,7 +786,10 @@ static LONG UpdateNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
         return ERROR_DEVICE_NOT_MOUNTED;
     size = offset + bytes;
     resize = resize || size > mft->size;
-    if (resize) {
+    if (resize && !data && size > mft->size && NTFSLogImageCanFillSparse(mft->buf)) {
+        ok = NTFSCommitNativeSparseGrowth(&io, mft->mftrec_no, mft->indexed_sequence, size, committed) ==
+            NTFS_NATIVE_RESIZE_COMPLETE;
+    } else if (resize) {
         enum NTFSNativeResize result = NTFSCommitNativeResize(&io, mft->mftrec_no, mft->indexed_sequence,
                                                                size, offset, data, committed, &cluster_delta);
 

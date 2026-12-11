@@ -1862,8 +1862,10 @@ enum NTFSNativeResize NTFSCommitDOSMetadata(const struct NTFSNativeIO *io, uint6
     return result;
 }
 
+enum IndexedEdit { INDEXED_DATE, INDEXED_PROTECTION, INDEXED_SPARSE_GROWTH };
+
 static enum NTFSNativeResize CommitIndexedMetadata(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
-                                                     uint64_t value, int set_protection, uint8_t *committed, int *changed)
+                                                     uint64_t value, enum IndexedEdit edit, uint8_t *committed, int *changed)
 {
     struct NTFSLogImage *image = NTFSOpenNativeLogImage(io);
     struct NativeResizeWork *work = NULL;
@@ -1876,14 +1878,17 @@ static enum NTFSNativeResize CommitIndexedMetadata(const struct NTFSNativeIO *io
     work = calloc(1, sizeof(*work));
     if (!work || !(count = NTFSLogImageLoadResizeIndexes(image, &work->edit, id, sequence, &work->indexes)))
         goto done;
-    if (set_protection)
+    if (edit == INDEXED_PROTECTION)
         result = NTFSLogImagePlanProtection(image, &work->edit, id, value, &work->indexes, changed);
-    else if (NTFSLogImagePlanDate(image, &work->edit, id, value, &work->indexes, changed))
+    else if (edit == INDEXED_SPARSE_GROWTH) {
+        if (NTFSLogImagePlanSparseGrowth(image, &work->edit, id, value, &work->indexes, changed))
+            result = NTFS_NATIVE_RESIZE_COMPLETE;
+    } else if (NTFSLogImagePlanDate(image, &work->edit, id, value, &work->indexes, changed))
         result = NTFS_NATIVE_RESIZE_COMPLETE;
     if (result != NTFS_NATIVE_RESIZE_COMPLETE)
         goto done;
     if (!*changed) {
-        if (set_protection)
+        if (edit == INDEXED_PROTECTION)
             memcpy(committed, work->edit.before[0], NTFS_NATIVE_FILE_BYTES);
         goto done;
     }
@@ -1906,13 +1911,21 @@ done:
 int NTFSCommitNativeDate(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
                          uint64_t time, uint8_t *committed, int *changed)
 {
-    return CommitIndexedMetadata(io, id, sequence, time, 0, committed, changed) == NTFS_NATIVE_RESIZE_COMPLETE;
+    return CommitIndexedMetadata(io, id, sequence, time, INDEXED_DATE, committed, changed) == NTFS_NATIVE_RESIZE_COMPLETE;
 }
 
 enum NTFSNativeResize NTFSCommitNativeProtection(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
                                                  uint32_t protection, uint8_t *committed, int *changed)
 {
-    return CommitIndexedMetadata(io, id, sequence, protection, 1, committed, changed);
+    return CommitIndexedMetadata(io, id, sequence, protection, INDEXED_PROTECTION, committed, changed);
+}
+
+enum NTFSNativeResize NTFSCommitNativeSparseGrowth(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+                                                   uint64_t size, uint8_t *committed)
+{
+    int changed = 0;
+
+    return CommitIndexedMetadata(io, id, sequence, size, INDEXED_SPARSE_GROWTH, committed, &changed);
 }
 
 enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
@@ -2933,7 +2946,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
     struct NTFSNativeResizeIndexes *indexes = calloc(1, sizeof(*indexes));
     struct NTFSLogUpdate update;
     struct NTFSResidentWrite change;
-    uint64_t time;
+    uint64_t time, size;
     uint32_t protection;
     unsigned page, files = 1;
 
@@ -3036,6 +3049,11 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
 
         if (NTFSLogImagePlanCompressedWrite(image, edit, id, NULL, work->scratch, &plan, &work->bitmaps, indexes, NULL) !=
             NTFS_NATIVE_RESIZE_COMPLETE)
+            goto done;
+    } else if (NTFSLogImageSparseGrowth(edit->before[0], work->scratch, &size)) {
+        int changed;
+
+        if (!NTFSLogImagePlanSparseGrowth(image, edit, id, size, indexes, &changed) || !changed)
             goto done;
     } else if (NTFSLogImageSparseFillEdit(edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan = {0};

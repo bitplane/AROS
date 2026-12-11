@@ -6323,6 +6323,74 @@ done:
     return result;
 }
 
+int NTFSLogImageSparseGrowth(const uint8_t *before, const uint8_t *after, uint64_t *size)
+{
+    struct DataList old_source = {0}, new_source = {0};
+    unsigned bytes;
+    const uint8_t *old = FindSparseResizeData(before, &bytes, &old_source);
+    const uint8_t *next = FindSparseResizeData(after, &bytes, &new_source);
+
+    if (!old || !next || old_source.attr || new_source.attr ||
+        NTFSGet64(next + 48) <= NTFSGet64(old + 48) || memcmp(old + 56, next + 56, 16))
+        return 0;
+    *size = NTFSGet64(next + 48);
+    return 1;
+}
+
+int NTFSLogImagePlanSparseGrowth(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit, uint64_t id,
+                                 uint64_t size, struct NTFSNativeResizeIndexes *indexes, int *changed)
+{
+    const unsigned cluster = image->geometry.cluster_bytes;
+    const uint8_t *record = edit->before[0], *attr;
+    uint8_t *file = edit->after[0];
+    struct NativeSizeNames names = {0};
+    struct DataList source = {0};
+    struct DataStream *map;
+    uint64_t clusters, total, allocated, reference;
+    unsigned offset, bytes, unit;
+    int ok = 0;
+
+    attr = FindSparseResizeData(record, &bytes, &source);
+    if (!attr || source.attr || indexes->name_extent || indexes->data_extent_count ||
+        size > image->geometry.clusters * cluster || size <= NTFSGet64(attr + 48) ||
+        !ReadNativeSizeNames(image, record, &names, NULL, 0) ||
+        !NativeFileRecord(image, record, id, NULL, names.count) ||
+        !PrepareResizeDirectories(image, &names, id, indexes, 1))
+        return 0;
+    unit = NTFSGet16(attr + 34);
+    if (unit && unit != 4)
+        return 0;
+    clusters = NTFSGet64(attr + 40) / cluster;
+    total = (size + cluster - 1) / cluster;
+    total = (total + (1u << unit) - 1) & ~((uint64_t)(1u << unit) - 1);
+    if (total > image->geometry.clusters || clusters % (1u << unit))
+        return 0;
+    map = malloc(sizeof(*map));
+    if (!map)
+        return 0;
+    if (total < clusters)
+        total = clusters;
+    allocated = NTFSGet64(attr + 64);
+    offset = attr - record;
+    memcpy(file, record, FILE_RECORD_BYTES);
+    reference = id | (uint64_t)NTFSGet16(record + 16) << 48;
+    if (DecodeSparseData(attr, bytes, image, map) && AppendDataRun(map, 0, total - clusters) &&
+        StoreSparseFill(file, offset, bytes, map, allocated) &&
+        DescribeLogFileRecord(image, &indexes->changes[0], record, id) &&
+        UpdateNativeNameSizes(edit, indexes, &names, reference, offset, allocated, size)) {
+        /* A larger EOF exposes zeros through valid_size, which stays
+         * unchanged. No new clusters or volume bitmap writes are needed. */
+        NTFSPut64(file + offset + 24, total - 1);
+        NTFSPut64(file + offset + 40, total * cluster);
+        NTFSPut64(file + offset + 48, size);
+        indexes->changes[0].after_record = file;
+        *changed = 1;
+        ok = 1;
+    }
+    free(map);
+    return ok;
+}
+
 struct NativeCompressedStream {
     const uint8_t *attribute;
     unsigned bytes;
