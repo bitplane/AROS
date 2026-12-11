@@ -10179,6 +10179,10 @@ unsigned NTFSLogImagePlanListedDelete(const struct NTFSLogImage *image, struct N
     unsigned bytes, count = 0, i, pos, used, len;
 
     data = FindAllocationData(record, &bytes, &source, 0);
+    if (!data) {
+        source = (struct DataList){ .saved_resize = indexes, .sparse = 1 };
+        data = FindAllocationData(record, &bytes, &source, ATTRIBUTE_SPARSE_DATA);
+    }
     if (!data || !data[8] || !source.attr || !FileRecordNumberMatches(record, id) || NTFSGet16(record + 18) != 1 ||
         indexes->leaf_count > 1 || (!!leaf == !!root) ||
         !ReadNativeSizeNames(image, record, &names, indexes, 0) || names.count != 1)
@@ -10208,6 +10212,16 @@ unsigned NTFSLogImagePlanListedDelete(const struct NTFSLogImage *image, struct N
         goto done;
     if (source.attr[8] && !DescribeAllocatedStream(image, source.attr, source.attr_bytes, &list_plan))
         goto done;
+    if (source.sparse) {
+        /* A sparse run occupies logical space without owning any clusters. */
+        for (i = 0, pos = 0; i < plan.count; ++i) {
+            if (plan.extended_runs[i].lcn)
+                plan.extended_runs[pos++] = plan.extended_runs[i];
+            else
+                plan.clusters -= plan.extended_runs[i].clusters;
+        }
+        plan.count = pos;
+    }
     bitmaps->count = 0;
     if (!LoadVolumeBitmap(image, stream, &bitmap_ref) || !CheckAllocationRuns(image, stream, &plan) ||
         !CheckAllocationRuns(image, stream, &list_plan) || !AllocationsDisjoint(&plan, &list_plan) ||
