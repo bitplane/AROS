@@ -62,9 +62,9 @@ struct NTFSNativeBitmap {
 #define NTFS_NATIVE_BITMAPS (NTFS_NATIVE_BITMAPS_PER_PAGE * NTFS_NATIVE_BITMAP_PAGES)
 /* Reserve one operation for the MFT bitmap when deleting a file. */
 #define NTFS_NATIVE_DATA_RUNS (NTFS_NATIVE_BITMAPS - 1u)
-/* A mapping pair takes at least three bytes. A resize can keep many
- * more runs than its transaction changes in the allocation bitmap. */
-#define NTFS_NATIVE_FILE_RUNS (NTFS_NATIVE_FILE_BYTES / 3u)
+/* A resize keeps the complete mapping across the base and continuation
+ * records, including runs untouched by this transaction. */
+#define NTFS_NATIVE_FILE_RUNS NTFS_NATIVE_FILE_BYTES
 
 struct NTFSNativeBitmaps {
     struct NTFSNativeBitmap maps[NTFS_NATIVE_BITMAPS];
