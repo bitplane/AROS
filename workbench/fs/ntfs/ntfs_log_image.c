@@ -21,6 +21,7 @@
 #define VOLUME_FILE_RECORD 3u
 #define ROOT_FILE_RECORD 5u
 #define BITMAP_FILE_RECORD 6u
+#define BOOT_FILE_RECORD 7u
 #define UPCASE_FILE_RECORD 10u
 #define FILE_NAME_BYTES 66u
 #define FILE_NAME_FLAGS_OFFSET 56u
@@ -63,6 +64,7 @@ struct DataRun {
 
 struct DataStream {
     uint64_t size;
+    uint64_t boot_clusters; /* Used only by the validated volume bitmap. */
     unsigned count;
     struct DataRun runs[MAX_RUNS];
 };
@@ -92,8 +94,8 @@ static uint64_t RunInteger(const uint8_t *p, unsigned bytes)
     return value;
 }
 
-static int DecodeRunsWithFlags(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
-                               struct DataStream *stream, uint16_t flags, int sparse)
+static int DecodeMappingPairs(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
+                              struct DataStream *stream, uint16_t flags, int sparse, int boot)
 {
     uint64_t lcn = 0, first = NTFSGet64(attribute + 16), vcn = first;
     uint32_t offset = NTFSGet16(attribute + 32);
@@ -135,13 +137,19 @@ static int DecodeRunsWithFlags(const uint8_t *attribute, uint32_t bytes, const s
                 return 0;
             lcn += delta;
         }
-        if (!lcn || count > image->geometry.clusters - lcn)
+        if ((!lcn && (!boot || vcn)) || count > image->geometry.clusters - lcn)
             return 0;
         stream->runs[stream->count++] = (struct DataRun){ lcn, count };
         vcn += count;
         p += lcn_bytes;
     }
     return p < end && vcn > first && NTFSGet64(attribute + 24) == vcn - 1;
+}
+
+static int DecodeRunsWithFlags(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
+                               struct DataStream *stream, uint16_t flags, int sparse)
+{
+    return DecodeMappingPairs(attribute, bytes, image, stream, flags, sparse, 0);
 }
 
 static int DecodeRuns(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
@@ -4523,7 +4531,7 @@ static int AllocationRange(const struct NTFSLogImage *image, const struct DataSt
 {
     const uint64_t cluster = image->geometry.cluster_bytes;
 
-    return lcn && lcn < image->geometry.clusters && count && count <= cluster * 8 &&
+    return lcn && lcn >= bitmap->boot_clusters && lcn < image->geometry.clusters && count && count <= cluster * 8 &&
         count <= image->geometry.clusters - lcn &&
         lcn % (cluster * 8) + count <= cluster * 8 &&
         NTFSLogImageRange(image, lcn * cluster, count * cluster) &&
@@ -4558,16 +4566,161 @@ static int CheckAllocationRuns(const struct NTFSLogImage *image, const struct Da
     return CheckNativeMapping(image, bitmap, plan, 0);
 }
 
+struct VolumeBitmapPage {
+    uint64_t at;
+    uint8_t data[LOG_INDEX_BYTES];
+};
+
+static int MetadataAllocated(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                             uint64_t lcn, uint64_t count, struct VolumeBitmapPage *page)
+{
+    const unsigned page_bytes = sizeof(page->data);
+    uint64_t end;
+
+    if (!count || lcn >= image->geometry.clusters || count > image->geometry.clusters - lcn)
+        return 0;
+    end = lcn + count;
+    while (lcn < end) {
+        uint64_t at = lcn / (page_bytes * 8) * page_bytes;
+        unsigned bit = lcn - at * 8, stop = page_bytes * 8;
+
+        if (at != page->at) {
+            uint64_t available = bitmap->size - at;
+            unsigned bytes = available < page_bytes ? available : page_bytes;
+
+            if (!ReadStream(image, bitmap, at, page->data, bytes))
+                return 0;
+            page->at = at;
+        }
+        if (end - at * 8 < stop)
+            stop = end - at * 8;
+        while (bit < stop) {
+            unsigned span = 8 - bit % 8;
+            unsigned mask;
+
+            if (span > stop - bit)
+                span = stop - bit;
+            mask = ((1u << span) - 1) << (bit % 8);
+            if ((page->data[bit / 8] & mask) != mask)
+                return 0;
+            bit += span;
+        }
+        lcn = at * 8 + stop;
+    }
+    return 1;
+}
+
+static int CheckMetadataRuns(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                             const struct DataStream *stream, struct VolumeBitmapPage *page)
+{
+    uint64_t cluster = image->geometry.cluster_bytes;
+    unsigned i;
+
+    for (i = 0; i < stream->count; ++i) {
+        const struct DataRun *run = &stream->runs[i];
+
+        if (OverlapsStream(image, bitmap, run->lcn * cluster, run->clusters * cluster) ||
+            !MetadataAllocated(image, bitmap, run->lcn, run->clusters, page))
+            return 0;
+    }
+    return 1;
+}
+
+static int ValidateVolumeBitmap(const struct NTFSLogImage *image, struct DataStream *bitmap)
+{
+    /* Native operations do not change these mappings. Directory indexes
+     * and the MFT record bitmap can be mid-transaction during replay. */
+    static const uint8_t files[] = { 1, 4, BOOT_FILE_RECORD, 9, UPCASE_FILE_RECORD };
+    struct VolumeBitmapPage page;
+    struct DataStream *stream = malloc(sizeof(*stream));
+    uint8_t record[FILE_RECORD_BYTES];
+    unsigned i, pos, used, bytes;
+    int ok = 0;
+
+    page.at = UINT64_MAX;
+    if (!stream || !CheckMetadataRuns(image, bitmap, &image->mft, &page) ||
+        !CheckMetadataRuns(image, bitmap, &image->log, &page))
+        goto done;
+    for (i = 0; i < sizeof(files); ++i) {
+        int boot = files[i] == BOOT_FILE_RECORD, have_data = 0;
+
+        if (!ReadSystemRecord(image, files[i], record, &pos, &used) ||
+            !FileRecordNumberMatches(record, files[i]))
+            goto done;
+        for (; (bytes = AttributeSize(record + pos, used - pos)) != 0; pos += bytes) {
+            const uint8_t *attr = record + pos;
+
+            if (!attr[8])
+                continue;
+            if (!DecodeMappingPairs(attr, bytes, image, stream, 0, 0, boot) ||
+                !CheckMetadataRuns(image, bitmap, stream, &page))
+                goto done;
+            if (NTFSGet32(attr) == ATTRIBUTE_DATA && !attr[9]) {
+                if (have_data || (boot && (stream->count != 1 || stream->runs[0].lcn)) ||
+                    (files[i] == 1 && stream->runs[0].lcn != image->mirror))
+                    goto done;
+                have_data = 1;
+                if (boot)
+                    bitmap->boot_clusters = stream->runs[0].clusters;
+            }
+        }
+        if (used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX ||
+            ((boot || files[i] == 1) && !have_data))
+            goto done;
+    }
+    for (i = 0; i < bitmap->count; ++i) {
+        const struct DataRun *run = &bitmap->runs[i];
+        unsigned j;
+
+        for (j = 0; j < i; ++j) {
+            const struct DataRun *prior = &bitmap->runs[j];
+
+            if (run->lcn < prior->lcn + prior->clusters && prior->lcn < run->lcn + run->clusters)
+                goto done;
+        }
+        if (!MetadataAllocated(image, bitmap, run->lcn, run->clusters, &page))
+            goto done;
+    }
+    ok = 1;
+done:
+    free(stream);
+    return ok;
+}
+
 static int LoadVolumeBitmap(const struct NTFSLogImage *image, struct DataStream *bitmap, uint64_t *reference)
 {
-    uint8_t raw[FILE_RECORD_BYTES];
+    static const uint8_t bitmap_name[] = { '$', 0, 'B', 0, 'i', 0, 't', 0, 'm', 0, 'a', 0, 'p', 0 };
+    uint8_t record[FILE_RECORD_BYTES];
+    const uint8_t *name;
+    unsigned pos, used, bytes;
     uint32_t cluster = image->geometry.cluster_bytes;
+    uint64_t needed = (image->geometry.clusters + 7) / 8;
+    int have_data = 0;
 
-    if (!ReadStream(image, &image->mft, BITMAP_FILE_RECORD * FILE_RECORD_BYTES, raw, sizeof(raw)) ||
-        !FindData(raw, image, bitmap) || (image->geometry.clusters + 7) / 8 > bitmap->size)
+    if (!ReadSystemRecord(image, BITMAP_FILE_RECORD, record, &pos, &used) ||
+        NTFSGet16(record + 22) != NTFS_RECORD_IN_USE || !NTFSGet16(record + 16) ||
+        !FileRecordNumberMatches(record, BITMAP_FILE_RECORD) ||
+        !(name = SingleFileName(record, &bytes, NULL)) ||
+        (NTFSGet64(name) & NTFS_REFERENCE_RECORD) != ROOT_FILE_RECORD ||
+        bytes != FILE_NAME_BYTES + sizeof(bitmap_name) ||
+        memcmp(name + FILE_NAME_BYTES, bitmap_name, sizeof(bitmap_name)))
         return 0;
-    *reference = BITMAP_FILE_RECORD | (uint64_t)NTFSGet16(raw + 16) << 48;
+    for (; (bytes = AttributeSize(record + pos, used - pos)) != 0; pos += bytes) {
+        const uint8_t *attr = record + pos;
+
+        if (NTFSGet32(attr) != ATTRIBUTE_DATA)
+            continue;
+        if (have_data || attr[9] || !attr[8] || !DecodeStream(attr, bytes, image, bitmap))
+            return 0;
+        have_data = 1;
+    }
+    if (!have_data || bitmap->size < needed)
+        return 0;
     bitmap->size = (bitmap->size + cluster - 1) & ~(uint64_t)(cluster - 1);
+    bitmap->boot_clusters = 0;
+    if (!ValidateVolumeBitmap(image, bitmap))
+        return 0;
+    *reference = BITMAP_FILE_RECORD | (uint64_t)NTFSGet16(record + 16) << 48;
     return 1;
 }
 
