@@ -272,10 +272,10 @@ struct NTFSNativeResizeIndexes {
     struct NTFSNativeIndexEdit *leaves[NTFS_NATIVE_NAME_EDITS];
     struct NTFSResidentWrite changes[NTFS_NATIVE_RESIZE_PAGES];
     struct NTFSNativeDataRun *allocation_runs;
-    struct NTFSNativeResizeExtent *extent, *name_extent;
+    struct NTFSNativeResizeExtent *data_extents[NTFS_NATIVE_NAME_EDITS], *name_extent;
     struct NTFSNativeListReplacement *replacement_list;
     int64_t list_cluster_delta;
-    unsigned leaf_count;
+    unsigned data_extent_count, leaf_count;
 };
 
 unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,

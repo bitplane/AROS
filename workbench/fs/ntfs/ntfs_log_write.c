@@ -1798,7 +1798,8 @@ static void FreeResizeIndexes(struct NTFSNativeResizeIndexes *indexes)
         free(indexes->leaves[i]);
     free(indexes->allocation_runs);
     free(indexes->replacement_list);
-    free(indexes->extent);
+    for (i = 0; i < indexes->data_extent_count; ++i)
+        free(indexes->data_extents[i]);
     free(indexes->name_extent);
 }
 
@@ -1952,7 +1953,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
             allocation.next = &list;
         }
     }
-    count += (indexes->extent != NULL) + (indexes->name_extent != NULL);
+    count += indexes->data_extent_count + (indexes->name_extent != NULL);
     for (i = 0; unchanged && i < count; ++i)
         unchanged = !memcmp(indexes->changes[i].before_record, indexes->changes[i].after_record, NTFS_NATIVE_FILE_BYTES);
     for (i = 0; unchanged && i < indexes->leaf_count; ++i) {
@@ -2926,20 +2927,32 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
                 goto done;
             inactive = !(NTFSGet16(record + 22) & LOG_FILE_IN_USE);
             if (NTFSGet64(record + 32) || inactive) {
-                struct NTFSNativeResizeExtent **owner = !inactive && NTFSLogImageIsNameExtent(record) ?
-                    &indexes->name_extent : &indexes->extent;
+                int name_extent = !inactive && NTFSLogImageIsNameExtent(record);
                 struct NTFSNativeResizeExtent *extension;
+                unsigned i;
 
-                if (!writer->raw_files || *owner || NTFSGet64(record + 32) != (inactive ? 0 : base) ||
-                    !(extension = malloc(sizeof(*extension))))
+                if (!writer->raw_files || NTFSGet64(record + 32) != (inactive ? 0 : base) ||
+                    (name_extent && indexes->name_extent) ||
+                    (indexes->name_extent &&
+                     (indexes->name_extent->reference & UINT64_C(0xffffffffffff)) == parent) ||
+                    (!name_extent && indexes->data_extent_count == NTFS_NATIVE_NAME_EDITS))
                     goto done;
-                *owner = extension;
+                for (i = 0; i < indexes->data_extent_count; ++i)
+                    if ((indexes->data_extents[i]->reference & UINT64_C(0xffffffffffff)) == parent)
+                        goto done;
+                extension = malloc(sizeof(*extension));
+                if (!extension)
+                    goto done;
+                if (name_extent)
+                    indexes->name_extent = extension;
+                else
+                    indexes->data_extents[indexes->data_extent_count++] = extension;
                 memcpy(extension->before, record, NTFS_NATIVE_FILE_BYTES);
                 memcpy(extension->after, update.redo_data, NTFS_NATIVE_FILE_BYTES);
                 if (!NTFSDecodeLoggedFile(extension->after, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files) ||
                     (NTFSGet16(extension->after + 22) & LOG_FILE_IN_USE ?
                      NTFSGet64(extension->after + 32) != base :
-                     inactive || owner == &indexes->name_extent || NTFSGet64(extension->after + 32)))
+                     inactive || name_extent || NTFSGet64(extension->after + 32)))
                     goto done;
                 extension->reference = parent |
                     (uint64_t)NTFSGet16((inactive ? extension->after : record) + 16) << 48;
@@ -2954,7 +2967,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
     }
     if (page == NTFS_NATIVE_RESIZE_PAGES)
         goto done;
-    if (!indexes->extent && !indexes->name_extent && NTFSLogImageDateEdit(edit->before[0], work->scratch, &time)) {
+    if (!indexes->data_extent_count && !indexes->name_extent && NTFSLogImageDateEdit(edit->before[0], work->scratch, &time)) {
         int changed;
 
         if (!NTFSLogImagePlanDate(image, edit, id, time, indexes, &changed) || !changed)
@@ -2965,14 +2978,14 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
         if (NTFSLogImagePlanProtection(image, edit, id, protection, indexes, &changed) !=
             NTFS_NATIVE_RESIZE_COMPLETE || !changed)
             goto done;
-    } else if (!indexes->extent && !indexes->name_extent &&
+    } else if (!indexes->data_extent_count && !indexes->name_extent &&
                NTFSLogImageSparseFillEdit(edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan = {0};
 
         if (NTFSLogImagePlanSparseFill(image, edit, id, 0, 0, work->scratch, &plan, &work->bitmaps, indexes) !=
             NTFS_NATIVE_RESIZE_COMPLETE)
             goto done;
-    } else if (indexes->extent || NTFSLogImageAllocationEdit(image, edit->before[0], work->scratch)) {
+    } else if (indexes->data_extent_count || NTFSLogImageAllocationEdit(image, edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan;
 
         if (NTFSLogImagePlanAllocation(image, edit, id, 0, work->scratch, &plan, &work->bitmaps, indexes) !=
