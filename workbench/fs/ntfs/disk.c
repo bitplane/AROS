@@ -744,6 +744,30 @@ static void AccountNativeClusters(struct FSData *volume, int64_t delta)
     }
 }
 
+static LONG GrowNativeMFT(struct NativeWrite *write, const struct NTFSNativeIO *io)
+{
+    struct FSData *volume = write->volume;
+    int64_t clusters;
+    enum NTFSNativeCreate result = NTFSCommitMFTGrowth(io, &clusters);
+    LONG err;
+
+    if (result != NTFS_NATIVE_CREATE_COMPLETE) {
+        if (result == NTFS_NATIVE_CREATE_NO_SPACE || result == NTFS_NATIVE_CREATE_MFT_FULL ||
+            (result == NTFS_NATIVE_CREATE_UNSUPPORTED && !write->attempted && CheckWriteMedia(volume)))
+            return ERROR_DISK_FULL;
+        return NativeWriteError(write);
+    }
+    err = CheckWriteMedia(volume) ? RefreshMFT(volume, FALSE) : ERROR_DEVICE_NOT_MOUNTED;
+    if (err) {
+        volume->journal_failed = TRUE;
+        volume->overwrite = FALSE;
+        return err;
+    }
+    AccountNativeClusters(volume, clusters);
+    NativeWriteIO(volume, write);
+    return 0;
+}
+
 static LONG UpdateNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data,
                              ULONG bytes, BOOL resize)
 {
@@ -766,7 +790,15 @@ static LONG UpdateNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
         enum NTFSNativeResize result = NTFSCommitNativeResize(&io, mft->mftrec_no, mft->indexed_sequence,
                                                                size, offset, data, committed, &cluster_delta);
 
-        if (result == NTFS_NATIVE_RESIZE_NO_SPACE)
+        if (result == NTFS_NATIVE_RESIZE_MFT_FULL) {
+            LONG err = GrowNativeMFT(&write, &io);
+
+            if (err)
+                return err;
+            result = NTFSCommitNativeResize(&io, mft->mftrec_no, mft->indexed_sequence,
+                                            size, offset, data, committed, &cluster_delta);
+        }
+        if (result == NTFS_NATIVE_RESIZE_NO_SPACE || result == NTFS_NATIVE_RESIZE_MFT_FULL)
             return ERROR_DISK_FULL;
         ok = result == NTFS_NATIVE_RESIZE_COMPLETE;
     } else {
@@ -983,24 +1015,12 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
     file.time = AROS_LE2QUAD(now);
     result = NTFSCommitCreate(&io, &file, ReserveNativeCreateLock, &create, committed, &index_clusters, pivot_ordinal, positions);
     if (result == NTFS_NATIVE_CREATE_MFT_FULL) {
-        int64_t clusters;
+        LONG err = GrowNativeMFT(&write, &io);
 
-        result = NTFSCommitMFTGrowth(&io, &clusters);
-        if (result == NTFS_NATIVE_CREATE_UNSUPPORTED && !write.attempted && CheckWriteMedia(volume))
-            return ERROR_DISK_FULL;
-        if (result == NTFS_NATIVE_CREATE_COMPLETE) {
-            LONG err = CheckWriteMedia(volume) ? RefreshMFT(volume, FALSE) : ERROR_DEVICE_NOT_MOUNTED;
-
-            if (err) {
-                volume->journal_failed = TRUE;
-                volume->overwrite = FALSE;
-                return err;
-            }
-            AccountNativeClusters(volume, clusters);
-            NativeWriteIO(volume, &write);
-            result = NTFSCommitCreate(&io, &file, ReserveNativeCreateLock, &create, committed,
-                                      &index_clusters, pivot_ordinal, positions);
-        }
+        if (err)
+            return err;
+        result = NTFSCommitCreate(&io, &file, ReserveNativeCreateLock, &create, committed,
+                                  &index_clusters, pivot_ordinal, positions);
     }
     if (result == NTFS_NATIVE_CREATE_COMPLETE && CheckWriteMedia(volume) &&
         NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") == NTFS_RECORD_OK) {

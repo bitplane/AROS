@@ -5460,7 +5460,9 @@ static enum NTFSNativeResize AddDataExtent(const struct NTFSLogImage *image, con
         }
         found = FindFreeRecord(image, extension->before, &number);
         if (found != NTFS_NATIVE_CREATE_COMPLETE) {
-            if (found == NTFS_NATIVE_CREATE_NO_SPACE || found == NTFS_NATIVE_CREATE_MFT_FULL)
+            if (found == NTFS_NATIVE_CREATE_MFT_FULL)
+                result = NTFS_NATIVE_RESIZE_MFT_FULL;
+            else if (found == NTFS_NATIVE_CREATE_NO_SPACE)
                 result = NTFS_NATIVE_RESIZE_NO_SPACE;
             goto done;
         }
