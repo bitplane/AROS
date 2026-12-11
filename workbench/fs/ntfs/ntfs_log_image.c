@@ -160,28 +160,37 @@ static int DecodeRuns(const uint8_t *attribute, uint32_t bytes, const struct NTF
 
 struct StreamExtentLayout {
     uint64_t bytes, clusters, next_vcn, initialized;
+    int ends_in_hole;
 };
 
 static int DecodeStreamExtentFlags(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
-                                  struct DataStream *runs, struct StreamExtentLayout *layout, int sparse)
+                                  struct DataStream *runs, struct StreamExtentLayout *layout, uint16_t data_flags)
 {
     uint32_t cluster = image->geometry.cluster_bytes;
     uint64_t vcn = NTFSGet64(attr + 16), end;
 
-    uint16_t flags = sparse ? NTFSGet16(attr + 12) : 0;
+    uint16_t flags = data_flags ? NTFSGet16(attr + 12) : 0;
 
-    /* A sparse continuation can leave the flags clear. The first extent
-     * supplies the layout, including the stored physical allocation. */
-    if ((sparse && flags != ATTRIBUTE_SPARSE_DATA && (!vcn || flags)) ||
-        vcn != layout->next_vcn || !DecodeRunsWithFlags(attr, bytes, image, runs, flags, sparse))
+    /* Sparse and compressed continuations can leave the flags clear.
+     * The first extent supplies the layout and physical allocation. */
+    if ((data_flags && flags != data_flags && (!vcn || flags)) ||
+        vcn != layout->next_vcn || !DecodeRunsWithFlags(attr, bytes, image, runs, flags, data_flags != 0))
         return 0;
+    if (data_flags == ATTRIBUTE_COMPRESSED_DATA) {
+        const uint16_t unit = NTFSGet16(attr + 34);
+
+        if (unit != 4 && (!vcn || unit))
+            return 0;
+    }
     if (!vcn) {
         uint64_t allocated = NTFSGet64(attr + 40);
 
         layout->bytes = NTFSGet64(attr + 48);
         layout->initialized = NTFSGet64(attr + 56);
         if (allocated % cluster || layout->bytes > allocated || layout->initialized > layout->bytes ||
-            (!sparse && layout->initialized != layout->bytes))
+            (!data_flags && layout->initialized != layout->bytes) ||
+            (data_flags == ATTRIBUTE_COMPRESSED_DATA &&
+             allocated % (cluster * NTFS_NATIVE_COMPRESSION_CLUSTERS)))
             return 0;
         layout->clusters = allocated / cluster;
         if (layout->clusters > image->geometry.clusters)
@@ -190,6 +199,18 @@ static int DecodeStreamExtentFlags(const struct NTFSLogImage *image, const uint8
     end = NTFSGet64(attr + 24) + 1;
     if (end > layout->clusters)
         return 0;
+    if (data_flags == ATTRIBUTE_COMPRESSED_DATA) {
+        unsigned i;
+
+        for (i = 0; i < runs->count; ++i) {
+            const struct DataRun *run = &runs->runs[i];
+
+            if (run->lcn && layout->ends_in_hole && vcn % NTFS_NATIVE_COMPRESSION_CLUSTERS)
+                return 0;
+            layout->ends_in_hole = !run->lcn;
+            vcn += run->clusters;
+        }
+    }
     layout->next_vcn = end;
     return 1;
 }
@@ -583,7 +604,8 @@ struct DataList {
     uint64_t reference, boot_mft;
     unsigned first, used, attr_bytes, base_extents;
     uint32_t type;
-    int ordinary_file, sparse, saved_after;
+    uint16_t data_flags;
+    int ordinary_file, saved_after;
     uint64_t *initialized;
 };
 
@@ -661,7 +683,7 @@ static int LoadListedDataWithTail(const struct NTFSLogImage *image, const struct
                 goto done;
             attr = FindListExtent(owner_record, first, used, entry, &attr_bytes);
         }
-        if (!attr || !attr[8] || !DecodeStreamExtentFlags(image, attr, attr_bytes, extent, &layout, source->sparse))
+        if (!attr || !attr[8] || !DecodeStreamExtentFlags(image, attr, attr_bytes, extent, &layout, source->data_flags))
             goto done;
         if (allocation) {
             /* The resize planner validates the combined physical map
@@ -672,7 +694,7 @@ static int LoadListedDataWithTail(const struct NTFSLogImage *image, const struct
         } else if (!AppendDataRuns(image, stream, extent)) {
             goto done;
         }
-        if (source->sparse) {
+        if (source->data_flags) {
             if (!NTFSGet64(attr + 16))
                 allocated = NTFSGet64(attr + 64);
             for (i = 0; i < extent->count; ++i)
@@ -697,7 +719,7 @@ static int LoadListedDataWithTail(const struct NTFSLogImage *image, const struct
             !StreamPlacement(image, stream, 0, source->boot_mft * cluster, FILE_RECORD_BYTES)))
             goto done;
     }
-    if (source->sparse && allocated != mapped * cluster)
+    if (source->data_flags && allocated != mapped * cluster)
         goto done;
     if (source->initialized)
         *source->initialized = layout.initialized;
@@ -4846,7 +4868,7 @@ static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t referenc
     if (!have_info || source.used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
         return 0;
     if (source.attr) {
-        source.sparse = sparse;
+        source.data_flags = sparse ? ATTRIBUTE_SPARSE_DATA : 0;
         source.initialized = initialized;
         allocation->extended_runs = malloc(NTFS_NATIVE_FILE_RUNS * sizeof(*allocation->extended_runs));
         return allocation->extended_runs && LoadListedDataWithTail(image, &source, stream, NULL, allocation);
@@ -6033,7 +6055,7 @@ static const uint8_t *FindSparseResizeData(const uint8_t *record, unsigned *byte
 {
     const uint8_t *data = FindAllocationData(record, bytes, source, ATTRIBUTE_SPARSE_DATA);
 
-    source->sparse = 1;
+    source->data_flags = ATTRIBUTE_SPARSE_DATA;
 
     return data && data[8] && *bytes > 72 && !NTFSGet64(data + 16) &&
         NTFSGet16(data + 32) >= 72 && NTFSGet16(data + 32) < *bytes ? data : NULL;
@@ -10180,8 +10202,12 @@ unsigned NTFSLogImagePlanListedDelete(const struct NTFSLogImage *image, struct N
 
     data = FindAllocationData(record, &bytes, &source, 0);
     if (!data) {
-        source = (struct DataList){ .saved_resize = indexes, .sparse = 1 };
-        data = FindAllocationData(record, &bytes, &source, ATTRIBUTE_SPARSE_DATA);
+        source = (struct DataList){ .saved_resize = indexes, .data_flags = ATTRIBUTE_SPARSE_DATA };
+        data = FindAllocationData(record, &bytes, &source, source.data_flags);
+    }
+    if (!data) {
+        source = (struct DataList){ .saved_resize = indexes, .data_flags = ATTRIBUTE_COMPRESSED_DATA };
+        data = FindAllocationData(record, &bytes, &source, source.data_flags);
     }
     if (!data || !data[8] || !source.attr || !FileRecordNumberMatches(record, id) || NTFSGet16(record + 18) != 1 ||
         indexes->leaf_count > 1 || (!!leaf == !!root) ||
@@ -10212,8 +10238,8 @@ unsigned NTFSLogImagePlanListedDelete(const struct NTFSLogImage *image, struct N
         goto done;
     if (source.attr[8] && !DescribeAllocatedStream(image, source.attr, source.attr_bytes, &list_plan))
         goto done;
-    if (source.sparse) {
-        /* A sparse run occupies logical space without owning any clusters. */
+    if (source.data_flags) {
+        /* Holes occupy logical space without owning any clusters. */
         for (i = 0, pos = 0; i < plan.count; ++i) {
             if (plan.extended_runs[i].lcn)
                 plan.extended_runs[pos++] = plan.extended_runs[i];
