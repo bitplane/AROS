@@ -608,7 +608,7 @@ static int LoadListedDataWithTail(const struct NTFSLogImage *image, const struct
     struct DataStream *extent;
     struct StreamExtentLayout layout = {0};
     uint32_t cluster = image->geometry.cluster_bytes;
-    uint64_t allocated = 0;
+    uint64_t allocated = 0, mapped = 0;
     const uint8_t *list;
     unsigned pos, size, list_bytes, base_extents = 0;
     int ok = 0;
@@ -662,8 +662,13 @@ static int LoadListedDataWithTail(const struct NTFSLogImage *image, const struct
         } else if (!AppendDataRuns(image, stream, extent)) {
             goto done;
         }
-        if (source->sparse && !NTFSGet64(attr + 16))
-            allocated = NTFSGet64(attr + 64);
+        if (source->sparse) {
+            if (!NTFSGet64(attr + 16))
+                allocated = NTFSGet64(attr + 64);
+            for (i = 0; i < extent->count; ++i)
+                if (extent->runs[i].lcn)
+                    mapped += extent->runs[i].clusters;
+        }
         if (tail) {
             tail->reference = owner;
             tail->first_vcn = NTFSGet64(attr + 16);
@@ -678,16 +683,8 @@ static int LoadListedDataWithTail(const struct NTFSLogImage *image, const struct
             !StreamPlacement(image, stream, 0, source->boot_mft * cluster, FILE_RECORD_BYTES)))
             goto done;
     }
-    if (source->sparse) {
-        uint64_t mapped = 0;
-        unsigned i;
-
-        for (i = 0; i < stream->count; ++i)
-            if (stream->runs[i].lcn)
-                mapped += stream->runs[i].clusters;
-        if (allocated != mapped * cluster)
-            goto done;
-    }
+    if (source->sparse && allocated != mapped * cluster)
+        goto done;
     if (source->initialized)
         *source->initialized = layout.initialized;
     ok = stream->size && base_extents == source->base_extents && layout.next_vcn == layout.clusters;
@@ -4415,11 +4412,12 @@ static int AppendAllocationRun(struct NTFSNativeAllocation *plan, uint64_t lcn, 
 
     while (count) {
         struct NTFSNativeDataRun *last = plan->count ? &runs[plan->count - 1] : NULL;
-        uint64_t span = window - lcn % window;
+        uint64_t span = lcn ? window - lcn % window : count;
 
         if (span > count)
             span = count;
-        if (last && last->lcn + last->clusters == lcn && last->lcn / window == lcn / window) {
+        if (last && (lcn ? last->lcn && last->lcn + last->clusters == lcn &&
+                     last->lcn / window == lcn / window : !last->lcn)) {
             last->clusters += span;
         } else {
             if (plan->count == limit)
@@ -4427,7 +4425,8 @@ static int AppendAllocationRun(struct NTFSNativeAllocation *plan, uint64_t lcn, 
             runs[plan->count++] = (struct NTFSNativeDataRun){ lcn, span };
         }
         plan->clusters += span;
-        lcn += span;
+        if (lcn)
+            lcn += span;
         count -= span;
     }
     return 1;
@@ -4520,8 +4519,8 @@ static int AllocationRange(const struct NTFSLogImage *image, const struct DataSt
         !OverlapsStream(image, bitmap, lcn * cluster, count * cluster);
 }
 
-static int CheckAllocationRuns(const struct NTFSLogImage *image, const struct DataStream *bitmap,
-                                const struct NTFSNativeAllocation *plan)
+static int CheckNativeMapping(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                                const struct NTFSNativeAllocation *plan, int sparse)
 {
     const struct NTFSNativeDataRun *runs = NTFSNativeRunList(plan);
     unsigned i, j;
@@ -4529,14 +4528,22 @@ static int CheckAllocationRuns(const struct NTFSLogImage *image, const struct Da
     for (i = 0; i < plan->count; ++i) {
         const struct NTFSNativeDataRun *run = &runs[i];
 
+        if (sparse && !run->lcn)
+            continue;
         if (!AllocationRange(image, bitmap, run->lcn, run->clusters))
             return 0;
         for (j = 0; j < i; ++j)
-            if (run->lcn < runs[j].lcn + runs[j].clusters &&
+            if (runs[j].lcn && run->lcn < runs[j].lcn + runs[j].clusters &&
                 runs[j].lcn < run->lcn + run->clusters)
                 return 0;
     }
     return 1;
+}
+
+static int CheckAllocationRuns(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                                const struct NTFSNativeAllocation *plan)
+{
+    return CheckNativeMapping(image, bitmap, plan, 0);
 }
 
 static int LoadVolumeBitmap(const struct NTFSLogImage *image, struct DataStream *bitmap, uint64_t *reference)
@@ -4676,8 +4683,6 @@ static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t referenc
     if (source.attr) {
         source.sparse = sparse;
         source.initialized = initialized;
-        if (sparse)
-            return LoadListedData(image, &source, stream);
         allocation->extended_runs = malloc(NTFS_NATIVE_FILE_RUNS * sizeof(*allocation->extended_runs));
         return allocation->extended_runs && LoadListedDataWithTail(image, &source, stream, NULL, allocation);
     }
@@ -4738,7 +4743,7 @@ int NTFSLogImageOverwriteRanges(const struct NTFSLogImage *image, uint64_t refer
         size != stream->size || offset > initialized || bytes > initialized - offset ||
         !LoadVolumeBitmap(image, bitmap, &bitmap_ref))
         goto done;
-    if (allocation.extended_runs && !CheckAllocationRuns(image, bitmap, &allocation))
+    if (allocation.extended_runs && !CheckNativeMapping(image, bitmap, &allocation, 1))
         goto done;
     runs = allocation.extended_runs ? allocation.count : stream->count;
     ranges = malloc(runs * sizeof(*ranges));
