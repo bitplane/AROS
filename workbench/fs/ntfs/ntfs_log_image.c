@@ -9638,6 +9638,7 @@ static int LocateNativeLeaf(const struct NTFSLogImage *image, const struct DataS
         .allow_separator = allow_separator };
     struct NativeLeafOrdinal count = { .leaf = &leaf };
     struct DirectoryIndexWalk *walk;
+    const unsigned stride = NTFS_NATIVE_INDEX_BYTES / image->geometry.cluster_bytes;
     uint64_t slot;
     int ok = 0;
 
@@ -9657,12 +9658,12 @@ static int LocateNativeLeaf(const struct NTFSLogImage *image, const struct DataS
          * blocks in bitmap order regardless of the tree's key order. */
         if (!NTFSLogVisitIndexKeys(root, root_bytes, 1, CountNativeKeys, &count))
             goto done;
-        for (slot = 0; slot < *vcn; ++slot) {
+        for (slot = 0; slot < *vcn / stride; ++slot) {
             int allocated = IndexSlotAllocated(image, slots, slot);
 
             if (allocated < 0)
                 goto done;
-            if (allocated && (!ReadDirectoryIndexNode(image, walk, NULL, slot) ||
+            if (allocated && (!ReadDirectoryIndexNode(image, walk, NULL, slot * stride) ||
                 !NTFSLogVisitIndexKeys(walk->page, sizeof(walk->page), 0, CountNativeKeys, &count)))
                 goto done;
         }
@@ -9688,7 +9689,8 @@ static int ResolveNativeLeaf(const struct NTFSLogImage *image, const uint8_t *pa
     uint64_t cluster;
     int ok = 0;
 
-    if (image->geometry.cluster_bytes != NTFS_NATIVE_INDEX_BYTES ||
+    if (image->geometry.index_bytes != NTFS_NATIVE_INDEX_BYTES ||
+        image->geometry.cluster_bytes > NTFS_NATIVE_INDEX_BYTES ||
         !DirectoryRecordMatches(parent, name->parent, &first, &used))
         return 0;
     for (pos = first; (size = AttributeSize(parent + pos, used - pos)) != 0; pos += size) {
