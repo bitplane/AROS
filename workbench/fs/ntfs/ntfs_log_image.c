@@ -580,9 +580,10 @@ struct DataList {
 };
 
 struct ListedDataTail {
-    uint64_t reference, first_vcn;
+    uint64_t reference, first_vcn, end_vcn, select_vcn, select_owner;
     unsigned offset, bytes;
     uint8_t *record;
+    int select;
 };
 
 static int AppendAllocationRun(struct NTFSNativeAllocation *, uint64_t, uint64_t, unsigned);
@@ -670,9 +671,13 @@ static int LoadListedDataWithTail(const struct NTFSLogImage *image, const struct
                 if (extent->runs[i].lcn)
                     mapped += extent->runs[i].clusters;
         }
-        if (tail) {
+        if (tail && (!tail->select || (tail->select_owner ? owner == tail->select_owner :
+            (NTFSGet64(attr + 16) <= tail->select_vcn && tail->select_vcn < layout.next_vcn)))) {
+            if (tail->select && tail->reference)
+                goto done;
             tail->reference = owner;
             tail->first_vcn = NTFSGet64(attr + 16);
+            tail->end_vcn = layout.next_vcn;
             tail->offset = attr - owner_record;
             tail->bytes = attr_bytes;
             if (tail->record)
@@ -5197,7 +5202,7 @@ static int AllocationsDisjoint(const struct NTFSNativeAllocation *first, const s
 
     for (i = 0; i < first->count; ++i)
         for (j = 0; j < second->count; ++j)
-            if (a[i].lcn < b[j].lcn + b[j].clusters && b[j].lcn < a[i].lcn + a[i].clusters)
+            if (a[i].lcn && b[j].lcn && a[i].lcn < b[j].lcn + b[j].clusters && b[j].lcn < a[i].lcn + a[i].clusters)
                 return 0;
     return 1;
 }
@@ -5829,9 +5834,11 @@ done:
     return result;
 }
 
-static const uint8_t *FindSparseResizeData(const uint8_t *record, unsigned *bytes)
+static const uint8_t *FindSparseResizeData(const uint8_t *record, unsigned *bytes, struct DataList *source)
 {
-    const uint8_t *data = FindAllocationData(record, bytes, NULL, ATTRIBUTE_SPARSE_DATA);
+    const uint8_t *data = FindAllocationData(record, bytes, source, ATTRIBUTE_SPARSE_DATA);
+
+    source->sparse = 1;
 
     return data && data[8] && *bytes > 72 && !NTFSGet64(data + 16) &&
         NTFSGet16(data + 32) >= 72 && NTFSGet16(data + 32) < *bytes ? data : NULL;
@@ -5841,7 +5848,9 @@ int NTFSLogImageCanFillSparse(const uint8_t *record)
 {
     unsigned bytes;
 
-    return FindSparseResizeData(record, &bytes) != NULL;
+    struct DataList source = {0};
+
+    return FindSparseResizeData(record, &bytes, &source) != NULL;
 }
 
 /* Only an allocation increase without a change to either logical
@@ -5849,8 +5858,9 @@ int NTFSLogImageCanFillSparse(const uint8_t *record)
 int NTFSLogImageSparseFillEdit(const uint8_t *before, const uint8_t *after)
 {
     unsigned bytes;
-    const uint8_t *old = FindSparseResizeData(before, &bytes);
-    const uint8_t *next = FindSparseResizeData(after, &bytes);
+    struct DataList old_source = {0}, new_source = {0};
+    const uint8_t *old = FindSparseResizeData(before, &bytes, &old_source);
+    const uint8_t *next = FindSparseResizeData(after, &bytes, &new_source);
 
     return old && next && !memcmp(old + 40, next + 40, 24) && NTFSGet64(next + 64) > NTFSGet64(old + 64);
 }
@@ -5948,7 +5958,7 @@ static unsigned EncodeSparseFillRuns(uint8_t *out, unsigned capacity, const stru
 
 static int StoreSparseFill(uint8_t *file, unsigned at, unsigned bytes, const struct DataStream *map, uint64_t allocated)
 {
-    uint8_t pairs[FILE_RECORD_BYTES - 72], *attr = file + at;
+    uint8_t pairs[FILE_RECORD_BYTES - 64], *attr = file + at;
     unsigned used = NTFSGet32(file + 24), mapping = NTFSGet16(attr + 32);
     unsigned encoded = EncodeSparseFillRuns(pairs, sizeof(pairs), map);
     unsigned length = (mapping + encoded + 7u) & ~7u;
@@ -5962,7 +5972,8 @@ static int StoreSparseFill(uint8_t *file, unsigned at, unsigned bytes, const str
         memset(file + used - bytes + length, 0, bytes - length);
     NTFSPut32(file + 24, used - bytes + length);
     NTFSPut32(attr + 4, length);
-    NTFSPut64(attr + 64, allocated);
+    if (!NTFSGet64(attr + 16))
+        NTFSPut64(attr + 64, allocated);
     return 1;
 }
 
@@ -5999,6 +6010,21 @@ static int CheckMappedStream(const struct NTFSLogImage *image, const struct Data
     return 1;
 }
 
+static int DecodeSparseFillExtent(const struct NTFSLogImage *image, const struct ListedDataTail *span,
+                                 const uint8_t *record, struct DataStream *map)
+{
+    unsigned first, used, bytes;
+    const uint8_t *attr;
+
+    if (!FileBounds(record, &first, &used) || span->offset < first || span->offset >= used)
+        return 0;
+    attr = record + span->offset;
+    bytes = AttributeSize(attr, used - span->offset);
+    return bytes && NTFSGet32(attr) == ATTRIBUTE_DATA && attr[8] && !attr[9] &&
+        NTFSGet64(attr + 16) == span->first_vcn && NTFSGet64(attr + 24) == span->end_vcn - 1 &&
+        DecodeRunsWithFlags(attr, bytes, image, map, NTFSGet16(span->record + span->offset + 12), 1);
+}
+
 enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                                 uint64_t id, uint64_t offset, unsigned bytes, const uint8_t *replayed,
                                                 struct NTFSNativeAllocation *added, struct NTFSNativeBitmaps *changes,
@@ -6007,17 +6033,21 @@ enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *imag
     const uint64_t cluster = image->geometry.cluster_bytes;
     const uint8_t *record = edit->before[0], *attr;
     uint64_t reference = id | (uint64_t)NTFSGet16(record + 16) << 48;
-    uint8_t *file = edit->after[0];
+    uint8_t *file = edit->after[0], saved_record[FILE_RECORD_BYTES];
     struct NativeSizeNames names = {0};
-    struct DataStream *maps = NULL, *before, *after, *bitmap;
+    struct DataList source = { .saved_resize = replayed ? indexes : NULL };
+    struct ListedDataTail span = { .record = saved_record, .select = 1, .select_vcn = offset / cluster };
+    struct NTFSNativeAllocation listed = {0};
+    struct NTFSNativeResizeExtent *extent = NULL;
+    struct DataStream *maps, *before, *after, *bitmap;
     uint64_t bitmap_ref, allocated, initialized;
-    unsigned attr_bytes, attr_at;
+    unsigned attr_bytes, attr_at, next_file = 1 + (indexes->name_extent != NULL), files;
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
-    attr = FindSparseResizeData(record, &attr_bytes);
-    if (!attr || indexes->data_extent_count || indexes->name_extent ||
-        !ReadNativeSizeNames(image, record, &names, NULL, 0) ||
-        !NativeFileRecord(image, record, id, NULL, names.count) || !PrepareResizeDirectories(image, &names, id, indexes, 1))
+    attr = FindSparseResizeData(record, &attr_bytes, &source);
+    if (!attr || indexes->data_extent_count > 1 ||
+        !ReadNativeSizeNames(image, record, &names, indexes, 0) ||
+        !NativeFileRecord(image, record, id, NULL, names.count) || !PrepareResizeNameExtent(image, indexes))
         return result;
     maps = calloc(3, sizeof(*maps));
     if (!maps)
@@ -6025,44 +6055,75 @@ enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *imag
     before = maps;
     after = maps + 1;
     bitmap = maps + 2;
-    if (!DecodeSparseData(attr, attr_bytes, image, before) || !LoadVolumeBitmap(image, bitmap, &bitmap_ref))
+    if (!LoadVolumeBitmap(image, bitmap, &bitmap_ref))
         goto done;
+    if (source.attr) {
+        if (replayed)
+            span.select_owner = indexes->data_extent_count ? indexes->data_extents[0]->reference : reference;
+        listed.extended_runs = malloc(NTFS_NATIVE_FILE_RUNS * sizeof(*listed.extended_runs));
+        if (!listed.extended_runs || !LoadListedDataWithTail(image, &source, before, &span, &listed) || !span.reference ||
+            !CheckNativeMapping(image, bitmap, &listed, 1) || !DecodeSparseFillExtent(image, &span, saved_record, before))
+            goto done;
+    } else if (!DecodeSparseData(attr, attr_bytes, image, before)) {
+        goto done;
+    }
     initialized = NTFSGet64(attr + 56);
     if (replayed) {
+        struct DataList saved = {0};
         unsigned bytes_after;
-        const uint8_t *next = FindSparseResizeData(replayed, &bytes_after);
+        const uint8_t *next = FindSparseResizeData(replayed, &bytes_after, &saved);
+        const uint8_t *saved_extent = indexes->data_extent_count ? indexes->data_extents[0]->after : replayed;
+        uint64_t initialized_clusters = (initialized + cluster - 1) / cluster;
 
-        if (!next || !DecodeSparseData(next, bytes_after, image, after) || after->size != before->size ||
-            NTFSGet64(next + 56) != initialized || !ReplaySparseFill(image, before, after, (initialized + cluster - 1) / cluster, added))
+        if (!next || memcmp(next + 40, attr + 40, 24) || initialized_clusters < span.first_vcn)
+            goto done;
+        if (!(source.attr ? DecodeSparseFillExtent(image, &span, saved_extent, after) :
+                              DecodeSparseData(next, bytes_after, image, after)) ||
+            !ReplaySparseFill(image, before, after, initialized_clusters - span.first_vcn, added))
             goto done;
     } else {
-        uint64_t count;
+        uint64_t first = offset / cluster, count = (offset % cluster + bytes + cluster - 1) / cluster;
 
-        if (!bytes || offset > initialized || bytes > initialized - offset)
+        if (!bytes || offset > initialized || bytes > initialized - offset ||
+            (source.attr && count > span.end_vcn - first))
             goto done;
-        count = (offset % cluster + bytes + cluster - 1) / cluster;
         result = ResizeAllocation(image, bitmap, added, count, NULL, 0);
         if (result != NTFS_NATIVE_RESIZE_COMPLETE)
             goto done;
         result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
-        if (!FillSparseMap(before, after, offset / cluster, added))
+        if (!FillSparseMap(before, after, first - span.first_vcn, added))
             goto done;
         added->size = offset % cluster + bytes;
     }
-    if (!CheckMappedStream(image, bitmap, after))
-        goto done;
-    if (!ChangeAllocationTail(image, bitmap, bitmap_ref, added, 0, 1, changes))
+    if (!CheckMappedStream(image, bitmap, after) || !AllocationsDisjoint(added, &listed) ||
+        !ChangeAllocationTail(image, bitmap, bitmap_ref, added, 0, 1, changes))
         goto done;
     allocated = NTFSGet64(attr + 64) + added->clusters * cluster;
     attr_at = attr - record;
     memcpy(file, record, FILE_RECORD_BYTES);
-    if (!StoreSparseFill(file, attr_at, attr_bytes, after, allocated) ||
+
+    if (source.attr && span.reference != reference) {
+        if (next_file == NTFS_NATIVE_RESIZE_PAGES ||
+            !(extent = ResizeDataExtent(image, indexes, 0, span.reference, saved_record, replayed != NULL)) ||
+            !StoreSparseFill(extent->after, span.offset, span.bytes, after, allocated) ||
+            !DescribeLogFileRecord(image, &indexes->changes[next_file], extent->before,
+                                   span.reference & NTFS_REFERENCE_RECORD))
+            goto done;
+        indexes->changes[next_file++].after_record = extent->after;
+        NTFSPut64(file + attr_at + 64, allocated);
+    }
+    files = PrepareResizeDirectories(image, &names, id, indexes, next_file);
+    if (!files || files + indexes->leaf_count > NTFS_NATIVE_RESIZE_PAGES ||
+        (!!extent != !!indexes->data_extent_count) ||
+        (!extent && !StoreSparseFill(file, attr_at, attr_bytes, after, allocated)) ||
         !DescribeLogFileRecord(image, &indexes->changes[0], record, id) ||
-        !UpdateNativeNameSizes(edit, indexes, &names, reference, attr_at, allocated, before->size))
+        !UpdateNativeNameSizes(edit, indexes, &names, reference,
+                               indexes->name_extent ? FILE_RECORD_BYTES : attr_at, allocated, NTFSGet64(attr + 48)))
         goto done;
     indexes->changes[0].after_record = file;
     result = NTFS_NATIVE_RESIZE_COMPLETE;
 done:
+    free(listed.extended_runs);
     free(maps);
     return result;
 }

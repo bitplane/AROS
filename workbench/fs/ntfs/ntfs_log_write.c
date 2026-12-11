@@ -2016,6 +2016,7 @@ static enum NTFSNativeResize CommitStreamWrite(const struct NTFSNativeIO *io, ui
     if (result != NTFS_NATIVE_RESIZE_COMPLETE)
         goto done;
     result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
+    files += work->indexes.data_extent_count + (work->indexes.name_extent != NULL);
     if (!compressed)
         allocation.offset = offset % NTFSLogImageGeometry(image)->cluster_bytes;
     home = malloc(files * NTFS_NATIVE_FILE_BYTES);
@@ -3012,8 +3013,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
         if (NTFSLogImagePlanCompressedWrite(image, edit, id, NULL, work->scratch, &plan, &work->bitmaps, indexes, NULL) !=
             NTFS_NATIVE_RESIZE_COMPLETE)
             goto done;
-    } else if (!indexes->data_extent_count && !indexes->name_extent &&
-               NTFSLogImageSparseFillEdit(edit->before[0], work->scratch)) {
+    } else if (NTFSLogImageSparseFillEdit(edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan = {0};
 
         if (NTFSLogImagePlanSparseFill(image, edit, id, 0, 0, work->scratch, &plan, &work->bitmaps, indexes) !=
