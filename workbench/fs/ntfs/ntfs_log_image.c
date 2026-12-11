@@ -40,6 +40,7 @@
 #define ATTRIBUTE_SPARSE_DATA 0x8000u
 #define ATTRIBUTE_COMPRESSED_DATA 1u
 #define FILE_ATTRIBUTE_COMPRESSED 0x0800u
+#define FILE_ATTRIBUTE_ENCRYPTED 0x4000u
 #define FILE_ATTRIBUTES_SPECIAL 0x5e55u /* read-only, system, directory, device and special streams */
 #define NTFS_REFERENCE_RECORD 0xffffffffffffULL
 #define NTFS_RECORD_IN_USE 0x01u
@@ -3968,7 +3969,11 @@ static int NativeFileRecord(const struct NTFSLogImage *image, const uint8_t *rec
     unsigned first, used, pos, size;
     int info_found = 0, reparse_found = 0, reparse_flag = 0;
     unsigned flags = NTFSGet16(record + 22);
+    uint32_t unsupported = 0x7c044u;
 
+    /* The rename planner preserves $DATA and $EFS verbatim. */
+    if (reparse_name && !(NTFSGet32(reparse_name + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT))
+        unsupported &= ~FILE_ATTRIBUTE_ENCRYPTED;
     if (id < 16 || id > UINT32_MAX || !FileBounds(record, &first, &used) ||
         (flags & ~NTFS_RECORD_DIRECTORY) != NTFS_RECORD_IN_USE ||
         NTFSGet16(record + 18) != links || !FileRecordNumberMatches(record, id) || NTFSGet64(record + 32))
@@ -3986,7 +3991,7 @@ static int NativeFileRecord(const struct NTFSLogImage *image, const uint8_t *rec
         if (type == 0x10) { /* $STANDARD_INFORMATION */
             const uint8_t *info = ResidentValue(attr, size, &bytes);
 
-            if (info_found || !info || bytes < 36 || NTFSGet32(info + 32) & 0x7c044u)
+            if (info_found || !info || bytes < 36 || NTFSGet32(info + 32) & unsupported)
                 return 0;
             reparse_flag = (NTFSGet32(info + 32) & FILE_ATTR_REPARSE_POINT) != 0;
             info_found = 1;
