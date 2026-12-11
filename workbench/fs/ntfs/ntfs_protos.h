@@ -35,6 +35,7 @@ UQUAD JournalMFTRecordSector(const struct FSData *, UQUAD number);
 BOOL JournalMFTPage(const struct FSData *, UQUAD sector, UQUAD *number);
 ULONG WriteJournalDataCluster(struct FSData *, UQUAD lcn, UBYTE *);
 BOOL FlushJournalDevice(struct FSData *);
+LONG WriteNativeCompressionUnit(struct NTFSMFTEntry *, UQUAD, const UBYTE *, ULONG);
 LONG WriteNativeData(struct NTFSMFTEntry *, UQUAD, const UBYTE *, ULONG);
 LONG ResizeNativeData(struct NTFSMFTEntry *, UQUAD);
 LONG SetNativeDOSMetadata(struct NTFSMFTEntry *, const UBYTE *, ULONG, ULONG, UBYTE *, BOOL *);

@@ -284,7 +284,9 @@ retry:
     return 0;
 }
 
-/* Overwrite initialized data without changing a file record or bitmap. */
+static LONG OverwriteNativeCompressed(struct NTFSMFTAttr *, struct MFTAttr *, UQUAD, const UBYTE *, ULONG, ULONG *);
+
+/* Overwrite initialized data. Compressed units go through the native log. */
 LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG bytes,
                       ULONG *written)
 {
@@ -339,10 +341,13 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
         !have_info || !data || data->residentflag != ATTR_NONRESIDENT_FORM ||
         AROS_LE2QUAD(data->data.non_resident.lowest_vcn) != 0 ||
         (file_attributes & (ATTR_SYSTEM | ATTR_DOSDIRECTORY | ATTR_DEVICE |
-            ATTR_REPARSE | ATTR_COMPRESSED | ATTR_OFFLINE | ATTR_ENCRYPTED)))
+            ATTR_REPARSE | ATTR_OFFLINE | ATTR_ENCRYPTED)))
         return ERROR_NOT_IMPLEMENTED;
     if (file_attributes & ATTR_READ_ONLY)
         return ERROR_WRITE_PROTECTED;
+    if (file_attributes & ATTR_COMPRESSED)
+        return volume->native_logging ? OverwriteNativeCompressed(&at, data, pos, src, bytes, written) :
+            ERROR_NOT_IMPLEMENTED;
     if (file_attributes & ATTR_SPARSE)
         return volume->native_logging ? OverwriteNativeExtents(mft, pos, src, bytes, written) :
             ERROR_NOT_IMPLEMENTED;
@@ -2399,6 +2404,61 @@ static ULONG PackCompressedUnit(const UBYTE *input, UBYTE *packed, UWORD *seen)
         memset(packed + used, 0, clusters * NTFS_JOURNAL_BYTES - used);
         return clusters;
     }
+}
+
+static LONG OverwriteNativeCompressed(struct NTFSMFTAttr *at, struct MFTAttr *attr, UQUAD offset,
+                                      const UBYTE *source, ULONG bytes, ULONG *written)
+{
+    struct NTFSMFTEntry *mft = at->mft;
+    const UQUAD valid = AROS_LE2QUAD(attr->data.non_resident.valid_size);
+    UBYTE *storage, *packed;
+    UWORD *seen;
+    LONG err = 0;
+
+    if (mft->data->clustersize != NTFS_JOURNAL_BYTES || !CompressedData(attr))
+        return ERROR_NOT_IMPLEMENTED;
+    if (valid > AROS_LE2QUAD(attr->data.non_resident.data_size))
+        return ERROR_OBJECT_WRONG_TYPE;
+    if (offset > valid || bytes > valid - offset)
+        return ERROR_SEEK_ERROR;
+    storage = AllocVec(2 * COMPRESSED_UNIT_BYTES + (LZNT1_HASH_ENTRIES + 1) * sizeof(*seen), MEMF_ANY);
+    if (!storage)
+        return ERROR_NO_FREE_STORE;
+    packed = storage + COMPRESSED_UNIT_BYTES;
+    seen = (UWORD *)(packed + COMPRESSED_UNIT_BYTES + sizeof(*seen));
+    while (bytes) {
+        UQUAD first = offset & ~(UQUAD)(COMPRESSED_UNIT_BYTES - 1);
+        ULONG within = offset - first, count = COMPRESSED_UNIT_BYTES - within;
+        ULONG available = valid - first < COMPRESSED_UNIT_BYTES ? valid - first : COMPRESSED_UNIT_BYTES;
+
+        if (bytes < count)
+            count = bytes;
+        err = ReadMFTAttribData(at, attr, storage, first, available, 0);
+        if (err)
+            break;
+        if (memcmp(storage + within, source, count)) {
+            ULONG clusters;
+
+            memset(storage + available, 0, COMPRESSED_UNIT_BYTES - available);
+            memcpy(storage + within, source, count);
+            clusters = PackCompressedUnit(storage, packed, seen);
+            err = WriteNativeCompressionUnit(mft, first,
+                clusters == NTFS_COMPRESSION_CLUSTERS ? storage : packed, clusters);
+            if (err)
+                break;
+            attr = FindJournalAttribute(mft, AT_DATA, "", FLAG_COMPRESSED);
+        }
+        *written += count;
+        source += count;
+        offset += count;
+        bytes -= count;
+        if (bytes && !attr) {
+            err = ERROR_OBJECT_WRONG_TYPE;
+            break;
+        }
+    }
+    FreeVec(storage);
+    return err;
 }
 
 /* Slice the old mapping at cluster boundaries. Original clusters stay

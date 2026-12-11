@@ -824,6 +824,31 @@ static LONG UpdateNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
     return NativeWriteError(&write);
 }
 
+LONG WriteNativeCompressionUnit(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data, ULONG clusters)
+{
+    struct FSData *volume = mft->data;
+    struct NativeWrite write;
+    const struct NTFSNativeIO io = NativeWriteIO(volume, &write);
+    UBYTE committed[NTFS_NATIVE_FILE_BYTES];
+    int64_t delta;
+    enum NTFSNativeResize result;
+
+    if (!CheckWriteMedia(volume))
+        return ERROR_DEVICE_NOT_MOUNTED;
+    result = NTFSCommitNativeCompressedWrite(&io, mft->mftrec_no, mft->indexed_sequence,
+                                             offset, data, clusters, committed, &delta);
+    if (result == NTFS_NATIVE_RESIZE_NO_SPACE)
+        return ERROR_DISK_FULL;
+    if (result != NTFS_NATIVE_RESIZE_COMPLETE || !CheckWriteMedia(volume) ||
+        NTFSDecodeRecord(committed, sizeof(committed), "FILE") != NTFS_RECORD_OK)
+        return NativeWriteError(&write);
+    memcpy(mft->buf, committed, sizeof(committed));
+    if (volume->compressed)
+        volume->compressed->valid = FALSE;
+    AccountNativeClusters(volume, delta);
+    return 0;
+}
+
 LONG WriteNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *data, ULONG bytes)
 {
     return UpdateNativeData(mft, offset, data, bytes, FALSE);

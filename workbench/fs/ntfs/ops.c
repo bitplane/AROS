@@ -406,7 +406,7 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
         err = ERROR_NOT_IMPLEMENTED;
         if (want <= lock->gl->size - lock->pos)
             err = OverwriteMFTData(lock->entry->entry, lock->pos, data, want, written);
-        if (err == ERROR_NOT_IMPLEMENTED) {
+        if (err == ERROR_NOT_IMPLEMENTED && !*written) {
             err = WriteNativeData(lock->entry->entry, lock->pos, data, want);
             if (!err) {
                 lock->gl->size = lock->entry->entry->size;

@@ -306,6 +306,14 @@ int NTFSLogImagePlanResize(const struct NTFSLogImage *, struct NTFSNativeFileEdi
                            struct NTFSNativeResizeIndexes *);
 enum NTFSNativeResize NTFSCommitNativeSparseFill(const struct NTFSNativeIO *, uint64_t, uint16_t,
                                                  uint64_t, const uint8_t *, unsigned, uint8_t *, int64_t *);
+#define NTFS_NATIVE_COMPRESSION_CLUSTERS 16u
+enum NTFSNativeResize NTFSCommitNativeCompressedWrite(const struct NTFSNativeIO *, uint64_t, uint16_t,
+                           uint64_t, const uint8_t *, unsigned, uint8_t *, int64_t *);
+int NTFSLogImageCompressedEdit(const uint8_t *, const uint8_t *);
+enum NTFSNativeResize NTFSLogImagePlanCompressedWrite(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                           uint64_t, uint64_t, unsigned, const uint8_t *,
+                           struct NTFSNativeAllocation *, struct NTFSNativeBitmaps *,
+                           struct NTFSNativeResizeIndexes *, int64_t *);
 int NTFSLogImageCanFillSparse(const uint8_t *);
 int NTFSLogImageSparseFillEdit(const uint8_t *, const uint8_t *);
 enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
