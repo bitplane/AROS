@@ -4625,7 +4625,8 @@ static int DecodeSparseData(const uint8_t *data, unsigned bytes, const struct NT
 }
 
 static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t reference,
-                             struct DataStream *stream, uint64_t *initialized)
+                             struct DataStream *stream, struct NTFSNativeAllocation *allocation,
+                             uint64_t *initialized)
 {
     uint8_t record[FILE_RECORD_BYTES];
     struct DataList source = { .base = record, .reference = reference, .type = ATTRIBUTE_DATA, .ordinary_file = 1 };
@@ -4670,7 +4671,10 @@ static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t referenc
     if (source.attr) {
         source.sparse = sparse;
         source.initialized = initialized;
-        return LoadListedData(image, &source, stream);
+        if (sparse)
+            return LoadListedData(image, &source, stream);
+        allocation->extended_runs = malloc(NTFS_NATIVE_FILE_RUNS * sizeof(*allocation->extended_runs));
+        return allocation->extended_runs && LoadListedDataWithTail(image, &source, stream, NULL, allocation);
     }
     if (source.base_extents != 1 || !data[8] ||
         !(sparse ? DecodeSparseData(data, data_bytes, image, stream) : DecodeStream(data, data_bytes, image, stream)))
@@ -4718,21 +4722,28 @@ int NTFSLogImageOverwriteRanges(const struct NTFSLogImage *image, uint64_t refer
         uint32_t bytes;
     };
     struct DataStream *stream = malloc(sizeof(*stream)), *bitmap = malloc(sizeof(*bitmap));
+    struct NTFSNativeAllocation allocation = {0};
     struct OverwriteRange *ranges = NULL;
     const uint32_t cluster = image->geometry.cluster_bytes;
     uint64_t bitmap_ref, initialized;
-    unsigned i, count = 0;
+    unsigned i, count = 0, runs;
     int ok = 0;
 
-    if (!stream || !bitmap || !LoadOverwriteData(image, reference, stream, &initialized) || size != stream->size ||
-        offset > initialized || bytes > initialized - offset || !LoadVolumeBitmap(image, bitmap, &bitmap_ref))
+    if (!stream || !bitmap || !LoadOverwriteData(image, reference, stream, &allocation, &initialized) ||
+        size != stream->size || offset > initialized || bytes > initialized - offset ||
+        !LoadVolumeBitmap(image, bitmap, &bitmap_ref))
         goto done;
-    ranges = malloc(stream->count * sizeof(*ranges));
+    if (allocation.extended_runs && !CheckAllocationRuns(image, bitmap, &allocation))
+        goto done;
+    runs = allocation.extended_runs ? allocation.count : stream->count;
+    ranges = malloc(runs * sizeof(*ranges));
     if (!ranges)
         goto done;
     /* Resolve and verify every destination before changing any file data. */
-    for (i = 0; i < stream->count && bytes; ++i) {
-        uint64_t run_bytes = stream->runs[i].clusters * cluster, at;
+    for (i = 0; i < runs && bytes; ++i) {
+        uint64_t lcn = allocation.extended_runs ? allocation.extended_runs[i].lcn : stream->runs[i].lcn;
+        uint64_t clusters = allocation.extended_runs ? allocation.extended_runs[i].clusters : stream->runs[i].clusters;
+        uint64_t run_bytes = clusters * cluster, at;
         uint32_t part;
 
         if (offset >= run_bytes) {
@@ -4740,9 +4751,9 @@ int NTFSLogImageOverwriteRanges(const struct NTFSLogImage *image, uint64_t refer
             continue;
         }
         /* Filling a hole requires an allocation and a metadata transaction. */
-        if (!stream->runs[i].lcn)
+        if (!lcn)
             goto done;
-        at = stream->runs[i].lcn * cluster + offset;
+        at = lcn * cluster + offset;
         part = bytes < run_bytes - offset ? bytes : (uint32_t)(run_bytes - offset);
         if (!ValidateOverwriteRange(image, bitmap, at, part))
             goto done;
@@ -4757,6 +4768,7 @@ int NTFSLogImageOverwriteRanges(const struct NTFSLogImage *image, uint64_t refer
             goto done;
     ok = 1;
 done:
+    free(allocation.extended_runs);
     free(ranges);
     free(bitmap);
     free(stream);
