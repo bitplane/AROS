@@ -401,16 +401,20 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
     if (lock->data->native_logging) {
         if (lock->pos > lock->gl->size)
             return ERROR_SEEK_ERROR;
-        /* An overwrite of initialized nonresident data changes no metadata.
-         * Resident data lives in the MFT and must go through the log. */
-        err = ERROR_NOT_IMPLEMENTED;
-        if (want <= lock->gl->size - lock->pos)
-            err = OverwriteMFTData(lock->entry->entry, lock->pos, data, want, written);
-        if (err == ERROR_NOT_IMPLEMENTED && !*written) {
-            err = WriteNativeData(lock->entry->entry, lock->pos, data, want);
-            if (!err) {
-                lock->gl->size = lock->entry->entry->size;
-                *written = want;
+        if (lock->gl->attr & ATTR_COMPRESSED) {
+            err = WriteNativeCompressed(lock->entry->entry, lock->pos, data, want, written);
+            lock->gl->size = lock->entry->entry->size;
+        } else {
+            /* Resident data lives in the MFT and goes through the log. */
+            err = ERROR_NOT_IMPLEMENTED;
+            if (want <= lock->gl->size - lock->pos)
+                err = OverwriteMFTData(lock->entry->entry, lock->pos, data, want, written);
+            if (err == ERROR_NOT_IMPLEMENTED && !*written) {
+                err = WriteNativeData(lock->entry->entry, lock->pos, data, want);
+                if (!err) {
+                    lock->gl->size = lock->entry->entry->size;
+                    *written = want;
+                }
             }
         }
     } else {

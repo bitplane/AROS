@@ -284,8 +284,6 @@ retry:
     return 0;
 }
 
-static LONG OverwriteNativeCompressed(struct NTFSMFTAttr *, struct MFTAttr *, UQUAD, const UBYTE *, ULONG, ULONG *);
-
 /* Overwrite initialized data. Compressed units go through the native log. */
 LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG bytes,
                       ULONG *written)
@@ -346,7 +344,7 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
     if (file_attributes & ATTR_READ_ONLY)
         return ERROR_WRITE_PROTECTED;
     if (file_attributes & ATTR_COMPRESSED)
-        return volume->native_logging ? OverwriteNativeCompressed(&at, data, pos, src, bytes, written) :
+        return volume->native_logging ? WriteNativeCompressed(mft, pos, src, bytes, written) :
             ERROR_NOT_IMPLEMENTED;
     if (file_attributes & ATTR_SPARSE)
         return volume->native_logging ? OverwriteNativeExtents(mft, pos, src, bytes, written) :
@@ -2406,20 +2404,57 @@ static ULONG PackCompressedUnit(const UBYTE *input, UBYTE *packed, UWORD *seen)
     }
 }
 
-static LONG OverwriteNativeCompressed(struct NTFSMFTAttr *at, struct MFTAttr *attr, UQUAD offset,
-                                      const UBYTE *source, ULONG bytes, ULONG *written)
+LONG ResizeNativeCompressed(struct NTFSMFTEntry *mft, UQUAD size)
 {
-    struct NTFSMFTEntry *mft = at->mft;
-    const UQUAD valid = AROS_LE2QUAD(attr->data.non_resident.valid_size);
+    struct NTFSNativeCompressedChange change = { .offset = UINT64_MAX, .end = size };
+    struct MFTAttr *attr = FindJournalAttribute(mft, AT_DATA, "", FLAG_COMPRESSED);
     UBYTE *storage, *packed;
     UWORD *seen;
+    ULONG length, at;
+    LONG err;
+
+    if (!attr)
+        return ERROR_NOT_IMPLEMENTED;
+    if (attr->residentflag != ATTR_RESIDENT_FORM || !mft->size || size <= mft->size)
+        return CommitNativeCompressed(mft, &change, NULL);
+
+    if (mft->size != AROS_LE2LONG(attr->data.resident.value_length))
+        return ERROR_OBJECT_WRONG_TYPE;
+    at = AROS_LE2WORD(attr->data.resident.value_offset);
+    length = AROS_LE2LONG(attr->length);
+    if (size <= NTFS_NATIVE_FILE_BYTES - NTFSGet32(mft->buf + 24) + length - at)
+        return CommitNativeCompressed(mft, &change, NULL);
+
+    storage = AllocVec(2 * COMPRESSED_UNIT_BYTES + (LZNT1_HASH_ENTRIES + 1) * sizeof(*seen), MEMF_CLEAR);
+    if (!storage)
+        return ERROR_NO_FREE_STORE;
+    packed = storage + COMPRESSED_UNIT_BYTES;
+    seen = (UWORD *)(packed + COMPRESSED_UNIT_BYTES + sizeof(*seen));
+    memcpy(storage, (UBYTE *)attr + at, mft->size);
+    change.stored = PackCompressedUnit(storage, packed, seen);
+    err = CommitNativeCompressed(mft, &change,
+        change.stored == NTFS_COMPRESSION_CLUSTERS ? storage : packed);
+    FreeVec(storage);
+    return err;
+}
+
+LONG WriteNativeCompressed(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE *source, ULONG bytes, ULONG *written)
+{
+    struct NTFSMFTAttr at;
+    struct MFTAttr *attr = FindJournalAttribute(mft, AT_DATA, "", FLAG_COMPRESSED);
+    UBYTE *storage, *packed;
+    UWORD *seen;
+    UQUAD valid;
     LONG err = 0;
 
-    if (mft->data->clustersize != NTFS_JOURNAL_BYTES || !CompressedData(attr))
+    if (mft->data->clustersize != NTFS_JOURNAL_BYTES || !attr ||
+        !NTFSLogImageIsCompressed(mft->buf))
         return ERROR_NOT_IMPLEMENTED;
-    if (valid > AROS_LE2QUAD(attr->data.non_resident.data_size))
+    valid = attr->residentflag == ATTR_RESIDENT_FORM ? AROS_LE2LONG(attr->data.resident.value_length) :
+        AROS_LE2QUAD(attr->data.non_resident.valid_size);
+    if (valid > mft->size)
         return ERROR_OBJECT_WRONG_TYPE;
-    if (offset > valid || bytes > valid - offset)
+    if (offset > mft->size || offset > INT64_MAX || bytes > INT64_MAX - offset)
         return ERROR_SEEK_ERROR;
     storage = AllocVec(2 * COMPRESSED_UNIT_BYTES + (LZNT1_HASH_ENTRIES + 1) * sizeof(*seen), MEMF_ANY);
     if (!storage)
@@ -2428,24 +2463,39 @@ static LONG OverwriteNativeCompressed(struct NTFSMFTAttr *at, struct MFTAttr *at
     seen = (UWORD *)(packed + COMPRESSED_UNIT_BYTES + sizeof(*seen));
     while (bytes) {
         UQUAD first = offset & ~(UQUAD)(COMPRESSED_UNIT_BYTES - 1);
-        ULONG within = offset - first, count = COMPRESSED_UNIT_BYTES - within;
-        ULONG available = valid - first < COMPRESSED_UNIT_BYTES ? valid - first : COMPRESSED_UNIT_BYTES;
+        UQUAD valid_unit = valid & ~(UQUAD)(COMPRESSED_UNIT_BYTES - 1), end;
+        ULONG within = offset - first, count = COMPRESSED_UNIT_BYTES - within, available = 0;
 
         if (bytes < count)
             count = bytes;
-        err = ReadMFTAttribData(at, attr, storage, first, available, 0);
-        if (err)
-            break;
-        if (memcmp(storage + within, source, count)) {
-            ULONG clusters;
-
-            memset(storage + available, 0, COMPRESSED_UNIT_BYTES - available);
-            memcpy(storage + within, source, count);
-            clusters = PackCompressedUnit(storage, packed, seen);
-            err = WriteNativeCompressionUnit(mft, first,
-                clusters == NTFS_COMPRESSION_CLUSTERS ? storage : packed, clusters);
+        if (valid_unit < first && valid != valid_unit) {
+            /* Clear the unread tail of the preceding initialized unit
+             * before advancing the initialized length across full units. */
+            first = valid_unit;
+            end = first + COMPRESSED_UNIT_BYTES;
+            count = within = 0;
+        } else {
+            end = offset + count;
+        }
+        if (first < valid) {
+            available = valid - first < COMPRESSED_UNIT_BYTES ? valid - first : COMPRESSED_UNIT_BYTES;
+            INIT_MFTATTRIB(&at, mft);
+            err = ReadMFTAttribData(&at, attr, storage, first, available, 0);
             if (err)
                 break;
+        }
+        memset(storage + available, 0, COMPRESSED_UNIT_BYTES - available);
+        if (end > valid || memcmp(storage + within, source, count)) {
+            struct NTFSNativeCompressedChange change = { .offset = first, .end = end };
+
+            memcpy(storage + within, source, count);
+            change.stored = PackCompressedUnit(storage, packed, seen);
+            err = CommitNativeCompressed(mft, &change,
+                change.stored == NTFS_COMPRESSION_CLUSTERS ? storage : packed);
+            if (err)
+                break;
+            if (end > valid)
+                valid = end;
             attr = FindJournalAttribute(mft, AT_DATA, "", FLAG_COMPRESSED);
         }
         *written += count;

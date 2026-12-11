@@ -1986,7 +1986,8 @@ done:
 
 static enum NTFSNativeResize CommitStreamWrite(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
                                                  uint64_t offset, const uint8_t *data, unsigned bytes,
-                                                 uint8_t *committed, int64_t *cluster_delta, int compressed)
+                                                 uint8_t *committed, int64_t *cluster_delta,
+                                                 const struct NTFSNativeCompressedChange *compressed)
 {
     struct NTFSLogImage *image = NULL;
     struct NativeResizeWork *work = NULL;
@@ -2000,14 +2001,14 @@ static enum NTFSNativeResize CommitStreamWrite(const struct NTFSNativeIO *io, ui
 
     if (cluster_delta)
         *cluster_delta = 0;
-    if ((!compressed && !bytes) || (bytes && !data) || !io->image.write || !io->image.flush || !sequence ||
+    if ((!compressed && (!bytes || !data)) || (compressed && compressed->stored && !data) || !io->image.write || !io->image.flush || !sequence ||
         !(image = NTFSOpenNativeLogImage(io)) || !NTFSLogImageCanRecover(image))
         goto done;
     work = calloc(1, sizeof(*work));
     if (!work || !(files = NTFSLogImageLoadResizeIndexes(image, &work->edit, id, sequence, &work->indexes)))
         goto done;
     if (compressed)
-        result = NTFSLogImagePlanCompressedWrite(image, &work->edit, id, offset, bytes, NULL,
+        result = NTFSLogImagePlanCompressedWrite(image, &work->edit, id, compressed, NULL,
                                                  &plan, &bitmaps, &work->indexes, &delta);
     else
         result = NTFSLogImagePlanSparseFill(image, &work->edit, id, offset, bytes, NULL,
@@ -2039,14 +2040,14 @@ enum NTFSNativeResize NTFSCommitNativeSparseFill(const struct NTFSNativeIO *io, 
                                                  uint64_t offset, const uint8_t *data, unsigned bytes,
                                                  uint8_t *committed, int64_t *cluster_delta)
 {
-    return CommitStreamWrite(io, id, sequence, offset, data, bytes, committed, cluster_delta, 0);
+    return CommitStreamWrite(io, id, sequence, offset, data, bytes, committed, cluster_delta, NULL);
 }
 
-enum NTFSNativeResize NTFSCommitNativeCompressedWrite(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
-                           uint64_t offset, const uint8_t *data, unsigned clusters,
+enum NTFSNativeResize NTFSCommitNativeCompressedEdit(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+                           const struct NTFSNativeCompressedChange *change, const uint8_t *data,
                            uint8_t *committed, int64_t *cluster_delta)
 {
-    return CommitStreamWrite(io, id, sequence, offset, data, clusters, committed, cluster_delta, 1);
+    return CommitStreamWrite(io, id, sequence, 0, data, 0, committed, cluster_delta, change);
 }
 
 static void FreeRenameIndex(struct NTFSNativeIndexReplacement *rewrite)
@@ -3008,7 +3009,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
                NTFSLogImageCompressedEdit(edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan = {0};
 
-        if (NTFSLogImagePlanCompressedWrite(image, edit, id, 0, 0, work->scratch, &plan, &work->bitmaps, indexes, NULL) !=
+        if (NTFSLogImagePlanCompressedWrite(image, edit, id, NULL, work->scratch, &plan, &work->bitmaps, indexes, NULL) !=
             NTFS_NATIVE_RESIZE_COMPLETE)
             goto done;
     } else if (!indexes->data_extent_count && !indexes->name_extent &&
