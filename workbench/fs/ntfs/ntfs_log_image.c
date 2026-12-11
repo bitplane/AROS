@@ -8612,8 +8612,12 @@ static unsigned PackNativeTree(struct NativeTree *tree, unsigned limit, unsigned
                 goto done;
             }
             if (blocks == capacity) {
+                size_t bytes;
+
                 capacity = capacity ? 2 * capacity : 4;
-                staged = realloc(*replacement, sizeof(*staged) + capacity * NTFS_NATIVE_INDEX_BYTES);
+                bytes = sizeof(*staged) + capacity * NTFS_NATIVE_INDEX_BYTES;
+                /* Callers can clean up a partially packed replacement. */
+                staged = *replacement ? realloc(*replacement, bytes) : calloc(1, bytes);
                 if (!staged) {
                     blocks = 0;
                     goto done;
