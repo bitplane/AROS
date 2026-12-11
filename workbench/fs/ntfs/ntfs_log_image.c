@@ -8074,6 +8074,8 @@ static unsigned PackNativeTree(struct NativeTree *tree, unsigned limit, unsigned
 {
     struct NativePackedKey *keys = malloc(tree->count * sizeof(*keys));
     unsigned blocks = 0, capacity = 0, ordinal = 0, count = tree->count, last_child = 0, i;
+    unsigned max_blocks = limit == NTFS_NATIVE_INDEX_BYTES ? NTFS_NATIVE_INDEX_MAX_BLOCKS :
+        NTFS_NATIVE_INDEX_PREFIX_BLOCKS;
     int branch = 0;
 
     if (!keys)
@@ -8101,9 +8103,9 @@ static unsigned PackNativeTree(struct NativeTree *tree, unsigned limit, unsigned
             /* Keep a key for the last node rather than promoting it. */
             if (end + 1 == count)
                 --end;
-            if (end == first || blocks == NTFS_NATIVE_INDEX_MAX_BLOCKS) {
+            if (end == first || blocks == max_blocks) {
                 if (block_limit)
-                    *block_limit = blocks == NTFS_NATIVE_INDEX_MAX_BLOCKS;
+                    *block_limit = blocks == max_blocks;
                 blocks = 0;
                 goto done;
             }

@@ -32,7 +32,9 @@ static inline unsigned NTFSNativeLogTail(unsigned major, unsigned copy)
 #define NTFS_NATIVE_INDEX_BYTES 4096u
 #define NTFS_NATIVE_INDEX_PREFIX 1536u
 #define NTFS_NATIVE_EARLY_INDEX_PREFIX 1344u
-#define NTFS_NATIVE_INDEX_MAX_BLOCKS 512u
+/* Reserve room for local edits on small indexes. Repack larger trees densely. */
+#define NTFS_NATIVE_INDEX_PREFIX_BLOCKS 512u
+#define NTFS_NATIVE_INDEX_MAX_BLOCKS 2048u
 #define NTFS_NATIVE_INDEX_BITMAPS 2u
 
 struct NTFSStagedWrite {
