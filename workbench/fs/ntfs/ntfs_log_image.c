@@ -6534,8 +6534,10 @@ static int FindDeleteAttributes(const uint8_t *record, struct DeleteAttributes *
     for (pos = first; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
         const uint8_t *attr = record + pos;
         uint32_t type = NTFSGet32(attr);
+        uint16_t flags = NTFSGet16(attr + 12);
 
-        if (NTFSGet16(attr + 12))
+        if (flags && (type != ATTRIBUTE_DATA ||
+                      (flags != ATTRIBUTE_COMPRESSED_DATA && flags != ATTRIBUTE_SPARSE_DATA)))
             return 0;
         if (attr[8]) {
             if (attrs->allocated_count == NTFS_NATIVE_DATA_RUNS ||
@@ -6905,30 +6907,45 @@ static int PlanDeleteAllocation(const struct NTFSLogImage *image, const uint8_t 
                                 const struct DeleteAttributes *attrs, struct NTFSNativeBitmaps *bitmaps)
 {
     struct NTFSNativeAllocation plan = {0};
-    struct DataStream *bitmap;
+    struct DataStream *map;
     uint64_t reference;
-    unsigned i;
+    unsigned i, j;
     int ok = 0;
 
     plan.extended_runs = malloc(NTFS_NATIVE_FILE_RUNS * sizeof(*plan.extended_runs));
-    if (!plan.extended_runs)
-        return 0;
+    map = malloc(sizeof(*map));
+    if (!plan.extended_runs || !map)
+        goto done;
     for (i = 0; i < attrs->allocated_count; ++i) {
         const uint8_t *attr = attrs->allocated[i].attribute;
         unsigned size = attrs->allocated[i].bytes, bytes;
+        uint16_t flags = NTFSGet16(attr + 12);
 
-        if ((!attrs->reparse && NTFSGet32(attr) == ATTRIBUTE_DATA && !attr[9] &&
-             AllocationData(NULL, record, &bytes) != attr) ||
-            !DescribeAllocatedStream(image, attr, size, &plan))
+        if (!attrs->reparse && NTFSGet32(attr) == ATTRIBUTE_DATA && !attr[9] &&
+            FindAllocationData(record, &bytes, NULL, flags) != attr)
             goto done;
+        if (!flags) {
+            if (!DescribeAllocatedStream(image, attr, size, &plan))
+                goto done;
+            continue;
+        }
+        if (flags == ATTRIBUTE_COMPRESSED_DATA ?
+            (NTFSGet16(attr + 34) != 4 || NTFSGet64(attr + 16) || !DecodeNativeCompressed(image, attr, size, map)) :
+            !DecodeSparseData(attr, size, image, map))
+            goto done;
+        for (j = 0; j < map->count; ++j) {
+            const struct DataRun *run = &map->runs[j];
+
+            if (run->lcn && !AppendAllocationRun(&plan, run->lcn, run->clusters, image->geometry.cluster_bytes * 8))
+                goto done;
+        }
     }
     /* Check all runs together so different streams cannot release a
      * cluster twice, and publish the releases with the directory edit. */
-    bitmap = malloc(sizeof(*bitmap));
-    ok = bitmap && LoadVolumeBitmap(image, bitmap, &reference) && CheckAllocationRuns(image, bitmap, &plan) &&
-        ChangeAllocationTail(image, bitmap, reference, &plan, 0, 0, bitmaps);
-    free(bitmap);
+    ok = LoadVolumeBitmap(image, map, &reference) && CheckAllocationRuns(image, map, &plan) &&
+        ChangeAllocationTail(image, map, reference, &plan, 0, 0, bitmaps);
 done:
+    free(map);
     free(plan.extended_runs);
     return ok;
 }
