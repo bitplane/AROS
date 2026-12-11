@@ -31,6 +31,7 @@ static inline unsigned NTFSNativeLogTail(unsigned major, unsigned copy)
 #define NTFS_NATIVE_RECORDS 3u
 #define NTFS_NATIVE_INDEX_BYTES 4096u
 #define NTFS_NATIVE_INDEX_PREFIX 1536u
+#define NTFS_NATIVE_FINAL_INDEX_PREFIX 1744u
 #define NTFS_NATIVE_EARLY_INDEX_PREFIX 1344u
 /* Reserve room for local edits on small indexes. Repack larger trees densely. */
 #define NTFS_NATIVE_INDEX_PREFIX_BLOCKS 512u
@@ -287,6 +288,9 @@ struct NTFSNativeResizeIndexes {
 
 unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
                                         uint16_t, struct NTFSNativeResizeIndexes *);
+int NTFSLogImageHasAttributeList(const uint8_t *);
+unsigned NTFSLogImagePlanListedDelete(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t, unsigned,
+                                      struct NTFSNativeResizeIndexes *, struct NTFSNativeBitmaps *, int, int64_t *);
 int NTFSLogImageIsNameExtent(const uint8_t *);
 int NTFSLogImageRestoreResizeRoot(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                  struct NTFSNativeResizeIndexes *, uint64_t, const uint8_t *);
