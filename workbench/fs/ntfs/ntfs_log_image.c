@@ -4969,7 +4969,7 @@ static int ReservedClusters(const struct NTFSNativeBitmaps *reserved, uint64_t r
 static int ChooseAllocation(const struct NTFSLogImage *image, const struct DataStream *bitmap,
                             const struct NTFSNativeAllocation *plan, uint64_t wanted,
                             const struct NTFSNativeBitmaps *reserved, uint64_t reference,
-                            uint64_t *lcn, uint64_t *count)
+                            const struct DataRun *mft_space, uint64_t *lcn, uint64_t *count)
 {
     const struct NTFSNativeDataRun *runs = NTFSNativeRunList(plan);
     uint8_t page[LOG_INDEX_BYTES];
@@ -5008,6 +5008,18 @@ static int ChooseAllocation(const struct NTFSLogImage *image, const struct DataS
             for (bit = map->bit; bit < end; ++bit)
                 page[bit / 8] |= 1u << (bit % 8);
         }
+        if (mft_space) {
+            uint64_t bit = mft_space->lcn > base ? mft_space->lcn : base;
+            uint64_t end = mft_space->lcn + mft_space->clusters;
+
+            if (end > base + limit)
+                end = base + limit;
+            for (; bit < end; ++bit) {
+                unsigned offset = bit - base;
+
+                page[offset / 8] |= 1u << (offset % 8);
+            }
+        }
         for (j = 0; j <= limit; ++j) {
             if (j < limit && !(page[j / 8] & (1u << (j % 8)))) {
                 ++free;
@@ -5034,8 +5046,19 @@ static enum NTFSNativeResize ResizeAllocation(const struct NTFSLogImage *image, 
 {
     struct NTFSNativeDataRun *runs = plan->extended_runs ? plan->extended_runs : plan->runs;
     unsigned limit = plan->extended_runs ? NTFS_NATIVE_FILE_RUNS : NTFS_NATIVE_DATA_RUNS;
-    unsigned window = image->geometry.cluster_bytes * 8;
+    const unsigned cluster = image->geometry.cluster_bytes, window = cluster * 8;
+    const struct DataRun *tail = &image->mft.runs[image->mft.count - 1];
+    struct DataRun mft_space = { .lcn = tail->lcn + tail->clusters, .clusters = 1024 * 1024 / cluster };
 
+    /* Leave a modest amount of space adjacent to $MFT for growth.
+     * The disk bitmap stays unchanged and allocations can use this
+     * space when there are no free runs elsewhere. */
+    if (mft_space.clusters > image->geometry.clusters / 16)
+        mft_space.clusters = image->geometry.clusters / 16;
+    if (mft_space.lcn >= image->geometry.clusters)
+        mft_space.clusters = 0;
+    else if (mft_space.clusters > image->geometry.clusters - mft_space.lcn)
+        mft_space.clusters = image->geometry.clusters - mft_space.lcn;
     if (clusters > image->geometry.clusters)
         return NTFS_NATIVE_RESIZE_NO_SPACE;
     while (clusters > plan->clusters) {
@@ -5045,19 +5068,38 @@ static enum NTFSNativeResize ResizeAllocation(const struct NTFSLogImage *image, 
             lcn / window == last->lcn / window &&
             !ReservedClusters(reserved, reference, window, lcn, add);
         int available = adjacent ? AllocationBits(image, bitmap, lcn, add, 0) : 0;
+        int use_mft_space = mft_space.clusters && lcn < mft_space.lcn + mft_space.clusters &&
+            mft_space.lcn < lcn + add;
 
         if (available < 0)
             return NTFS_NATIVE_RESIZE_UNSUPPORTED;
-        if (!available) {
-            uint64_t found;
+        if (!available || (use_mft_space && plan->count + 1 < limit)) {
+            uint64_t preferred, found;
 
             if (plan->count == limit)
                 return NTFS_NATIVE_RESIZE_UNSUPPORTED;
-            if (!ChooseAllocation(image, bitmap, plan, add, reserved, reference, &lcn, &found))
-                return NTFS_NATIVE_RESIZE_UNSUPPORTED;
-            if (!found)
-                return NTFS_NATIVE_RESIZE_NO_SPACE;
-            add = found;
+            if (!ChooseAllocation(image, bitmap, plan, add, reserved, reference,
+                                  mft_space.clusters ? &mft_space : NULL, &preferred, &found)) {
+                if (!available)
+                    return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+                found = 0;
+            }
+            if (found == add || !available) {
+                if (mft_space.clusters && found < add && (!found || add <= window || plan->count + 1 == limit)) {
+                    uint64_t fallback, space;
+
+                    if (!ChooseAllocation(image, bitmap, plan, add, reserved, reference, NULL, &fallback, &space))
+                        return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+                    if (space > found) {
+                        preferred = fallback;
+                        found = space;
+                    }
+                }
+                if (!found)
+                    return NTFS_NATIVE_RESIZE_NO_SPACE;
+                lcn = preferred;
+                add = found;
+            }
         }
         if (!AppendAllocationRun(plan, lcn, add, window))
             return NTFS_NATIVE_RESIZE_UNSUPPORTED;
@@ -10757,7 +10799,7 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
             bitmap_lcn = last->lcn + last->clusters;
             if (!NativeMFTAdjacent(old, streams, bitmap_lcn, 1, NULL, &count) ||
                 (!count && !ChooseAllocation(old, &streams->volume_bitmap, &empty, 1, NULL,
-                                             streams->bitmap_reference, &bitmap_lcn, &count)))
+                                             streams->bitmap_reference, NULL, &bitmap_lcn, &count)))
                 goto done;
             if (!count) {
                 result = NTFS_NATIVE_CREATE_NO_SPACE;
@@ -10778,7 +10820,7 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
         if (!NativeMFTAdjacent(old, streams, lcn, clusters, bitmaps, &count) ||
             (count < clusters_per_batch &&
              !ChooseAllocation(old, &streams->volume_bitmap, &empty, clusters,
-                               bitmaps, streams->bitmap_reference, &lcn, &count)))
+                               bitmaps, streams->bitmap_reference, NULL, &lcn, &count)))
             goto done;
         clusters = count - count % clusters_per_batch;
         if (!clusters) {
