@@ -6693,8 +6693,11 @@ static int PlanDeleteAllocation(const struct NTFSLogImage *image, const uint8_t 
     struct DataStream *bitmap;
     uint64_t reference;
     unsigned i;
-    int ok;
+    int ok = 0;
 
+    plan.extended_runs = malloc(NTFS_NATIVE_FILE_RUNS * sizeof(*plan.extended_runs));
+    if (!plan.extended_runs)
+        return 0;
     for (i = 0; i < attrs->allocated_count; ++i) {
         const uint8_t *attr = attrs->allocated[i].attribute;
         unsigned size = attrs->allocated[i].bytes, bytes;
@@ -6702,7 +6705,7 @@ static int PlanDeleteAllocation(const struct NTFSLogImage *image, const uint8_t 
         if ((!attrs->reparse && NTFSGet32(attr) == ATTRIBUTE_DATA && !attr[9] &&
              AllocationData(NULL, record, &bytes) != attr) ||
             !DescribeAllocatedStream(image, attr, size, &plan))
-            return 0;
+            goto done;
     }
     /* Check all runs together so different streams cannot release a
      * cluster twice, and publish the releases with the directory edit. */
@@ -6710,6 +6713,8 @@ static int PlanDeleteAllocation(const struct NTFSLogImage *image, const uint8_t 
     ok = bitmap && LoadVolumeBitmap(image, bitmap, &reference) && CheckAllocationRuns(image, bitmap, &plan) &&
         ChangeAllocationTail(image, bitmap, reference, &plan, 0, 0, bitmaps);
     free(bitmap);
+done:
+    free(plan.extended_runs);
     return ok;
 }
 
