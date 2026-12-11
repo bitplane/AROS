@@ -6978,8 +6978,14 @@ static int FindDeleteAttributes(const uint8_t *record, struct DeleteAttributes *
         case 0xe0: /* Resident $EA */
             break;
         case ATTRIBUTE_DATA:
-            if (directory)
-                return 0;
+            if (directory) {
+                unsigned value_bytes;
+
+                /* DOS comments, owner and protection can be named data
+                 * on an otherwise empty directory. */
+                if (!attr[9] || !IndexAttributeName(attr, size) || !ResidentValue(attr, size, &value_bytes))
+                    return 0;
+            }
             break;
         case ATTRIBUTE_INDEX_ROOT:
             if (!directory || attrs->index_root || !HasFilenameIndexName(attr, size) ||
