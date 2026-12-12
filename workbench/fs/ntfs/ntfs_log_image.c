@@ -8063,6 +8063,18 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
     return NTFS_NATIVE_DELETE_COMPLETE;
 }
 
+/* Room for a leaf or branch image which the log updates in place. */
+static unsigned IndexPrefix(const struct NTFSLogImage *image)
+{
+    return NTFSNativeIndexLimit(NTFS_NATIVE_INDEX_PREFIX, image->geometry.cluster_bytes);
+}
+
+/* The same, for an image which must fit in an early-page backup. */
+static unsigned EarlyIndexPrefix(const struct NTFSLogImage *image)
+{
+    return NTFSNativeIndexLimit(NTFS_NATIVE_EARLY_INDEX_PREFIX, image->geometry.cluster_bytes);
+}
+
 /* Repack the tree when a deletion empties a leaf. With a single
  * allocated leaf, also check whether the remaining keys fit in FILE. */
 int NTFSLogImageCompactAfterDelete(struct NTFSNativeFileEdit *edit, const struct NTFSNativeIndexEdit *leaf)
@@ -8199,7 +8211,7 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     /* The first of two logged leaves must also fit in a backup page.
      * Let the caller replan the move before either leaf is changed. */
     if (source_leaf && target_leaf && source_leaf != target_leaf &&
-        source_leaf->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX)
+        source_leaf->bytes > EarlyIndexPrefix(image))
         return result;
     if ((target_rewrite && (to != 2 || target_leaf || !rewrite || !bitmaps)) ||
         (source_leaf && source_leaf->reference != old_parent) ||
@@ -8318,7 +8330,7 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     if (target_leaf) {
         unsigned used = 24 + NTFSGet32(target_leaf->after + 28);
 
-        if (used > NTFS_NATIVE_INDEX_PREFIX)
+        if (used > IndexPrefix(image))
             goto done;
         if (used > target_leaf->bytes)
             target_leaf->bytes = used;
@@ -9227,7 +9239,7 @@ static enum NTFSNativeCreate PlanCompactSplitCreate(const struct NTFSLogImage *i
     entry_bytes = (16 + key_bytes + 7u) & ~7u;
     /* A normal leaf edit has priority. Recovery must reconstruct the
      * same reason for the split from the old index and requested key. */
-    if (used + entry_bytes <= NTFS_NATIVE_INDEX_PREFIX)
+    if (used + entry_bytes <= IndexPrefix(image))
         goto done;
     key = BuildCreatedRecord(image, edit, id, file, sequence, key_bytes, bitmaps, &result);
     if (!key)
@@ -9697,7 +9709,7 @@ static int PrepareRetainedIndex(struct NativeTree *tree, struct NTFSNativeIndexR
         goto done;
     after = 24 + NTFSGet32(change->after + 28);
     change->bytes = before > after ? before : after;
-    if (change->bytes > NTFS_NATIVE_INDEX_PREFIX ||
+    if (change->bytes > IndexPrefix(tree->image) ||
         (tree->retained->data && change->bytes != tree->retained->bytes))
         goto done;
     memcpy(change->after + change->bytes, change->before + change->bytes, sizeof(change->before) - change->bytes);
@@ -10026,7 +10038,7 @@ static enum NTFSNativeRename RewriteNativeTree(const struct NTFSLogImage *image,
     enum NTFSNativeRename result = NTFS_NATIVE_RENAME_UNSUPPORTED;
     enum NTFSNativeCreate staged;
 
-    if (!IndexStride(image) || (retained && retained->bytes > NTFS_NATIVE_INDEX_PREFIX) ||
+    if (!IndexStride(image) || (retained && retained->bytes > IndexPrefix(image)) ||
         !(tree = calloc(1, sizeof(*tree))))
         return result;
     tree->image = image;
@@ -10076,7 +10088,7 @@ static int OpenDeleteIndex(const struct NativeTree *tree, unsigned block, struct
         !NTFSLogValidateIndex(change->before, sizeof(change->before)))
         return 0;
     used = NTFSGet32(change->before + 28);
-    if (used > NTFS_NATIVE_INDEX_PREFIX - 24)
+    if (used > IndexPrefix(tree->image) - 24)
         return 0;
     change->bytes = 24 + used;
     change->reference = tree->reference;
@@ -10088,7 +10100,8 @@ static int OpenDeleteIndex(const struct NativeTree *tree, unsigned block, struct
     return 1;
 }
 
-static int ReplaceSeparatorKey(uint8_t *parent, uint8_t *index, int allocated, uint8_t *old, const uint8_t *source)
+static int ReplaceSeparatorKey(uint8_t *parent, uint8_t *index, int allocated, unsigned prefix, uint8_t *old,
+                               const uint8_t *source)
 {
     uint8_t entry[24 + ((FILE_NAME_BYTES + 2 * 255 + 7) & ~7u)];
     unsigned old_bytes = NTFSGet16(old + 8), bytes = NTFSGet16(source + 8), used;
@@ -10097,7 +10110,7 @@ static int ReplaceSeparatorKey(uint8_t *parent, uint8_t *index, int allocated, u
         return 0;
     if (allocated) {
         used = NTFSGet32(index + 28);
-        if (24 + used - old_bytes + bytes + 8 > NTFS_NATIVE_INDEX_PREFIX)
+        if (24 + used - old_bytes + bytes + 8 > prefix)
             return 0;
     } else if (NTFSGet32(parent + 24) - old_bytes + bytes + 8 > FILE_RECORD_BYTES) {
         return 0;
@@ -10147,9 +10160,9 @@ static enum NTFSNativeRename DeleteNativeSeparator(const struct NTFSLogImage *im
     enum NTFSNativeRename result = NTFS_NATIVE_RENAME_UNSUPPORTED;
 
     if (!tree || !branch || !leaf || !IndexStride(image) ||
-        (retained && ((retained->data && (retained->bytes < 24 || retained->bytes > NTFS_NATIVE_INDEX_PREFIX)) ||
+        (retained && ((retained->data && (retained->bytes < 24 || retained->bytes > IndexPrefix(image))) ||
                       (retained->second && (retained->second_bytes < 24 ||
-                                            retained->second_bytes > NTFS_NATIVE_INDEX_PREFIX)))))
+                                            retained->second_bytes > IndexPrefix(image))))))
         goto done;
     tree->image = image;
     tree->reference = NTFSGet64(name);
@@ -10192,15 +10205,15 @@ static enum NTFSNativeRename DeleteNativeSeparator(const struct NTFSLogImage *im
             continue;
         /* Either edited block may precede the other in the log.
          * At least one must fit in an early-page backup. */
-        if (block && leaf->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX &&
-            (branch->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX ||
+        if (block && leaf->bytes > EarlyIndexPrefix(image) &&
+            (branch->bytes > EarlyIndexPrefix(image) ||
              24 + NTFSGet32(branch->after + 28) - NTFSGet16(key - 8) +
-                NTFSGet16(entry + 8) + 8 > NTFS_NATIVE_EARLY_INDEX_PREFIX))
+                NTFSGet16(entry + 8) + 8 > EarlyIndexPrefix(image)))
             continue;
         found = FindIndexKey(leaf->after, 1, entry + 16, NTFSGet16(entry + 10), NTFSGet64(entry), 0, unlink);
         if (!found || !PatchDirectoryEntry(NULL, leaf->after, 1, found - 16, NULL, 0))
             goto done;
-        patched = ReplaceSeparatorKey(parent, index, block != 0, key - 16, entry);
+        patched = ReplaceSeparatorKey(parent, index, block != 0, IndexPrefix(image), key - 16, entry);
         if (patched < 0)
             goto done;
         if (patched)
@@ -10221,7 +10234,7 @@ static enum NTFSNativeRename DeleteNativeSeparator(const struct NTFSLogImage *im
     staged->old_pivot = staged->pivot_ordinal = UINT32_MAX;
     if ((!retained || !retained->data) && !DescribeSeparatorDeletion(tree, staged, slot, choice))
         goto done;
-    if (block && leaf->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX) {
+    if (block && leaf->bytes > EarlyIndexPrefix(image)) {
         staged->in_place = branch;
         staged->second_in_place = leaf;
         branch = leaf = NULL;
@@ -10596,7 +10609,7 @@ static int PrepareParentLeaf(const struct NTFSLogImage *image, uint8_t *parent, 
     if (ResidentDirectoryIndex(parent, name->parent))
         return saved == NULL;
     *index = malloc(sizeof(**index));
-    return *index && LoadNativeLeaf(image, parent, name, *index, saved, saved_bytes, 0, NULL, NTFS_NATIVE_INDEX_PREFIX, need_ordinal);
+    return *index && LoadNativeLeaf(image, parent, name, *index, saved, saved_bytes, 0, NULL, IndexPrefix(image), need_ordinal);
 }
 
 /* A resident parent keeps its existing two-FILE transaction. For an
@@ -10677,7 +10690,7 @@ unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *image, struct 
         if (files + leaves > NTFS_NATIVE_RESIZE_PAGES)
             return 0;
     }
-    if (leaves == 2 && indexes->leaves[0]->bytes > NTFS_NATIVE_EARLY_INDEX_PREFIX) {
+    if (leaves == 2 && indexes->leaves[0]->bytes > EarlyIndexPrefix(image)) {
         struct NTFSNativeIndexEdit *first_leaf = indexes->leaves[0];
 
         indexes->leaves[0] = indexes->leaves[1];
@@ -10685,7 +10698,7 @@ unsigned NTFSLogImageLoadResizeIndexes(const struct NTFSLogImage *image, struct 
     }
     for (i = 0; i < leaves; ++i)
         indexes->leaves[i]->compact = indexes->leaves[i]->bytes >
-            (i + 1 < leaves ? NTFS_NATIVE_EARLY_INDEX_PREFIX : NTFS_NATIVE_INDEX_PREFIX);
+            (i + 1 < leaves ? EarlyIndexPrefix(image) : IndexPrefix(image));
     return files;
 }
 
@@ -11098,7 +11111,7 @@ enum NTFSNativeCreate NTFSLogImagePlanIndexCreate(const struct NTFSLogImage *ima
     if (id < 24 || id > UINT32_MAX || id == (file->name.parent & NTFS_REFERENCE_RECORD) ||
         id >= image->mft.size / FILE_RECORD_BYTES || !ValidRenameName(file->name.text, file->name.units) ||
         !FreeCreateRecord(edit->before[0], id) ||
-        !LoadNativeLeaf(image, edit->before[1], &file->name, index, saved, saved_bytes, 0, NULL, NTFS_NATIVE_INDEX_PREFIX, 1))
+        !LoadNativeLeaf(image, edit->before[1], &file->name, index, saved, saved_bytes, 0, NULL, IndexPrefix(image), 1))
         return result;
     scan = calloc(1, sizeof(*scan));
     if (!scan)
@@ -11132,11 +11145,12 @@ enum NTFSNativeCreate NTFSLogImagePlanIndexCreate(const struct NTFSLogImage *ima
         goto done;
     }
     index->bytes = 24 + NTFSGet32(index->after + 28);
-    if (edit->security.count && index->bytes > NTFS_NATIVE_SECURITY_INDEX_PREFIX) {
+    if (edit->security.count &&
+        index->bytes > NTFSNativeIndexLimit(NTFS_NATIVE_SECURITY_INDEX_PREFIX, image->geometry.cluster_bytes)) {
         result = NTFS_NATIVE_CREATE_NO_SPACE;
         goto done;
     }
-    if (index->bytes > NTFS_NATIVE_INDEX_PREFIX || (saved && saved_bytes != index->bytes) ||
+    if (index->bytes > IndexPrefix(image) || (saved && saved_bytes != index->bytes) ||
         !DescribeLogFileRecord(image, &edit->changes[0], edit->before[0], id) ||
         !DescribeCreatedBitmap(image, edit, id, bitmaps))
         goto done;
@@ -11163,7 +11177,7 @@ int NTFSLogImageLoadLinkLeaf(const struct NTFSLogImage *image, struct NTFSNative
     uint64_t parent = name->parent;
 
     return (!saved || (NTFSLogImageLoadCreateParent(image, edit, &parent) && parent == name->parent)) &&
-        LoadNativeLeaf(image, edit->before[1], name, leaf, saved, saved_bytes, 0, NULL, NTFS_NATIVE_INDEX_PREFIX, 1);
+        LoadNativeLeaf(image, edit->before[1], name, leaf, saved, saved_bytes, 0, NULL, IndexPrefix(image), 1);
 }
 
 int NTFSLogImageLinkTarget(const uint8_t *before, const uint8_t *after, struct NTFSNativeNewFile *link)
@@ -11309,7 +11323,7 @@ enum NTFSNativeCreate NTFSLogImagePlanLink(const struct NTFSLogImage *image, str
         } else if (PatchDirectoryEntry(parent, index, leaf != NULL, scan->insert, entry, NTFSGet16(entry + 8))) {
             if (leaf)
                 leaf->bytes = 24 + NTFSGet32(leaf->after + 28);
-            if (!leaf || leaf->bytes <= NTFS_NATIVE_INDEX_PREFIX) {
+            if (!leaf || leaf->bytes <= IndexPrefix(image)) {
                 *ordinal = scan->ordinal + (leaf ? leaf->ordinal_base : 0);
                 result = NTFS_NATIVE_CREATE_COMPLETE;
             }

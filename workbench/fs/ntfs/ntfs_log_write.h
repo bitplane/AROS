@@ -41,6 +41,17 @@ static inline unsigned NTFSNativeLogTail(unsigned major, unsigned copy)
 #define NTFS_NATIVE_INDEX_MAX_BLOCKS 2048u
 #define NTFS_NATIVE_INDEX_BITMAPS 2u
 
+/* The prefixes above leave room for one LCN in an INDX update. The
+ * record lists every cluster of the block, and on smaller clusters
+ * the extra LCNs take room from its redo and undo images. */
+static inline unsigned NTFSNativeIndexLimit(unsigned prefix, uint32_t cluster_bytes)
+{
+    const unsigned clusters = cluster_bytes && cluster_bytes < NTFS_NATIVE_INDEX_BYTES ?
+        NTFS_NATIVE_INDEX_BYTES / cluster_bytes : 1;
+
+    return (prefix - (clusters - 1) * 4u) & ~7u;
+}
+
 struct NTFSStagedWrite {
     uint64_t record;
     unsigned offset, bytes;
