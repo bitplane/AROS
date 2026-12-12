@@ -697,7 +697,7 @@ BOOL JournalMFTPage(const struct FSData *volume, UQUAD sector, UQUAD *number)
 
         if (sector >= first && sector - first < span) {
             logical += sector - first;
-            if (logical < volume->journal_home[JOURNAL_MFT] - volume->mft_start)
+            if (logical < (UQUAD)MFT_FIRST_USER_RECORD * volume->mft_size)
                 return FALSE;
             if (number)
                 *number = logical / volume->mft_size;
