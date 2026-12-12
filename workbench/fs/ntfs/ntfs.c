@@ -1229,7 +1229,8 @@ static void RefreshTimestampLocks(struct NTFSMFTEntry *mft, const UBYTE *record,
             struct NTFSMFTEntry *entry = peer->entry ? peer->entry->entry : NULL;
             if (entry && entry->buf && entry->mftrec_no == mft->mftrec_no &&
                 entry->indexed_sequence == mft->indexed_sequence) {
-                memcpy(entry->buf, record, bytes);
+                if (entry->buf != record)
+                    memcpy(entry->buf, record, bytes);
                 if (size_changed) {
                     entry->size = mft->size;
                     global_lock->size = mft->size;
@@ -1239,6 +1240,15 @@ static void RefreshTimestampLocks(struct NTFSMFTEntry *mft, const UBYTE *record,
                 peer->dir->index_stale = TRUE;
         }
     }
+}
+
+/* Every handle on a file keeps its own copy of the FILE record. Give the
+ * others the record and size that a write through one handle produced.
+ */
+void RefreshFileLocks(struct NTFSMFTEntry *mft)
+{
+    if (mft && mft->buf)
+        RefreshTimestampLocks(mft, mft->buf, mft->data->mft_size << SECTORSIZE_SHIFT, TRUE);
 }
 
 struct WriteIndex {
