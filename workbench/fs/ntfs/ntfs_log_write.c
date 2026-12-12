@@ -3728,7 +3728,7 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
     const struct NTFSLogSource *source;
     const uint8_t *shared_tail;
     struct ResidentRecovery *work = NULL;
-    struct BitmapWrite *bitmap_writes = NULL;
+    struct BitmapWrite *bitmap_writes = NULL, *claims = NULL;
     struct NTFSLogRestart restart[2] = {{0}};
     enum ResidentRestart state[2];
     struct LogWriter writer = {
@@ -3855,8 +3855,9 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
             state[authority] == RESIDENT_RESTART_CLOSED ? BITMAP_AFTER : BITMAP_PENDING;
 
         bitmap_writes = AllocateBitmapWrites(&work->bitmaps);
-        if (!bitmap_writes || !PrepareBitmapWrites(image, &work->bitmaps, bitmap_state, bitmap_writes, NULL,
-                                                     &bitmap_count))
+        claims = AllocateBitmapWrites(&work->bitmaps);
+        if (!bitmap_writes || !claims ||
+            !PrepareBitmapWrites(image, &work->bitmaps, bitmap_state, bitmap_writes, claims, &bitmap_count))
             goto done;
         for (i = 0; i < bitmap_count; ++i)
             change_bitmap |= bitmap_writes[i].end != 0;
@@ -3905,10 +3906,11 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
     /* A remount after an I/O failure can still see a pending restart in
      * the device cache. Make its publication durable before changing home. */
     if (((changed || change_bitmap || index_changed) && !staged && !NTFSLogImageFlush(image)) ||
+        (change_bitmap && !WriteClaims(image, claims, bitmap_count)) ||
         (changed && !WriteResidentHomes(image, work->sectors, work->committed, count, changed, work->short_headers,
                                         work->shortened)) ||
         !WriteIndexHomes(image, writer.indexes, writer.index_count, index_changed) ||
-        (change_bitmap && !WriteBitmaps(image, bitmap_writes, NULL, bitmap_count)))
+        (change_bitmap && !WriteBitmaps(image, bitmap_writes, claims, bitmap_count)))
         goto done;
     /* Keep the authoritative restart until its peer is durably closed.
      * A second interruption always leaves either replay or repair possible. */
@@ -3949,6 +3951,7 @@ done:
             result = PublishClosedRestartPair(image, &repaired) ?
                 NTFS_RESIDENT_RECOVERY_COMPLETE : NTFS_RESIDENT_RECOVERY_IO_ERROR;
     }
+    free(claims);
     free(bitmap_writes);
     if (work) {
         free(work->bitmaps.extra);
