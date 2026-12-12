@@ -704,6 +704,7 @@ static int WriteBoot(const struct NTFSFormatOutput *out, const struct Layout *la
                      uint64_t partition_start)
 {
     uint64_t sectors = layout->bytes / IMAGE_SECTOR - 1;
+    uint64_t partition_copy = layout->bytes + NTFS_JOURNAL_TAIL_UNITS * IMAGE_CLUSTER - IMAGE_SECTOR;
 
     memset(buffer, 0, IMAGE_CLUSTER);
     memcpy(buffer, NTFS_JOURNAL_OWNER, 8);
@@ -740,7 +741,8 @@ static int WriteBoot(const struct NTFSFormatOutput *out, const struct Layout *la
     NTFSPut16(buffer + 510, 0xaa55);
 
     return WriteAt(out, layout->bytes - IMAGE_SECTOR, buffer, IMAGE_SECTOR) &&
-        out->flush(out->context) && WriteAt(out, 0, buffer, IMAGE_SECTOR) && out->flush(out->context);
+        WriteAt(out, partition_copy, buffer, IMAGE_SECTOR) && out->flush(out->context) &&
+        WriteAt(out, 0, buffer, IMAGE_SECTOR) && out->flush(out->context);
 }
 
 int NTFSFormatLabel(const char *label)
@@ -755,7 +757,7 @@ int FormatNTFS(const struct NTFSFormatOutput *out, uint64_t bytes, const char *l
                uint64_t partition_start)
 {
     struct Layout layout;
-    uint64_t end = bytes + NTFS_JOURNAL_UNITS * IMAGE_CLUSTER;
+    uint64_t end = bytes + NTFS_JOURNAL_TAIL_UNITS * IMAGE_CLUSTER;
     uint8_t *buffer = out->buffer;
 
     if (bytes < NTFS_FORMAT_MIN_BYTES || bytes > NTFS_FORMAT_MAX_BYTES ||

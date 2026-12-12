@@ -1384,7 +1384,7 @@ static int CheckFormatExtent(void *context, uint64_t bytes)
 
 LONG FormatPartitionNTFS(const UBYTE *label, ULONG length)
 {
-    const UQUAD tail = NTFS_JOURNAL_UNITS * NTFS_JOURNAL_SECTORS;
+    const UQUAD tail = NTFS_JOURNAL_TAIL_UNITS * NTFS_JOURNAL_SECTORS;
     const UQUAD max = NTFS_FORMAT_MAX_PARTITION_BYTES >> SECTORSIZE_SHIFT;
     struct DeviceFormat format = { .error = ERROR_UNKNOWN };
     struct NTFSFormatOutput output = {

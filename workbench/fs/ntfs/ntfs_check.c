@@ -327,7 +327,7 @@ static int ImageEnvelope(struct Image *image, const uint8_t *boot, uint64_t leng
 
     if (length == volume_bytes)
         return 1;
-    if (length == volume_bytes + NTFS_JOURNAL_UNITS * IMAGE_CLUSTER) {
+    if (length == volume_bytes + NTFS_JOURNAL_TAIL_UNITS * IMAGE_CLUSTER) {
         units = NTFS_JOURNAL_UNITS;
         magic = NTFS_JOURNAL_OWNER;
     } else if (length == volume_bytes + NTFS_JOURNAL_V4_UNITS * IMAGE_CLUSTER) {
@@ -357,7 +357,11 @@ static int ImageEnvelope(struct Image *image, const uint8_t *boot, uint64_t leng
     if (!ReadAt(image->file, volume_bytes + (units - 1) * IMAGE_CLUSTER, block, sizeof(block)) ||
         !Filled(block, sizeof(block), 0))
         return 0;
-    return 1;
+    /* The current layout ends with a boot sector copy in the last sector. */
+    return units != NTFS_JOURNAL_UNITS ||
+        (ReadAt(image->file, volume_bytes + units * IMAGE_CLUSTER, block, sizeof(block)) &&
+         Filled(block, IMAGE_CLUSTER - IMAGE_SECTOR, 0) &&
+         !memcmp(block + IMAGE_CLUSTER - IMAGE_SECTOR, boot, IMAGE_SECTOR));
 }
 
 static int Geometry(struct Image *image)
