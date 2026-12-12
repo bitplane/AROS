@@ -59,7 +59,7 @@ struct LogPage {
 struct LogWriter {
     struct LogPage page;
     unsigned count, capacity;
-    int raw_files, decoded_files, resident_edits, legacy_padding, legacy_named_open, legacy_tags;
+    int raw_files, decoded_files, resident_edits, legacy_padding, legacy_named_open, legacy_tags, legacy_mirror;
     uint64_t bootstrap_lsn;
     uint64_t undo_head;
     uint64_t clean_lsn;
@@ -717,10 +717,12 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
 {
     unsigned offset_bits = LogOffsetBits(size), i, last_bytes, forget_bytes, early = 0;
     unsigned maps = bitmaps ? bitmaps->count : 0;
-    /* A growth transaction contains only record zero and its mirror.
-     * Both homes must agree byte for byte across bootstrap replay. */
+    /* A growth transaction changes only record zero and its mirror, and
+     * both homes agree byte for byte. Windows logs record zero alone and
+     * refreshes the mirror itself. A replayed mirror redo is flushed on
+     * its own and leaves the copies out of step. Older writers logged it. */
     int growing_mft = count == 2 && changes[1].mft_mirror;
-    unsigned indexes = writer->index_count + growing_mft;
+    unsigned indexes = writer->index_count + (growing_mft && writer->legacy_mirror);
     int bitmap_first = writer->indexes[0] && writer->indexes[0]->bitmap_first;
     uint64_t checkpoint, step, last;
     struct LogPage *page = &writer->page;
@@ -748,6 +750,11 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
     for (i = 0; i < count; ++i) {
         uint8_t *home = writer->home ? writer->home + i * NTFS_NATIVE_FILE_BYTES : NULL;
 
+        if (changes[i].mft_mirror && !writer->legacy_mirror) {
+            if (home)
+                memcpy(home, writer->home, NTFS_NATIVE_FILE_BYTES);
+            continue;
+        }
         if (changes[i].mft_mirror &&
             (!AdvanceLogPage(writer) ||
              !AppendOpenAttribute(writer, LOG_INDEX_SLOT, 0x80, changes[i].reference,
@@ -1669,7 +1676,8 @@ static int CommitRecordBatch(const struct NTFSNativeIO *io, const struct NTFSLog
     const unsigned home_pages = count + index_count;
     const struct NTFSNativeIndexEdit *index = index_count ? indexes[0] : NULL;
     const unsigned bitmap_pages = BitmapLogPages(bitmaps, index);
-    const unsigned log_count = home_pages + bitmap_pages;
+    /* The mirror's home is written but not logged. */
+    const unsigned log_count = home_pages - (count == 2 && changes[1].mft_mirror) + bitmap_pages;
     struct LogWriter writer = {
         .page = { .next = LOG_DATA },
         .count = 1, .capacity = log_count, .raw_files = 1, .decoded_files = 1, .home = committed,
@@ -3274,7 +3282,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
     const uint8_t *saved_parent = NULL, *saved_target = NULL;
     struct NTFSNativeIndexPreimage retained = {0};
     const struct NTFSResidentWrite *changes = &change;
-    unsigned next, operation, count = 1, ok = 0;
+    unsigned next, operation, count = 1, unlogged = 0, ok = 0;
     uint64_t id;
     int creating, raw_file;
     static const uint8_t blank[NTFS_NATIVE_FILE_BYTES];
@@ -3331,9 +3339,14 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
 
         if (!raw_file || creating || !edit ||
             NTFSLogImagePlanMFTGrowth(image, edit, &allocation, &work->bitmaps, after) != NTFS_NATIVE_CREATE_COMPLETE ||
-            !NTFSLogImageInitMFTGrowth(image, &allocation, 1) ||
-            !ReadResidentRecordPage(source, work, 1))
+            !NTFSLogImageInitMFTGrowth(image, &allocation, 1))
             goto done;
+        /* Older writers logged the mirror on a second page. Either way
+         * its home is rebuilt from record zero's. */
+        writer->legacy_mirror = PageLinksToNext(work->logged, next);
+        if (writer->legacy_mirror && !ReadResidentRecordPage(source, work, 1))
+            goto done;
+        unlogged = !writer->legacy_mirror;
         changes = edit->changes;
         count = 2;
     } else if (NTFSGet16(work->logged + next + LOG_HEADER) == NTFS_LOG_FORGET) {
@@ -3554,7 +3567,7 @@ verify:
     if (!work->resize_indexes)
         writer->index_count = (writer->indexes[0] != NULL) + (writer->indexes[1] != NULL);
     writer->bitmap_pages = work->bitmap_pages;
-    writer->capacity = count + writer->index_count + writer->bitmap_pages;
+    writer->capacity = count - unlogged + writer->index_count + writer->bitmap_pages;
     if (count + writer->index_count > NTFS_NATIVE_RESIZE_PAGES ||
         (writer->bitmap_pages ? writer->bitmap_pages != BitmapLogPages(&work->bitmaps, writer->indexes[0]) :
                                work->bitmaps.count > NTFS_NATIVE_INLINE_BITMAPS) ||

@@ -2608,22 +2608,33 @@ static int WriteStream(const struct NTFSLogImage *image, const struct DataStream
     return !bytes;
 }
 
-/* In-place recovery does not write the mirror. Resolve its mapping
- * and require it to be current before publishing a clean restart. */
-static int RecoveryMirrorCurrent(const struct NTFSLogImage *image)
+/* In-place recovery replays no home within the mirror. Resolve its
+ * mapping first. Once the homes are durable, rebuild the mirror from
+ * the recovered records: a log of MFT growth carries record zero alone,
+ * as Windows writes it, so the mirror can still hold the older copy. */
+static int RecoveryMirror(const struct NTFSLogImage *image, int rebuild)
 {
     const unsigned mirrored = 4 * FILE_RECORD_BYTES;
     uint64_t mirror = image->mirror * image->geometry.cluster_bytes;
     struct DataStream *stream = malloc(sizeof(*stream));
     uint8_t *pages = malloc(2 * mirrored);
+    unsigned i;
     int ok = stream && pages &&
         ReadStream(image, &image->mft, FILE_RECORD_BYTES, pages, FILE_RECORD_BYTES) &&
         FindData(pages, image, stream) &&
-        StreamPlacement(image, stream, 0, mirror, mirrored) &&
-        ReadStream(image, &image->mft, 0, pages, mirrored) &&
-        NTFSLogImageRead(image, mirror, pages + mirrored, mirrored) &&
-        !memcmp(pages, pages + mirrored, mirrored);
+        StreamPlacement(image, stream, 0, mirror, mirrored);
 
+    if (ok && rebuild &&
+        (ok = ReadStream(image, &image->mft, 0, pages, mirrored) &&
+              NTFSLogImageRead(image, mirror, pages + mirrored, mirrored)) &&
+        memcmp(pages, pages + mirrored, mirrored)) {
+        /* Never replace the mirror with a record that is not whole. */
+        for (i = 0; ok && i < 4; ++i) {
+            memcpy(pages + mirrored, pages + i * FILE_RECORD_BYTES, FILE_RECORD_BYTES);
+            ok = NTFSDecodeRecord(pages + mirrored, FILE_RECORD_BYTES, "FILE") == NTFS_RECORD_OK;
+        }
+        ok = ok && NTFSLogImageWrite(image, mirror, pages, mirrored) && NTFSLogImageFlush(image);
+    }
     free(pages);
     free(stream);
     return ok;
@@ -2700,7 +2711,7 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
     unsigned i;
     int advance;
 
-    if (!NTFSLogImageNativePlacement(image) || !RecoveryMirrorCurrent(image))
+    if (!NTFSLogImageNativePlacement(image) || !RecoveryMirror(image, 0))
         return 0;
     if (append) {
         newest = append->last;
@@ -2727,7 +2738,7 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
     for (i = 0; i < count; ++i)
         if (!NTFSLogImageWrite(image, homes[i].at, homes[i].data, NTFS_LOG_SECTOR_BYTES))
             return -1;
-    if (count && !NTFSLogImageFlush(image))
+    if ((count && !NTFSLogImageFlush(image)) || !RecoveryMirror(image, 1))
         return -1;
     if (repair && !PublishLogTailRepair(image, repair))
         return -1;
