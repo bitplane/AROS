@@ -5199,12 +5199,70 @@ static int ReservedClusters(const struct NTFSNativeBitmaps *reserved, uint64_t r
     return 0;
 }
 
+/* Read one bitmap page. The on-disk bitmap does not show clusters
+ * selected earlier in this transaction, so mark those as used too. */
+static int ReadPlannedBitmap(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                             const struct NTFSNativeAllocation *plan, const struct NTFSNativeBitmaps *reserved,
+                             uint64_t reference, uint64_t base, unsigned limit, uint8_t *page)
+{
+    const struct NTFSNativeDataRun *runs = NTFSNativeRunList(plan);
+    const unsigned cluster = image->geometry.cluster_bytes, bits = cluster * 8;
+    unsigned j;
+
+    if (!ReadStream(image, bitmap, base / 8, page, cluster))
+        return 0;
+    for (j = 0; j < plan->count; ++j) {
+        const struct NTFSNativeDataRun *run = &runs[j];
+        unsigned bit, end;
+
+        if (run->lcn < base || run->lcn >= base + limit)
+            continue;
+        bit = run->lcn - base;
+        end = bit + run->clusters;
+        for (; bit < end; ++bit)
+            page[bit / 8] |= 1u << (bit % 8);
+    }
+    for (j = 0; reserved && j < reserved->count; ++j) {
+        const struct NTFSNativeBitmap *map = NTFSNativeBitmapAt(reserved, j);
+        unsigned bit, end;
+
+        if (!map->allocate || map->type != ATTRIBUTE_DATA || map->reference != reference ||
+            map->vcn != base / bits)
+            continue;
+        end = map->bit + map->count;
+        for (bit = map->bit; bit < end; ++bit)
+            page[bit / 8] |= 1u << (bit % 8);
+    }
+    return 1;
+}
+
+/* Count the free clusters this transaction has not claimed, up to
+ * wanted. Returns -1 if the bitmap cannot be read. */
+static int64_t PlannedFreeClusters(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                                   const struct NTFSNativeAllocation *plan, uint64_t wanted,
+                                   const struct NTFSNativeBitmaps *reserved, uint64_t reference)
+{
+    uint8_t page[LOG_INDEX_BYTES];
+    const unsigned bits = image->geometry.cluster_bytes * 8;
+    uint64_t base, found = 0;
+
+    for (base = 0; base < image->geometry.clusters && found < wanted; base += bits) {
+        uint64_t left = image->geometry.clusters - base;
+        unsigned limit = left < bits ? (unsigned)left : bits, j;
+
+        if (!ReadPlannedBitmap(image, bitmap, plan, reserved, reference, base, limit, page))
+            return -1;
+        for (j = 0; j < limit; ++j)
+            found += !(page[j / 8] & (1u << (j % 8)));
+    }
+    return found < wanted ? (int64_t)found : (int64_t)wanted;
+}
+
 static int ChooseAllocation(const struct NTFSLogImage *image, const struct DataStream *bitmap,
                             const struct NTFSNativeAllocation *plan, uint64_t wanted,
                             const struct NTFSNativeBitmaps *reserved, uint64_t reference,
                             const struct DataRun *mft_space, uint64_t *lcn, uint64_t *count)
 {
-    const struct NTFSNativeDataRun *runs = NTFSNativeRunList(plan);
     uint8_t page[LOG_INDEX_BYTES];
     const unsigned cluster = image->geometry.cluster_bytes, bits = cluster * 8;
     uint64_t base;
@@ -5215,32 +5273,8 @@ static int ChooseAllocation(const struct NTFSLogImage *image, const struct DataS
         unsigned limit = left < bits ? (unsigned)left : bits;
         unsigned j, free = 0;
 
-        if (!ReadStream(image, bitmap, base / 8, page, cluster))
+        if (!ReadPlannedBitmap(image, bitmap, plan, reserved, reference, base, limit, page))
             return 0;
-        /* The on-disk bitmap does not show clusters selected earlier
-         * in this transaction. Exclude them before choosing another run. */
-        for (j = 0; j < plan->count; ++j) {
-            const struct NTFSNativeDataRun *run = &runs[j];
-            unsigned bit, end;
-
-            if (run->lcn < base || run->lcn >= base + limit)
-                continue;
-            bit = run->lcn - base;
-            end = bit + run->clusters;
-            for (; bit < end; ++bit)
-                page[bit / 8] |= 1u << (bit % 8);
-        }
-        for (j = 0; reserved && j < reserved->count; ++j) {
-            const struct NTFSNativeBitmap *map = NTFSNativeBitmapAt(reserved, j);
-            unsigned bit, end;
-
-            if (!map->allocate || map->type != ATTRIBUTE_DATA || map->reference != reference ||
-                map->vcn != base / bits)
-                continue;
-            end = map->bit + map->count;
-            for (bit = map->bit; bit < end; ++bit)
-                page[bit / 8] |= 1u << (bit % 8);
-        }
         if (mft_space) {
             uint64_t bit = mft_space->lcn > base ? mft_space->lcn : base;
             uint64_t end = mft_space->lcn + mft_space->clusters;
@@ -5316,8 +5350,14 @@ static enum NTFSNativeResize ResizeAllocation(const struct NTFSLogImage *image, 
         if (!available || (use_mft_space && plan->count + 1 < limit)) {
             uint64_t preferred, found;
 
-            if (plan->count == limit)
-                return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+            if (plan->count == limit) {
+                /* Without another run the request can only fail. Say
+                 * so plainly when the volume could not hold it anyway. */
+                int64_t left = PlannedFreeClusters(image, bitmap, plan, add, reserved, reference);
+
+                return left >= 0 && (uint64_t)left < add ? NTFS_NATIVE_RESIZE_NO_SPACE :
+                    NTFS_NATIVE_RESIZE_UNSUPPORTED;
+            }
             if (!ChooseAllocation(image, bitmap, plan, add, reserved, reference,
                                   mft_space.clusters ? &mft_space : NULL, &preferred, &found)) {
                 if (!available)
