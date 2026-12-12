@@ -3520,10 +3520,14 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
             break;
         }
         if (creating) {
-            work->bitmaps.count = 1;
+            /* An index leaf plan already holds the record's bitmap and
+             * any staged descriptor's clusters. Keep them. */
             if (!work->index) {
-                enum NTFSNativeCreate result = NTFSLogImagePlanCreate(image, edit, id, &created, &work->bitmaps, &ordinal,
-                                                                     saved_parent ? &promotion : NULL, saved_parent);
+                enum NTFSNativeCreate result;
+
+                work->bitmaps.count = 1;
+                result = NTFSLogImagePlanCreate(image, edit, id, &created, &work->bitmaps, &ordinal,
+                                                saved_parent ? &promotion : NULL, saved_parent);
 
                 /* A parent with allocation cannot enter resident
                  * promotion. Its redo can describe a two-leaf split. */
