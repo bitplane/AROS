@@ -6070,6 +6070,8 @@ static enum NTFSNativeResize AddDataExtent(const struct NTFSLogImage *image, con
         split = plan->old_clusters;
     } else if (!SplitDataMapping(file, at, bytes, list_bytes - source.attr_bytes, plan,
                                  image->geometry.cluster_bytes, &split)) {
+        /* The base record has no room for the list and a first mapping. */
+        result = NTFS_NATIVE_RESIZE_NO_SPACE;
         goto done;
     }
     if (logged_after && split != saved_split)
@@ -6262,8 +6264,13 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     } else if (!retire) {
         create = !ReplaceAllocationAttribute(file, attr_at, attr_bytes, plan, cluster, 0);
     }
-    if ((create && (old.resident_offset || !old.clusters || clusters <= old.clusters)) ||
-        (logged_after && (create != logged_create || (!retire && indexes->data_extent_count > 1))))
+    if (create && (old.resident_offset || !old.clusters || clusters <= old.clusters)) {
+        /* Only an extension record could hold this mapping, and none
+         * can be added here. The FILE record is out of space. */
+        result = NTFS_NATIVE_RESIZE_NO_SPACE;
+        goto done;
+    }
+    if (logged_after && (create != logged_create || (!retire && indexes->data_extent_count > 1)))
         goto done;
 
     /* Update name values before the attribute list moves them. Reserve
