@@ -5273,6 +5273,23 @@ static int ChooseAllocation(const struct NTFSLogImage *image, const struct DataS
     return 1;
 }
 
+/* Leave an eighth of the volume after $MFT for its growth, the zone
+ * other NTFS drivers keep by default. $MFT can describe only the runs
+ * that fit in its first sector, so other files must not split it.
+ * The disk bitmap stays unchanged and allocations can use this space
+ * when there are no free runs elsewhere. */
+static struct DataRun MFTSpace(const struct NTFSLogImage *image, const struct DataStream *mft)
+{
+    const struct DataRun *tail = &mft->runs[mft->count - 1];
+    struct DataRun space = { .lcn = tail->lcn + tail->clusters, .clusters = image->geometry.clusters / 8 };
+
+    if (space.lcn >= image->geometry.clusters)
+        space.clusters = 0;
+    else if (space.clusters > image->geometry.clusters - space.lcn)
+        space.clusters = image->geometry.clusters - space.lcn;
+    return space;
+}
+
 static enum NTFSNativeResize ResizeAllocation(const struct NTFSLogImage *image, const struct DataStream *bitmap,
                                               struct NTFSNativeAllocation *plan, uint64_t clusters,
                                               const struct NTFSNativeBitmaps *reserved, uint64_t reference)
@@ -5280,18 +5297,8 @@ static enum NTFSNativeResize ResizeAllocation(const struct NTFSLogImage *image, 
     struct NTFSNativeDataRun *runs = plan->extended_runs ? plan->extended_runs : plan->runs;
     unsigned limit = plan->extended_runs ? NTFS_NATIVE_FILE_RUNS : NTFS_NATIVE_DATA_RUNS;
     const unsigned cluster = image->geometry.cluster_bytes, window = cluster * 8;
-    const struct DataRun *tail = &image->mft.runs[image->mft.count - 1];
-    struct DataRun mft_space = { .lcn = tail->lcn + tail->clusters, .clusters = 1024 * 1024 / cluster };
+    const struct DataRun mft_space = MFTSpace(image, &image->mft);
 
-    /* Leave a modest amount of space adjacent to $MFT for growth.
-     * The disk bitmap stays unchanged and allocations can use this
-     * space when there are no free runs elsewhere. */
-    if (mft_space.clusters > image->geometry.clusters / 16)
-        mft_space.clusters = image->geometry.clusters / 16;
-    if (mft_space.lcn >= image->geometry.clusters)
-        mft_space.clusters = 0;
-    else if (mft_space.clusters > image->geometry.clusters - mft_space.lcn)
-        mft_space.clusters = image->geometry.clusters - mft_space.lcn;
     if (clusters > image->geometry.clusters)
         return NTFS_NATIVE_RESIZE_NO_SPACE;
     while (clusters > plan->clusters) {
@@ -11175,16 +11182,22 @@ static int NativeMFTAdjacent(const struct NTFSLogImage *image, const struct Nati
     uint8_t page[LOG_INDEX_BYTES];
 
     *clusters = 0;
+    if (lcn >= image->geometry.clusters)
+        return 1;
     if (wanted > bits - bit)
         wanted = bits - bit;
-    if (!LiveAllocationRange(image, &streams->volume_bitmap, lcn, wanted) ||
-        OverlapsStream(image, &streams->record_bitmap, lcn * cluster, wanted * cluster))
-        return 1;
+    if (wanted > image->geometry.clusters - lcn)
+        wanted = image->geometry.clusters - lcn;
     if (!ReadStream(image, &streams->volume_bitmap, lcn / bits * cluster, page, cluster))
         return 0;
+    /* Take the free clusters up to the next allocated one, such as
+     * the record bitmap, rather than starting another run before it. */
     while (count < wanted && !(page[(bit + count) / 8] & (1u << ((bit + count) % 8))) &&
            !ReservedClusters(reserved, streams->bitmap_reference, bits, lcn + count, 1))
         ++count;
+    if (count && (!LiveAllocationRange(image, &streams->volume_bitmap, lcn, count) ||
+                  OverlapsStream(image, &streams->record_bitmap, lcn * cluster, count * cluster)))
+        count = 0;
     *clusters = count;
     return 1;
 }
@@ -11268,6 +11281,11 @@ static int NativeMFTExistingRecords(const struct NTFSLogImage *image, const stru
     return !count;
 }
 
+static uint64_t BitmapRecords(uint64_t bytes, uint64_t limit)
+{
+    return bytes > limit / 8 ? limit : bytes * 8;
+}
+
 enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image,
                                                struct NTFSNativeFileEdit *edit,
                                                struct NTFSNativeMFTGrowth *growth,
@@ -11282,13 +11300,13 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
     const unsigned cluster = image->geometry.cluster_bytes;
     const unsigned batch = cluster < FILE_RECORD_BYTES ? FILE_RECORD_BYTES : cluster;
     const unsigned clusters_per_batch = batch / cluster, records_per_batch = batch / FILE_RECORD_BYTES;
-    uint64_t lcn = 0, clusters, old_records, new_records, records, bitmap_bytes, bitmap_lcn = 0;
-    uint64_t bitmap_allocated, allocated, mirror_at = image->mirror * cluster;
+    uint64_t lcn = 0, clusters = 0, old_records, new_records, records, bitmap_bytes, bitmap_lcn = 0;
+    uint64_t bitmap_allocated, bitmap_clusters = 0, allocated, mirror_at = image->mirror * cluster;
     const uint64_t record_limit = (uint64_t)UINT32_MAX + 1;
     unsigned first, used, data, bitmap;
     /* Staging writes through both streams. Record zero is their owner. */
     const unsigned guard = logged_after ? GUARD_STABLE : GUARD_LIVE & ~(1u << GUARD_MFT);
-    int grow_bitmap, preallocated;
+    int preallocated;
     enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
 
     if (!old || !streams || cluster > LOG_INDEX_BYTES ||
@@ -11313,39 +11331,61 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
         result = NTFS_NATIVE_CREATE_NO_SPACE;
         goto done;
     }
-    if ((old_records + 7) / 8 > streams->record_bitmap.size)
+    if ((old_records + 7) / 8 > streams->record_bitmap.size || !bitmap_allocated || bitmap_allocated % cluster)
         goto done;
-    /* Fill the existing bitmap before allocating another cluster. */
-    grow_bitmap = old_records / 8 == bitmap_allocated;
     allocated = NTFSGet64(before + data + 40);
     preallocated = old->mft.size < allocated;
-    records = record_limit - old_records;
-    if (!grow_bitmap) {
-        uint64_t bitmap_records = bitmap_allocated > record_limit / 8 ? record_limit : bitmap_allocated * 8;
-
-        if (bitmap_records - old_records < records)
-            records = bitmap_records - old_records;
-    }
-    if (records > NTFS_NATIVE_MFT_GROW_RECORDS)
-        records = NTFS_NATIVE_MFT_GROW_RECORDS;
-    if (preallocated && records > (allocated - old->mft.size) / FILE_RECORD_BYTES)
+    if (preallocated) {
         records = (allocated - old->mft.size) / FILE_RECORD_BYTES;
-    clusters = preallocated ? 0 : records / records_per_batch * clusters_per_batch;
-    if (!records || (!preallocated && !clusters)) {
-        result = NTFS_NATIVE_CREATE_NO_SPACE;
-        goto done;
+        if (records > NTFS_NATIVE_MFT_GROW_RECORDS)
+            records = NTFS_NATIVE_MFT_GROW_RECORDS;
+    } else {
+        /* Grow in proportion to $MFT, so the runs that fit in its
+         * first sector can describe a volume full of records. */
+        records = old_records / 4;
+        if (records < NTFS_NATIVE_MFT_GROW_RECORDS)
+            records = NTFS_NATIVE_MFT_GROW_RECORDS;
+        if (records > NTFS_NATIVE_MFT_GROW_MAX)
+            records = NTFS_NATIVE_MFT_GROW_MAX;
+    }
+    if (records > record_limit - old_records)
+        records = record_limit - old_records;
+    if (BitmapRecords(bitmap_allocated, record_limit) - old_records < records) {
+        /* Extend the bitmap with this growth rather than ending the
+         * growth at its last bit. Double it to keep its runs few too. */
+        uint64_t needed = ((old_records + records + 63) / 64 * 8 - bitmap_allocated + cluster - 1) / cluster;
+
+        bitmap_clusters = bitmap_allocated / cluster;
+        if (bitmap_clusters < needed)
+            bitmap_clusters = needed;
+        if (bitmap_clusters > cluster * 8)
+            bitmap_clusters = cluster * 8;
     }
 
     if (logged_after) {
         struct DataStream *updated = &streams->mirror, *updated_bitmap = &streams->volume_bitmap;
         unsigned changed_data, changed_bitmap;
-        uint64_t tail_clusters;
+        uint64_t tail_clusters, bitmap_after;
 
         /* Rebuild the exact new record from its logged preimage. */
-        if (!NativeMFTAttributes(image, logged_after, updated, updated_bitmap, &changed_data, &changed_bitmap) ||
-            updated->size <= old->mft.size || updated->size % FILE_RECORD_BYTES ||
-            updated->size - old->mft.size > records * FILE_RECORD_BYTES ||
-            NTFSGet64(logged_after + changed_bitmap + 40) != bitmap_allocated + (grow_bitmap ? cluster : 0))
+        if (!NativeMFTAttributes(image, logged_after, updated, updated_bitmap, &changed_data, &changed_bitmap))
+            goto done;
+        bitmap_after = NTFSGet64(logged_after + changed_bitmap + 40);
+        if (bitmap_after < bitmap_allocated || (bitmap_after - bitmap_allocated) % cluster ||
+            (bitmap_after - bitmap_allocated) / cluster > bitmap_clusters)
+            goto done;
+        bitmap_clusters = (bitmap_after - bitmap_allocated) / cluster;
+        if (bitmap_clusters) {
+            const struct DataRun *last = &updated_bitmap->runs[updated_bitmap->count - 1];
+
+            if (last->clusters < bitmap_clusters)
+                goto done;
+            bitmap_lcn = last->lcn + last->clusters - bitmap_clusters;
+        }
+        if (BitmapRecords(bitmap_after, record_limit) - old_records < records)
+            records = BitmapRecords(bitmap_after, record_limit) - old_records;
+        if (updated->size <= old->mft.size || updated->size % FILE_RECORD_BYTES ||
+            updated->size - old->mft.size > records * FILE_RECORD_BYTES)
             goto done;
         records = (updated->size - old->mft.size) / FILE_RECORD_BYTES;
         if (!preallocated) {
@@ -11357,34 +11397,39 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
         }
         if (NTFSGet64(logged_after + changed_data + 40) != allocated + clusters * cluster)
             goto done;
-        if (grow_bitmap) {
-            const struct DataRun *last = &updated_bitmap->runs[updated_bitmap->count - 1];
-
-            bitmap_lcn = last->lcn + last->clusters - 1;
-        }
     }
     if (!LoadVolumeBitmap(old, &streams->volume_bitmap, &streams->bitmap_reference))
         goto done;
     bitmaps->count = 0;
-    if (grow_bitmap) {
+    if (!logged_after && bitmap_clusters) {
+        const struct DataRun *last = &streams->record_bitmap.runs[streams->record_bitmap.count - 1];
+        const struct DataRun space = MFTSpace(old, &old->mft);
         uint64_t count = 0;
 
-        if (!logged_after) {
-            const struct DataRun *last = &streams->record_bitmap.runs[streams->record_bitmap.count - 1];
-
-            bitmap_lcn = last->lcn + last->clusters;
-            if (!NativeMFTAdjacent(old, streams, bitmap_lcn, 1, NULL, &count) ||
-                (!count && !ChooseAllocation(old, &streams->volume_bitmap, &empty, 1, NULL,
-                                             streams->bitmap_reference, NULL, &bitmap_lcn, &count)))
-                goto done;
-            if (!count) {
-                result = NTFS_NATIVE_CREATE_NO_SPACE;
-                goto done;
-            }
+        /* Prefer extending the bitmap's last run, then free space
+         * outside the zone kept for $MFT itself. */
+        bitmap_lcn = last->lcn + last->clusters;
+        if (!NativeMFTAdjacent(old, streams, bitmap_lcn, bitmap_clusters, NULL, &count) ||
+            (!count && !ChooseAllocation(old, &streams->volume_bitmap, &empty, bitmap_clusters, NULL,
+                                         streams->bitmap_reference, &space, &bitmap_lcn, &count)) ||
+            (!count && !ChooseAllocation(old, &streams->volume_bitmap, &empty, bitmap_clusters, NULL,
+                                         streams->bitmap_reference, NULL, &bitmap_lcn, &count)))
+            goto done;
+        bitmap_clusters = count;
+        if (BitmapRecords(bitmap_allocated + count * cluster, record_limit) - old_records < records)
+            records = BitmapRecords(bitmap_allocated + count * cluster, record_limit) - old_records;
+    }
+    if (!logged_after) {
+        clusters = preallocated ? 0 : records / records_per_batch * clusters_per_batch;
+        if (!records || (!preallocated && !clusters)) {
+            result = NTFS_NATIVE_CREATE_NO_SPACE;
+            goto done;
         }
-        if (OverlapsStream(old, &streams->record_bitmap, bitmap_lcn * cluster, cluster) ||
+    }
+    if (bitmap_clusters) {
+        if (OverlapsStream(old, &streams->record_bitmap, bitmap_lcn * cluster, bitmap_clusters * cluster) ||
             !VolumeBitmapRange(old, &streams->volume_bitmap, streams->bitmap_reference,
-                               bitmap_lcn, 1, 1, &bitmaps->maps[bitmaps->count]))
+                               bitmap_lcn, bitmap_clusters, 1, &bitmaps->maps[bitmaps->count]))
             goto done;
         ++bitmaps->count;
     }
@@ -11405,12 +11450,12 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
         }
     }
     if (preallocated) {
-        if ((grow_bitmap && OverlapsStream(old, &old->mft, bitmap_lcn * cluster, cluster)) ||
+        if ((bitmap_clusters && OverlapsStream(old, &old->mft, bitmap_lcn * cluster, bitmap_clusters * cluster)) ||
             !NativeMFTExistingRecords(old, streams, old->mft.size, records, growth))
             goto done;
     } else {
         if (OverlapsStream(old, &streams->record_bitmap, lcn * cluster, clusters * cluster) ||
-            (grow_bitmap && bitmap_lcn >= lcn && bitmap_lcn - lcn < clusters) ||
+            (bitmap_clusters && bitmap_lcn < lcn + clusters && lcn < bitmap_lcn + bitmap_clusters) ||
             !VolumeBitmapRange(old, &streams->volume_bitmap, streams->bitmap_reference,
                                lcn, clusters, 1, &bitmaps->maps[bitmaps->count]))
             goto done;
@@ -11419,13 +11464,13 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
     }
     new_records = old_records + records;
     bitmap_bytes = ((new_records + 63) / 64) * 8;
-    if (bitmap_bytes > bitmap_allocated + (grow_bitmap ? cluster : 0) ||
+    if (bitmap_bytes > bitmap_allocated + bitmap_clusters * cluster ||
         !NativeMFTBitmapTail(old, streams, bitmap_allocated, old_records, bitmap_bytes, growth))
         goto done;
     memcpy(after, before, FILE_RECORD_BYTES);
-    if (grow_bitmap) {
-        if (!ExtendMFTAttribute(after, bitmap, &streams->record_bitmap, bitmap_lcn, 1,
-                                bitmap_allocated / cluster + 1, bitmap_bytes, cluster))
+    if (bitmap_clusters) {
+        if (!ExtendMFTAttribute(after, bitmap, &streams->record_bitmap, bitmap_lcn, bitmap_clusters,
+                                bitmap_allocated / cluster + bitmap_clusters, bitmap_bytes, cluster))
             goto done;
     } else if (bitmap_bytes > streams->record_bitmap.size) {
         NTFSPut64(after + bitmap + 48, bitmap_bytes);
@@ -11452,6 +11497,7 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
     growth->records = (struct NTFSNativeDataRun){lcn, clusters};
     growth->first_record = old_records;
     growth->bitmap_lcn = bitmap_lcn;
+    growth->bitmap_clusters = bitmap_clusters;
     result = NTFS_NATIVE_CREATE_COMPLETE;
 done:
     free(streams);
@@ -11506,10 +11552,10 @@ int NTFSLogImageInitMFTGrowth(const struct NTFSLogImage *image, const struct NTF
                 goto done;
         }
     }
-    if (growth->bitmap_lcn) {
-        uint64_t at = growth->bitmap_lcn * cluster;
+    memset(blocks, 0, cluster);
+    for (i = 0; i < growth->bitmap_clusters; ++i) {
+        uint64_t at = (growth->bitmap_lcn + i) * cluster;
 
-        memset(blocks, 0, cluster);
         if (replay) {
             if (!NTFSLogImageRead(image, at, blocks + cluster, cluster) ||
                 memcmp(blocks, blocks + cluster, cluster))

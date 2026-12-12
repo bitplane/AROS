@@ -95,17 +95,23 @@ static inline const struct NTFSNativeDataRun *NTFSNativeRunList(const struct NTF
     return plan->extended_runs ? plan->extended_runs : plan->runs;
 }
 
+/* A growth allocates a quarter of the records in use, at least
+ * NTFS_NATIVE_MFT_GROW_RECORDS. Publishing preallocated records takes
+ * at most that many. The bitmap bytes of the largest growth can start
+ * inside one sector and end inside another. */
 #define NTFS_NATIVE_MFT_GROW_RECORDS 64u
+#define NTFS_NATIVE_MFT_GROW_MAX 16384u
+#define NTFS_NATIVE_MFT_GROW_TAIL (NTFS_NATIVE_MFT_GROW_MAX / 8 / 512 + 2)
 
 struct NTFSNativeMFTGrowth {
     struct NTFSNativeDataRun records;
-    uint64_t first_record, bitmap_lcn;
+    uint64_t first_record, bitmap_lcn, bitmap_clusters;
     uint64_t existing_at[NTFS_NATIVE_MFT_GROW_RECORDS];
     unsigned existing_records;
     struct {
         uint64_t sector_at;
         unsigned offset, bytes;
-    } bitmap_tail[2];
+    } bitmap_tail[NTFS_NATIVE_MFT_GROW_TAIL];
     unsigned bitmap_sectors;
 };
 

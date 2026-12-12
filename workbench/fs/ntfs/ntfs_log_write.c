@@ -2397,7 +2397,7 @@ enum NTFSNativeCreate NTFSCommitMFTGrowth(const struct NTFSNativeIO *io, int64_t
         !CommitResidentRecords(io, image, edit->changes, 2, home, &bitmaps, &allocation, NULL, NULL))
         result = NTFS_NATIVE_CREATE_UNSUPPORTED;
     else
-        *clusters = plan.records.clusters + (plan.bitmap_lcn != 0);
+        *clusters = plan.records.clusters + plan.bitmap_clusters;
 done:
     free(bitmaps.extra);
     free(edit);
