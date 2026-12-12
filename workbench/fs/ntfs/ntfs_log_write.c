@@ -59,7 +59,7 @@ struct LogPage {
 struct LogWriter {
     struct LogPage page;
     unsigned count, capacity;
-    int raw_files, decoded_files, resident_edits, legacy_padding, legacy_named_open;
+    int raw_files, decoded_files, resident_edits, legacy_padding, legacy_named_open, legacy_tags;
     uint64_t bootstrap_lsn;
     uint64_t undo_head;
     uint64_t clean_lsn;
@@ -409,14 +409,17 @@ static int AppendResidentUpdate(struct LogWriter *writer, const struct NTFSResid
 
             if (!EncodeFilePreimage(change->before_record, redo, original))
                 return 0;
-            if (writer->bootstrap_lsn) {
-                /* Keep the bootstrap readable after either first
-                 * sector is published, even while its peer is old. */
+            /* The home's tail sectors reach disk before its first sector.
+             * Keep an existing FILE on its old tag so the record stays
+             * readable with either half old, and its LSN still selects
+             * redo. Windows marks a FILE with mixed tags bad and does not
+             * replay it. A blank slot has no tag to keep. */
+            if (writer->bootstrap_lsn || (!writer->legacy_tags && !memcmp(original, "FILE", 4)))
                 RetagPage(home, NTFS_NATIVE_FILE_BYTES, NTFSGet16(original + NTFSGet16(original + 4)));
-                if (memcmp(home + NTFS_LOG_SECTOR_BYTES, original + NTFS_LOG_SECTOR_BYTES,
-                           NTFS_NATIVE_FILE_BYTES - NTFS_LOG_SECTOR_BYTES))
-                    return 0;
-            }
+            if (writer->bootstrap_lsn &&
+                memcmp(home + NTFS_LOG_SECTOR_BYTES, original + NTFS_LOG_SECTOR_BYTES,
+                       NTFS_NATIVE_FILE_BYTES - NTFS_LOG_SECTOR_BYTES))
+                return 0;
             memcpy(redo, home, NTFS_NATIVE_FILE_BYTES);
             if (writer->decoded_files && !writer->bootstrap_lsn) {
                 /* The FILE cache handles protection when replay flushes.
@@ -2746,6 +2749,18 @@ static unsigned ResidentLogUpdate(const uint8_t *page, unsigned at, struct NTFSL
     return at + ALIGNED(LOG_HEADER + record.bytes);
 }
 
+/* Older writers gave an existing FILE its next tag outside MFT growth.
+ * Any raw update of an existing FILE shows which form a log uses. */
+static int LegacyFileTag(const struct NTFSLogUpdate *update)
+{
+    const uint8_t *undo = update->undo_data, *redo = update->redo_data;
+    unsigned undo_tag = NTFSGet16(undo + 4), redo_tag = NTFSGet16(redo + 4);
+
+    return !memcmp(undo, "FILE", 4) && !memcmp(redo, "FILE", 4) &&
+        undo_tag < NTFS_LOG_SECTOR_BYTES - 1 && redo_tag < NTFS_LOG_SECTOR_BYTES - 1 &&
+        NTFSGet16(undo + undo_tag) != NTFSGet16(redo + redo_tag);
+}
+
 static int ReadResidentBackup(const struct NTFSLogSource *source, struct ResidentRecovery *work,
                               unsigned index)
 {
@@ -3143,6 +3158,8 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
                 NTFSGet64(update.undo_data + 8) >= checkpoint ||
                 !NativeUpdateFileNumber(image, work->logged + LOG_DATA + LOG_HEADER, &parent))
                 goto done;
+            if (writer->raw_files && LegacyFileTag(&update))
+                writer->legacy_tags = 1;
             memcpy(record, update.undo_data, NTFS_NATIVE_FILE_BYTES);
             if (writer->raw_files && memcmp(record, blank, sizeof(blank)) &&
                 !NTFSDecodeLoggedFile(record, NTFS_NATIVE_FILE_BYTES, &writer->decoded_files))
@@ -3286,6 +3303,7 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
     if (!writer->page.update_tag || writer->page.update_tag == UINT16_MAX ||
         sequence < 2 * step || NTFSGet64(update.undo_data + 8) >= *checkpoint)
         goto done;
+    writer->legacy_tags = raw_file && id && LegacyFileTag(&update);
 
     before = update.undo_data;
     after = update.redo_data;
@@ -3381,6 +3399,8 @@ static unsigned VerifyResidentLog(const struct NTFSLogImage *image, struct Resid
                     !(parent_end = ResidentLogUpdate(work->logged, LOG_DATA, &update, parent_op)) ||
                     NTFSGet64(update.undo_data + 8) >= *checkpoint)
                     goto done;
+                if (raw_parent && LegacyFileTag(&update))
+                    writer->legacy_tags = 1;
                 memcpy(edit->before[i], update.undo_data, NTFS_NATIVE_FILE_BYTES);
                 if (raw_parent &&
                     !NTFSDecodeLoggedFile(edit->before[i], NTFS_NATIVE_FILE_BYTES, &writer->decoded_files))
