@@ -712,7 +712,7 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
                                const struct NTFSResidentWrite *changes, unsigned count,
                                const struct NTFSNativeBitmaps *bitmaps)
 {
-    unsigned offset_bits = LogOffsetBits(size), i, last_bytes, early = 0;
+    unsigned offset_bits = LogOffsetBits(size), i, last_bytes, forget_bytes, early = 0;
     unsigned maps = bitmaps ? bitmaps->count : 0;
     /* A growth transaction contains only record zero and its mirror.
      * Both homes must agree byte for byte across bootstrap replay. */
@@ -815,7 +815,18 @@ static int BuildResidentWrites(struct LogWriter *writer, uint8_t *restart,
             return 0;
     }
 
-    record = AppendOperation(writer, NTFS_LOG_FORGET, NTFS_LOG_COMPENSATION, LOG_OPERATION_BYTES, 2);
+    forget_bytes = LOG_OPERATION_BYTES;
+    if (writer->home) {
+        /* The closing checkpoint ends the last page. If the gap after it
+         * would be too small for padding, the forget record absorbs it. */
+        const unsigned space = NTFS_WRITE_LOG_PAGE - page->next;
+        const unsigned closing = ALIGNED(LOG_HEADER + LOG_OPERATION_BYTES) + ALIGNED(LOG_HEADER + LOG_CHECKPOINT_BYTES);
+
+        if (space >= closing && space - closing >= LOG_HEADER &&
+            space - closing < LOG_HEADER + LOG_OPERATION_BYTES)
+            forget_bytes += space - closing;
+    }
+    record = AppendOperation(writer, NTFS_LOG_FORGET, NTFS_LOG_COMPENSATION, forget_bytes, 2);
     if (!record)
         return 0;
     NTFSPut16(record + 20, changes[0].sectors_per_cluster);
