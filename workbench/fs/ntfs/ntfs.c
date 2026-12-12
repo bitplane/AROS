@@ -3938,7 +3938,6 @@ static LONG ReadSplitLeafInsertion(const struct DirectoryGrowth *growth, ULONG d
                                    struct WriteIndex *index, struct JournalImages *image, UBYTE **buffer,
                                    ULONG *position, ULONG *ordinal, ULONG *used, UQUAD *index_vcn)
 {
-    const UBYTE *flat = growth->entries;
     const struct IndexLocation *candidate = NULL;
     ULONG at, i, leaf_position, leaf_ordinal, leaf_used;
     LONG err;
