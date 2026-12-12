@@ -1176,9 +1176,11 @@ static struct BitmapWrite *AllocateBitmapWrites(const struct NTFSNativeBitmaps *
 enum BitmapState { BITMAP_BEFORE, BITMAP_PENDING, BITMAP_AFTER };
 
 /* Several ranges can share a sector. Build one image of each bitmap
- * cluster so publishing one range does not undo another range's bits. */
+ * cluster so publishing one range does not undo another range's bits.
+ * Claims, if given, receive the same images with only the allocations. */
 static int PrepareBitmapWrites(const struct NTFSLogImage *image, const struct NTFSNativeBitmaps *bitmaps,
-                                enum BitmapState state, struct BitmapWrite *writes, unsigned *count)
+                                enum BitmapState state, struct BitmapWrite *writes, struct BitmapWrite *claims,
+                                unsigned *count)
 {
     const unsigned sector_bits = NTFS_LOG_SECTOR_BYTES * 8;
     unsigned i, j;
@@ -1212,6 +1214,8 @@ static int PrepareBitmapWrites(const struct NTFSLogImage *image, const struct NT
             write->at = map->at;
             write->first = bytes;
             write->end = 0;
+            if (claims)
+                claims[j] = *write;
             ++*count;
         }
         for (bit = map->bit; bit < bit_end; ++bit) {
@@ -1229,24 +1233,51 @@ static int PrepareBitmapWrites(const struct NTFSLogImage *image, const struct NT
                     write->first = sector;
                 if (write->end <= sector)
                     write->end = sector + NTFS_LOG_SECTOR_BYTES;
+                if (claims && map->allocate) {
+                    struct BitmapWrite *claim = &claims[j];
+
+                    claim->data[bit / 8] ^= mask;
+                    if (claim->first > sector)
+                        claim->first = sector;
+                    if (claim->end <= sector)
+                        claim->end = sector + NTFS_LOG_SECTOR_BYTES;
+                }
             }
         }
     }
     return 1;
 }
 
-/* Homes must be durable before publishing the allocation changes. */
-static int WriteBitmaps(const struct NTFSLogImage *image, const struct BitmapWrite *writes, unsigned count)
+/* Releases wait until the homes are durable. Sectors that the claims
+ * already wrote in their final form are skipped. */
+static int WriteBitmaps(const struct NTFSLogImage *image, const struct BitmapWrite *writes,
+                        const struct BitmapWrite *claims, unsigned count)
 {
     unsigned i;
 
     if (!NTFSLogImageFlush(image))
         return 0;
-    for (i = 0; i < count; ++i)
-        if (writes[i].end && !NTFSLogImageWrite(image, writes[i].at + writes[i].first,
-                                               writes[i].data + writes[i].first, writes[i].end - writes[i].first))
+    for (i = 0; i < count; ++i) {
+        const unsigned first = writes[i].first, bytes = writes[i].end - first;
+
+        if (writes[i].end && (!claims || !claims[i].end ||
+                              memcmp(claims[i].data + first, writes[i].data + first, bytes)) &&
+            !NTFSLogImageWrite(image, writes[i].at + first, writes[i].data + first, bytes))
             return 0;
+    }
     return 1;
+}
+
+/* Claim new clusters and records before any home can name them. If the
+ * log is then discarded without replay, the space only leaks; it cannot
+ * be handed out twice. A pending restart accepts either bitmap state. */
+static int WriteClaims(const struct NTFSLogImage *image, const struct BitmapWrite *claims, unsigned count)
+{
+    unsigned i;
+
+    for (i = 0; i < count && !claims[i].end; ++i)
+        ;
+    return i == count || (WriteBitmaps(image, claims, NULL, count) && NTFSLogImageFlush(image));
 }
 
 /* Bootstrap only an erased log. Existing logs keep their dialect. */
@@ -1642,7 +1673,7 @@ static int CommitRecordBatch(const struct NTFSNativeIO *io, const struct NTFSLog
         .index_count = index_count, .bitmap_pages = bitmap_pages
     };
     const uint32_t scratch_bytes = 2 * NTFS_WRITE_LOG_PAGE;
-    struct BitmapWrite *bitmap_writes = NULL;
+    struct BitmapWrite *bitmap_writes = NULL, *claims = NULL;
     struct ClosedRestartPair repaired = {0};
     uint8_t header[NTFS_LOG_SECTOR_BYTES], *scratch = NULL, *restart_copy = NULL, *baseline, *previous, *page;
     uint64_t floor, log_lsn, empty, step, sectors[NTFS_NATIVE_RESIZE_PAGES];
@@ -1671,9 +1702,12 @@ static int CommitRecordBatch(const struct NTFSNativeIO *io, const struct NTFSLog
         if (bitmaps->count > NTFS_NATIVE_BITMAPS)
             goto done;
         bitmap_writes = AllocateBitmapWrites(bitmaps);
-        if (!bitmap_writes || !PrepareBitmapWrites(image, bitmaps, BITMAP_BEFORE, bitmap_writes, &bitmap_count))
+        claims = AllocateBitmapWrites(bitmaps);
+        if (!bitmap_writes || !claims ||
+            !PrepareBitmapWrites(image, bitmaps, BITMAP_BEFORE, bitmap_writes, claims, &bitmap_count))
             goto done;
     }
+    /* The claims cover the same sectors as the final bitmap writes. */
     if (!DisjointIndexHomes(image, indexes, index_count, sectors, count, bitmap_writes, bitmap_count, bitmaps))
         goto done;
     preceding = PrecedingLogPages(source->size, log_count, 1);
@@ -1791,9 +1825,10 @@ static int CommitRecordBatch(const struct NTFSNativeIO *io, const struct NTFSLog
     /* The same pending page is already durable in both copies. */
     if (RetainRestartTail(scratch, previous))
         restart_bytes = NTFS_LOG_SECTOR_BYTES;
-    ok = WriteResidentHomes(image, sectors, committed, count, (1u << count) - 1, NULL, 0) &&
+    ok = (!bitmap_count || WriteClaims(image, claims, bitmap_count)) &&
+        WriteResidentHomes(image, sectors, committed, count, (1u << count) - 1, NULL, 0) &&
         WriteIndexHomes(image, indexes, index_count, ~0u) &&
-        (!bitmap_count || WriteBitmaps(image, bitmap_writes, bitmap_count)) &&
+        (!bitmap_count || WriteBitmaps(image, bitmap_writes, claims, bitmap_count)) &&
         NTFSLogImageFlush(image);
     if (ok)
         ok = NTFSLogImagePublishRestarts(image, scratch, restart_bytes);
@@ -1804,6 +1839,7 @@ static int CommitRecordBatch(const struct NTFSNativeIO *io, const struct NTFSLog
     }
 done:
     free(restart_copy);
+    free(claims);
     free(bitmap_writes);
     free(scratch);
     return ok;
@@ -3819,7 +3855,8 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
             state[authority] == RESIDENT_RESTART_CLOSED ? BITMAP_AFTER : BITMAP_PENDING;
 
         bitmap_writes = AllocateBitmapWrites(&work->bitmaps);
-        if (!bitmap_writes || !PrepareBitmapWrites(image, &work->bitmaps, bitmap_state, bitmap_writes, &bitmap_count))
+        if (!bitmap_writes || !PrepareBitmapWrites(image, &work->bitmaps, bitmap_state, bitmap_writes, NULL,
+                                                     &bitmap_count))
             goto done;
         for (i = 0; i < bitmap_count; ++i)
             change_bitmap |= bitmap_writes[i].end != 0;
@@ -3871,7 +3908,7 @@ enum NTFSResidentRecovery NTFSRecoverResidentWrite(const struct NTFSNativeIO *io
         (changed && !WriteResidentHomes(image, work->sectors, work->committed, count, changed, work->short_headers,
                                         work->shortened)) ||
         !WriteIndexHomes(image, writer.indexes, writer.index_count, index_changed) ||
-        (change_bitmap && !WriteBitmaps(image, bitmap_writes, bitmap_count)))
+        (change_bitmap && !WriteBitmaps(image, bitmap_writes, NULL, bitmap_count)))
         goto done;
     /* Keep the authoritative restart until its peer is durably closed.
      * A second interruption always leaves either replay or repair possible. */
