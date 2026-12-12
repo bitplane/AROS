@@ -5537,6 +5537,54 @@ LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, c
     return 0;
 }
 
+/* A longer name for a directory with a resident index can need the room
+ * its keys take. Move them to an index block first, as the native path
+ * and Windows do, in a transaction of its own.
+ */
+static LONG MoveJournalIndexRoot(struct ExtFileLock *lock)
+{
+    struct FSData *volume = lock->data;
+    struct NTFSMFTEntry *entry = lock->entry->entry;
+    struct JournalImages images[NTFS_JOURNAL_SLOTS] = {0};
+    struct VolumeBitmap bitmap = { .volume = volume, .images = images };
+    struct NamespaceIndex own = {0};
+    ULONG mask = 0;
+    UBYTE *storage = AllocVec(3 * NTFS_JOURNAL_BYTES, MEMF_ANY);
+    LONG err;
+
+    if (!storage)
+        return ERROR_NO_FREE_STORE;
+    images[1].before = storage;
+    images[1].after = storage + NTFS_JOURNAL_BYTES;
+    err = ReadNamespaceIndex(volume, entry->mftrec_no, 0, storage + 2 * NTFS_JOURNAL_BYTES,
+                             &images[1], &own, TRUE);
+    if (!err && (!own.tree->new_allocation || !own.tree->key_count))
+        err = ERROR_DISK_FULL;
+    if (!err)
+        err = StoreNamespaceIndex(&own, images, &mask, &bitmap);
+    if (!err && !FlushJournalDevice(volume))
+        err = ERROR_UNKNOWN;
+    if (!err) {
+        StageVolumeBitmap(&bitmap, &mask);
+        err = CommitJournal(volume, images, mask);
+    }
+    if (!err) {
+        struct WriteIndex *root = &own.tree->root;
+
+        /* Locks compare their record with the disk copy, update sequence array included. */
+        PublishDirectoryGrowth(entry->mftrec_no * volume->mft_size, own.tree);
+        memcpy(root->record, root->image->after + root->offset, root->bytes);
+        if (NTFSRestoreRecord(root->record, root->bytes, "FILE"))
+            err = ERROR_UNKNOWN;
+        else
+            RefreshTimestampLocks(entry, root->record, root->bytes, FALSE);
+    }
+    ReleaseDirectoryGrowth(own.tree);
+    ReleaseVolumeBitmap(&bitmap);
+    FreeVec(storage);
+    return err;
+}
+
 LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
                         const UBYTE *name, ULONG length)
 {
@@ -5613,8 +5661,12 @@ LONG RenameJournalEntry(struct ExtFileLock *lock, struct ExtFileLock *relative,
     old_length = AROS_LE2LONG(name_attr->length);
     new_key_size = NTFS_FILE_NAME_FIXED + 2 * units;
     new_length = (24 + new_key_size + 7u) & ~7u;
-    if (new_length > bytes - old_used + old_length + alias_length)
-        return ERROR_DISK_FULL;
+    if (new_length > bytes - old_used + old_length + alias_length) {
+        if (!directory || JournalAttribute(entry, AT_INDEX_ALLOCATION, "$I30"))
+            return ERROR_DISK_FULL;
+        err = MoveJournalIndexRoot(lock);
+        return err ? err : RenameJournalEntry(lock, relative, name, length);
+    }
     storage = AllocVec(8 * NTFS_JOURNAL_BYTES + bytes, MEMF_ANY);
     if (!storage)
         return ERROR_NO_FREE_STORE;
