@@ -4579,7 +4579,9 @@ prepare_index:
     memcpy(images[JOURNAL_MFT].after, images[JOURNAL_MFT].before, NTFS_JOURNAL_BYTES);
     next = images[JOURNAL_MFT].after + ((home - images[JOURNAL_MFT].sector) << SECTORSIZE_SHIFT);
     memcpy(record, next, bytes);
-    if (NTFSRestoreRecord(record, bytes, "FILE") || NTFSGet16(record + 22) || NTFSGet32(record + 44) != id)
+    /* Windows leaves the directory flag and link count in a deleted record. */
+    if (NTFSRestoreRecord(record, bytes, "FILE") || (NTFSGet16(record + 22) & FILERECORD_SEGMENT_IN_USE) ||
+        NTFSGet32(record + 44) != id)
         goto done;
 
     sequence = NTFSGet16(record + 16) + 1;

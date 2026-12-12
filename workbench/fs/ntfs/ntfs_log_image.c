@@ -8398,6 +8398,8 @@ done:
     return result;
 }
 
+/* Windows clears only the in-use flag when it deletes a file, so a free
+ * record may keep its directory flag, link count and base reference. */
 static int FreeCreateRecord(const uint8_t *record, uint64_t number)
 {
     static const uint8_t blank[FILE_RECORD_BYTES];
@@ -8405,7 +8407,7 @@ static int FreeCreateRecord(const uint8_t *record, uint64_t number)
 
     return !memcmp(record, blank, sizeof(blank)) ||
         (FileBounds(record, &first, &used) && FileRecordNumberMatches(record, number) &&
-         !(NTFSGet16(record + 22) & ~NTFS_RECORD_DIRECTORY) && !NTFSGet16(record + 18) && !NTFSGet64(record + 32));
+         !(NTFSGet16(record + 22) & NTFS_RECORD_IN_USE));
 }
 
 static enum NTFSNativeCreate FindFreeRecord(const struct NTFSLogImage *image, uint8_t *record, uint64_t *id)
