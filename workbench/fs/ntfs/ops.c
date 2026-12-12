@@ -147,7 +147,7 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
     BOOL journal = glob->data->timestamps && glob->data->journal_units == NTFS_JOURNAL_UNITS;
     BOOL native = glob->data->native_logging && glob->data->overwrite;
     /* MODE_OLDFILE and MODE_READWRITE share the file; MODE_NEWFILE excludes it. */
-    BOOL exclusive = action == ACTION_FINDOUTPUT || (action == ACTION_FINDUPDATE && !journal && !native);
+    BOOL exclusive = action == ACTION_FINDOUTPUT;
 
     D(bug("[NTFS]: %s('", __func__); RawPutChars(name, namelen); bug("')\n"));
     D(bug("[NTFS] %s: action = %s\n", __func__,
@@ -169,7 +169,7 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
         if (!dirlock || (dirlock->gl->attr & ATTR_DIRECTORY))
             return ERROR_OBJECT_WRONG_TYPE;
         err = CopyLock(dirlock, filelock);
-        if (!err && (journal || native))
+        if (!err && (journal || glob->data->overwrite))
             (*filelock)->can_overwrite = TRUE;
         return err;
     }
@@ -206,7 +206,7 @@ LONG OpOpenFile(struct ExtFileLock *dirlock, UBYTE *name, ULONG namelen, LONG ac
                 return err;
             }
         }
-        lock->can_overwrite = journal || native || (action != ACTION_FINDINPUT && lock->data->overwrite);
+        lock->can_overwrite = journal || lock->data->overwrite;
         *filelock = lock;
         return 0;
     }
@@ -386,13 +386,11 @@ LONG OpWrite(struct ExtFileLock *lock, UBYTE *data, ULONG want, ULONG *written)
         }
         return err;
     }
-    if (!lock->data->overwrite || !lock->can_overwrite ||
-        (!lock->data->native_logging && lock->fl_Access != EXCLUSIVE_LOCK))
+    if (!lock->data->overwrite || !lock->can_overwrite)
         return ERROR_DISK_WRITE_PROTECTED;
     if (want == 0)
         return 0;
-    if ((lock->gl->attr & ATTR_READ_ONLY) ||
-        (lock->data->native_logging && (lock->gl->protection & FIBF_WRITE)))
+    if ((lock->gl->attr & ATTR_READ_ONLY) || (lock->gl->protection & FIBF_WRITE))
         return ERROR_WRITE_PROTECTED;
 
     if (lock->recheck_overwrite) {
