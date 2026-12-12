@@ -1229,12 +1229,15 @@ static int BitmapRangeClear(const struct NTFSLogImage *image, struct DataStream 
     return 1;
 }
 
+static int StreamClear(const struct NTFSLogImage *, unsigned, const struct DataStream *);
+
 static int ReadRecordBitmap(const struct NTFSLogImage *image, uint8_t *record, struct DataStream *stream,
                             uint64_t *reference, const uint8_t **resident, unsigned *value_bytes)
 {
     struct DataList source = { .base = record, .type = ATTRIBUTE_BITMAP };
     const uint8_t *bitmap = NULL;
     unsigned pos, size, bitmap_bytes = 0;
+    int ok;
 
     if (resident)
         *resident = NULL;
@@ -1267,8 +1270,11 @@ static int ReadRecordBitmap(const struct NTFSLogImage *image, uint8_t *record, s
         return resident && *resident;
     }
     if (source.attr)
-        return LoadListedData(image, &source, stream);
-    return source.base_extents == 1 && DecodeStream(bitmap, bitmap_bytes, image, stream);
+        ok = LoadListedData(image, &source, stream);
+    else
+        ok = source.base_extents == 1 && DecodeStream(bitmap, bitmap_bytes, image, stream);
+    /* Setting a record bit writes wherever this mapping points. */
+    return ok && StreamClear(image, GUARD_STABLE, stream);
 }
 
 static int RecordBitmapClear(const struct NTFSLogImage *image, uint64_t id, uint64_t physical,
@@ -4719,6 +4725,25 @@ static int MetadataClear(const struct NTFSLogImage *image, unsigned sets, uint64
             if (at < (run->lcn + run->clusters) * cluster && run->lcn * cluster < at + bytes)
                 return 0;
         }
+    }
+    return 1;
+}
+
+/* Check a stream against the guard, the log and, unless it is that
+ * stream, the $MFT data. */
+static int StreamClear(const struct NTFSLogImage *image, unsigned sets, const struct DataStream *stream)
+{
+    const uint64_t cluster = image->geometry.cluster_bytes;
+    unsigned i;
+
+    for (i = 0; i < stream->count; ++i) {
+        const struct DataRun *run = &stream->runs[i];
+
+        if (run->lcn && ((stream != &image->mft &&
+                          OverlapsStream(image, &image->mft, run->lcn * cluster, run->clusters * cluster)) ||
+                         OverlapsStream(image, &image->log, run->lcn * cluster, run->clusters * cluster) ||
+                         !MetadataClear(image, sets, run->lcn * cluster, run->clusters * cluster)))
+            return 0;
     }
     return 1;
 }
@@ -8210,7 +8235,8 @@ static enum NTFSNativeCreate FindFreeRecord(const struct NTFSLogImage *image, ui
     int invalid_free_slot = 0;
     enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
 
-    if (!bitmap || !LoadRecordBitmap(image, bitmap, &reference) || (records + 7) / 8 > bitmap->size)
+    if (!bitmap || !LoadRecordBitmap(image, bitmap, &reference) || (records + 7) / 8 > bitmap->size ||
+        !StreamClear(image, GUARD_LIVE & ~(1u << GUARD_MFT), bitmap))
         goto done;
     limit = (records + 7) / 8;
     bitmap->size = (bitmap->size + BOOT_SECTOR_BYTES - 1) & ~(uint64_t)(BOOT_SECTOR_BYTES - 1);
@@ -11260,6 +11286,8 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
     uint64_t bitmap_allocated, allocated, mirror_at = image->mirror * cluster;
     const uint64_t record_limit = (uint64_t)UINT32_MAX + 1;
     unsigned first, used, data, bitmap;
+    /* Staging writes through both streams. Record zero is their owner. */
+    const unsigned guard = logged_after ? GUARD_STABLE : GUARD_LIVE & ~(1u << GUARD_MFT);
     int grow_bitmap, preallocated;
     enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
 
@@ -11268,6 +11296,7 @@ enum NTFSNativeCreate NTFSLogImagePlanMFTGrowth(const struct NTFSLogImage *image
         goto done;
     *old = *image;
     if (!NativeMFTAttributes(image, before, &old->mft, &streams->record_bitmap, &data, &bitmap) ||
+        !StreamClear(old, guard, &old->mft) || !StreamClear(old, guard, &streams->record_bitmap) ||
         data >= bitmap || old->mft.size % FILE_RECORD_BYTES ||
         !StreamPlacement(image, &old->mft, 0, old->mft.runs[0].lcn * cluster, 4 * FILE_RECORD_BYTES) ||
         old->mft.runs[0].lcn != image->mft.runs[0].lcn ||
