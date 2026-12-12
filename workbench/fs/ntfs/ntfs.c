@@ -3555,14 +3555,98 @@ static LONG WriteIndexNode(struct DirectoryGrowth *growth, struct VolumeBitmap *
     return 0;
 }
 
+static void ResetIndexKeys(struct DirectoryGrowth *growth)
+{
+    ULONG i;
+
+    for (i = 0; i < growth->key_count; ++i)
+        growth->keys[i] = (struct PackedIndexKey){ .location = i };
+}
+
+/* Count the nodes PackIndexTree writes, packing the same way. */
+static ULONG CountIndexNodes(struct DirectoryGrowth *growth)
+{
+    ULONG count = growth->key_count, nodes = 0;
+    BOOL branch = FALSE;
+
+    ResetIndexKeys(growth);
+    for (;;) {
+        ULONG first = 0, above = 0, child_bytes = branch ? 8 : 0;
+
+        while (first < count) {
+            ULONG end = first, occupied = 24 + 40 + 16 + child_bytes;
+
+            while (end < count) {
+                ULONG bytes = NTFSGet16(growth->entries + growth->locations[growth->keys[end].location].offset + 8) + child_bytes;
+
+                if (bytes > NTFS_JOURNAL_BYTES - occupied)
+                    break;
+                occupied += bytes;
+                ++end;
+            }
+            if (end + 1 == count)
+                --end;
+            if (end == first)
+                return 0;
+            ++nodes;
+            if (end == count)
+                break;
+            growth->keys[above++].location = growth->keys[end].location;
+            first = end + 1;
+        }
+        if (!above)
+            return nodes;
+        count = above;
+        branch = TRUE;
+    }
+}
+
+/* A repacked tree cannot reuse its old clusters in the same transaction.
+ * First fit around them splits the allocation a little more on every
+ * edit, and the longer run list leaves the directory's MFT record no
+ * room for a longer name. Start the tree in a free extent that holds it.
+ */
+static LONG PlaceIndexTree(struct DirectoryGrowth *growth, struct VolumeBitmap *bitmap)
+{
+    struct FSData *volume = growth->volume;
+    UQUAD limit = volume->total_sectors / NTFS_JOURNAL_SECTORS, lcn, start = 0;
+    ULONG nodes = CountIndexNodes(growth), run = 0;
+
+    ResetIndexKeys(growth);
+    if (nodes < 2)
+        return 0;
+    for (lcn = growth->cursor; lcn < limit; ++lcn) {
+        BOOL used = TRUE;
+
+        if (JournalDataCluster(volume, lcn)) {
+            LONG err = VolumeClusterUsed(bitmap, lcn, &used);
+
+            if (err)
+                return err;
+        }
+        if (used) {
+            run = 0;
+            continue;
+        }
+        if (!run++)
+            start = lcn;
+        if (run == nodes) {
+            growth->cursor = start;
+            break;
+        }
+    }
+    return 0;
+}
+
 /* Each pair of nodes promotes its separator to the next level. Move only
  * PackedIndexKey entries so IndexLocation pointers still identify the same names.
  * The root record keeps one terminal pointer to the final external node.
  */
 static LONG PackIndexTree(struct DirectoryGrowth *growth, struct VolumeBitmap *bitmap)
 {
-    ULONG i, count = growth->key_count, root_child = 0;
+    ULONG count = growth->key_count, root_child = 0;
     BOOL branch = FALSE;
+    LONG err;
 
     if (!count)
         return 0;
@@ -3571,9 +3655,9 @@ static LONG PackIndexTree(struct DirectoryGrowth *growth, struct VolumeBitmap *b
     if (!growth->keys || !growth->page)
         return ERROR_NO_FREE_STORE;
     growth->encoded = growth->page + NTFS_JOURNAL_BYTES;
-    for (i = 0; i < count; ++i) {
-        growth->keys[i] = (struct PackedIndexKey){ .location = i };
-    }
+    err = PlaceIndexTree(growth, bitmap);
+    if (err)
+        return err;
 
     for (;;) {
         ULONG first = 0, above = 0, child_bytes = branch ? 8 : 0;
@@ -3582,7 +3666,6 @@ static LONG PackIndexTree(struct DirectoryGrowth *growth, struct VolumeBitmap *b
             ULONG end = first, occupied = 24 + 40 + 16 + child_bytes;
             ULONG node = growth->block_count;
             ULONG stop_child;
-            LONG err;
 
             while (end < count) {
                 ULONG bytes = NTFSGet16(growth->entries + growth->locations[growth->keys[end].location].offset + 8) + child_bytes;
