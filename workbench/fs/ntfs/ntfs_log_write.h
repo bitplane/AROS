@@ -33,6 +33,9 @@ static inline unsigned NTFSNativeLogTail(unsigned major, unsigned copy)
 #define NTFS_NATIVE_INDEX_PREFIX 1536u
 #define NTFS_NATIVE_FINAL_INDEX_PREFIX 1744u
 #define NTFS_NATIVE_EARLY_INDEX_PREFIX 1344u
+/* A staged descriptor adds a volume bitmap edit to the INDX log page.
+ * Leave room there for the closing records. */
+#define NTFS_NATIVE_SECURITY_INDEX_PREFIX (NTFS_NATIVE_INDEX_PREFIX - 32u)
 /* Reserve room for local edits on small indexes. Repack larger trees densely. */
 #define NTFS_NATIVE_INDEX_PREFIX_BLOCKS 512u
 #define NTFS_NATIVE_INDEX_MAX_BLOCKS 2048u
@@ -120,11 +123,18 @@ enum NTFSNativeResize {
     NTFS_NATIVE_RESIZE_MFT_FULL
 };
 
+#define NTFS_NATIVE_SECURITY_BYTES 768u
+
 struct NTFSNativeFileEdit {
     unsigned source_instance;
     struct NTFSResidentWrite changes[NTFS_NATIVE_RECORDS];
     uint8_t before[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
     uint8_t after[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
+    /* A created directory can keep its descriptor in staged clusters.
+     * Recovery names the logged FILE image which holds their runs. */
+    const uint8_t *saved_created;
+    struct NTFSNativeAllocation security;
+    uint8_t security_data[NTFS_NATIVE_SECURITY_BYTES];
 };
 
 struct NTFSNativeIndexPosition {
@@ -222,7 +232,7 @@ enum NTFSNativeCreate {
 typedef int (*NTFSReserveCreated)(void *, uint64_t, unsigned, uint64_t, const uint8_t *);
 
 enum NTFSNativeCreate NTFSCommitCreate(const struct NTFSNativeIO *, const struct NTFSNativeNewFile *,
-                                       NTFSReserveCreated, void *, uint8_t *, int64_t *, unsigned *,
+                                       NTFSReserveCreated, void *, uint8_t *, int64_t *, int64_t *, unsigned *,
                                        struct NTFSNativeIndexPositions **);
 enum NTFSNativeCreate NTFSCommitLink(const struct NTFSNativeIO *, const struct NTFSNativeNewFile *,
                                      uint64_t, uint16_t, uint8_t *, unsigned *, int64_t *,
@@ -255,7 +265,7 @@ enum NTFSNativeCreate NTFSLogImagePlanSplitCreate(const struct NTFSLogImage *, s
 
 enum NTFSNativeCreate NTFSLogImagePlanIndexCreate(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                                   uint64_t, const struct NTFSNativeNewFile *,
-                                                  struct NTFSNativeBitmap *, unsigned *,
+                                                  struct NTFSNativeBitmaps *, unsigned *,
                                                   struct NTFSNativeIndexEdit *, const uint8_t *, unsigned);
 int NTFSLogImageCheckIndexMount(const struct NTFSLogImage *, struct NTFSNativeIndexEdit *const *,
                                 unsigned, const uint8_t *);

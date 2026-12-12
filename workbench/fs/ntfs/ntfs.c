@@ -4787,8 +4787,7 @@ static const UBYTE *GetSupportedEntryName(struct NTFSMFTEntry *entry, BOOL direc
              (!SparseData(attr) && !CompressedData(attr))))
             return NULL;
         if (attr == protection || attr == metadata || attr == index || attr == bitmap ||
-            (type == AT_SECURITY_DESCRIPTOR &&
-            !attr->attrname_length && attr->residentflag == ATTR_RESIDENT_FORM)) {
+            (type == AT_SECURITY_DESCRIPTOR && !attr->attrname_length)) {
             pos += AROS_LE2LONG(attr->length);
             continue;
         }

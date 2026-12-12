@@ -1036,7 +1036,7 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
     struct DateStamp date;
     UQUAD now;
     enum NTFSNativeCreate result;
-    int64_t index_clusters = 0;
+    int64_t index_clusters = 0, clusters = 0;
 
     if (volume->mft_size != NTFS_NATIVE_FILE_BYTES >> SECTORSIZE_SHIFT)
         return ERROR_NOT_IMPLEMENTED;
@@ -1046,14 +1046,15 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
     if (!DateStampToNTFS(&date, &now))
         return ERROR_BAD_NUMBER;
     file.time = AROS_LE2QUAD(now);
-    result = NTFSCommitCreate(&io, &file, ReserveNativeCreateLock, &create, committed, &index_clusters, pivot_ordinal, positions);
+    result = NTFSCommitCreate(&io, &file, ReserveNativeCreateLock, &create, committed, &index_clusters, &clusters,
+                              pivot_ordinal, positions);
     if (result == NTFS_NATIVE_CREATE_MFT_FULL) {
         LONG err = GrowNativeMFT(&write, &io);
 
         if (err)
             return err;
         result = NTFSCommitCreate(&io, &file, ReserveNativeCreateLock, &create, committed,
-                                  &index_clusters, pivot_ordinal, positions);
+                                  &index_clusters, &clusters, pivot_ordinal, positions);
     }
     if (result == NTFS_NATIVE_CREATE_COMPLETE && CheckWriteMedia(volume) &&
         NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") == NTFS_RECORD_OK) {
@@ -1061,7 +1062,7 @@ LONG CreateNativeFileRecord(struct FSData *volume, UQUAD parent, const UBYTE *en
         *lock = create.lock;
         *ordinal = create.ordinal;
         *promoted = index_clusters != 0;
-        AccountNativeClusters(volume, index_clusters);
+        AccountNativeClusters(volume, clusters);
         return 0;
     }
     free(*positions);
