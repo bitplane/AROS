@@ -22,7 +22,10 @@
 #define ROOT_FILE_RECORD 5u
 #define BITMAP_FILE_RECORD 6u
 #define BOOT_FILE_RECORD 7u
+#define BADCLUS_FILE_RECORD 8u
+#define SECURE_FILE_RECORD 9u
 #define UPCASE_FILE_RECORD 10u
+#define EXTEND_FILE_RECORD 11u
 #define FILE_NAME_BYTES 66u
 #define FILE_NAME_FLAGS_OFFSET 56u
 #define INDEX_ROUTE_DEPTH 512u
@@ -69,6 +72,20 @@ struct DataStream {
     struct DataRun runs[MAX_RUNS];
 };
 
+/* Clusters no native operation may give to another stream. The $MFT
+ * data and $LogFile streams are checked separately. Native operations
+ * never change the system files' mappings, so that set holds during
+ * replay too. The root directory and record zero can be mid-transaction
+ * then, so only choices made outside replay check those. */
+enum GuardSet { GUARD_SYSTEM, GUARD_ROOT, GUARD_MFT, GUARD_SETS };
+#define GUARD_STABLE (1u << GUARD_SYSTEM)
+#define GUARD_LIVE ((1u << GUARD_SETS) - 1)
+
+struct MetadataGuard {
+    int state[GUARD_SETS]; /* 0 until first use, then 1 or -1 */
+    struct DataStream sets[GUARD_SETS];
+};
+
 struct NTFSLogImage {
     struct NTFSLogSource source;
     struct NTFSImageIO io;
@@ -77,6 +94,7 @@ struct NTFSLogImage {
     uint64_t mirror;
     struct DataStream mft;
     struct DataStream log;
+    struct MetadataGuard *guard;
 };
 
 static int ReadAt(const struct NTFSLogSource *source, uint64_t offset, void *out, uint32_t bytes)
@@ -329,6 +347,9 @@ struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *io)
     image = malloc(sizeof(*image));
     if (!image)
         return NULL;
+    image->guard = calloc(1, sizeof(*image->guard));
+    if (!image->guard)
+        goto fail;
     image->io = *io;
     image->read_log = NULL;
     image->geometry.cluster_bytes = sectors_per_cluster * BOOT_SECTOR_BYTES;
@@ -347,6 +368,7 @@ struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *io)
     return image;
 
 fail:
+    free(image->guard);
     free(image);
     return NULL;
 }
@@ -362,6 +384,8 @@ struct NTFSLogImage *NTFSOpenNativeLogImage(const struct NTFSNativeIO *io)
 
 void NTFSCloseLogImage(struct NTFSLogImage *image)
 {
+    if (image)
+        free(image->guard);
     free(image);
 }
 
@@ -4548,6 +4572,157 @@ static int DescribeListedAllocation(const struct NTFSLogImage *image, const uint
     return ok;
 }
 
+/* Collect one system file's mapped clusters, including extents an
+ * attribute list places in other records. The $MFT data stream is
+ * image->mft, which callers check on its own. */
+static int AppendGuardRuns(const struct NTFSLogImage *image, unsigned id, const uint8_t *attr, unsigned bytes,
+                           struct DataStream *extent, struct DataStream *set)
+{
+    unsigned i;
+
+    if (!attr[8] || (!id && NTFSGet32(attr) == ATTRIBUTE_DATA && !attr[9]))
+        return 1;
+    /* Only $BadClus maps holes, and only $Boot starts at cluster zero. */
+    if (!DecodeMappingPairs(attr, bytes, image, extent, NTFSGet16(attr + 12), id == BADCLUS_FILE_RECORD,
+                            id == BOOT_FILE_RECORD))
+        return 0;
+    for (i = 0; i < extent->count; ++i) {
+        if (!extent->runs[i].lcn && id != BOOT_FILE_RECORD)
+            continue;
+        if (set->count == MAX_RUNS)
+            return 0;
+        set->runs[set->count++] = extent->runs[i];
+    }
+    return 1;
+}
+
+static int AppendRecordGuard(const struct NTFSLogImage *image, unsigned id, uint8_t *record,
+                             struct DataStream *extent, struct DataStream *set)
+{
+    uint8_t *other = record + FILE_RECORD_BYTES, *storage = NULL;
+    const uint8_t *list = NULL, *value;
+    uint64_t reference;
+    unsigned pos, used, size, list_bytes = 0, value_bytes, first, other_used, bytes;
+    int ok = 0;
+
+    if (!ReadSystemRecord(image, id, record, &pos, &used) || !FileRecordNumberMatches(record, id))
+        return 0;
+    reference = id | (uint64_t)NTFSGet16(record + 16) << 48;
+    for (; (size = AttributeSize(record + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attr = record + pos;
+
+        if (NTFSGet32(attr) == ATTRIBUTE_LIST) {
+            if (list)
+                return 0;
+            list = attr;
+            list_bytes = size;
+        }
+        if (!AppendGuardRuns(image, id, attr, size, extent, set))
+            return 0;
+    }
+    if (used - pos < 4 || NTFSGet32(record + pos) != UINT32_MAX)
+        return 0;
+    if (!list)
+        return 1;
+    value = ReadAttributeList(image, list, list_bytes, extent, &storage, &value_bytes);
+    if (!value)
+        goto done;
+    for (pos = 0; pos < value_bytes; pos += size) {
+        const uint8_t *entry = value + pos, *attr;
+        uint64_t owner;
+
+        size = AttributeListEntrySize(entry, value_bytes - pos);
+        if (!size)
+            goto done;
+        owner = NTFSGet64(entry + 16);
+        if (owner == reference)
+            continue;
+        if (!ReadFileRecord(image, owner, other, &first, &other_used) || NTFSGet64(other + 32) != reference ||
+            !(attr = FindListExtent(other, first, other_used, entry, &bytes)) ||
+            !AppendGuardRuns(image, id, attr, bytes, extent, set))
+            goto done;
+    }
+    ok = 1;
+done:
+    free(storage);
+    return ok;
+}
+
+static int GuardSetClear(const struct NTFSLogImage *image, const struct DataStream *set,
+                         const struct DataStream *other)
+{
+    const uint64_t cluster = image->geometry.cluster_bytes;
+    unsigned i, j;
+
+    for (i = 0; i < set->count; ++i) {
+        const struct DataRun *run = &set->runs[i];
+
+        if (OverlapsStream(image, &image->mft, run->lcn * cluster, run->clusters * cluster) ||
+            OverlapsStream(image, &image->log, run->lcn * cluster, run->clusters * cluster))
+            return 0;
+        for (j = 0; other && j < other->count; ++j)
+            if (run->lcn < other->runs[j].lcn + other->runs[j].clusters &&
+                other->runs[j].lcn < run->lcn + run->clusters)
+                return 0;
+    }
+    return 1;
+}
+
+/* Each set is read once per image, when first needed. */
+static int LoadGuardSet(const struct NTFSLogImage *image, unsigned which)
+{
+    static const uint8_t system[] = {
+        1, VOLUME_FILE_RECORD, 4, BITMAP_FILE_RECORD, BOOT_FILE_RECORD, BADCLUS_FILE_RECORD,
+        SECURE_FILE_RECORD, UPCASE_FILE_RECORD, EXTEND_FILE_RECORD
+    };
+    struct MetadataGuard *guard = image->guard;
+    struct DataStream *set = &guard->sets[which], *system_set = &guard->sets[GUARD_SYSTEM], *extent;
+    uint8_t *record;
+    unsigned i;
+    int ok;
+
+    if (guard->state[which])
+        return guard->state[which] > 0;
+    if (which != GUARD_SYSTEM && !LoadGuardSet(image, GUARD_SYSTEM))
+        return 0;
+    extent = malloc(sizeof(*extent));
+    record = malloc(2 * FILE_RECORD_BYTES);
+    set->count = 0;
+    ok = extent && record;
+    if (which == GUARD_SYSTEM) {
+        for (i = 0; ok && i < sizeof(system); ++i)
+            ok = AppendRecordGuard(image, system[i], record, extent, set);
+    } else {
+        ok = ok && AppendRecordGuard(image, which == GUARD_ROOT ? ROOT_FILE_RECORD : 0, record, extent, set);
+    }
+    guard->state[which] = ok && GuardSetClear(image, set, which == GUARD_SYSTEM ? NULL : system_set) ? 1 : -1;
+    free(record);
+    free(extent);
+    return guard->state[which] > 0;
+}
+
+static int MetadataClear(const struct NTFSLogImage *image, unsigned sets, uint64_t at, uint64_t bytes)
+{
+    const uint64_t cluster = image->geometry.cluster_bytes;
+    unsigned i, j;
+
+    for (i = 0; i < GUARD_SETS; ++i) {
+        const struct DataStream *set = &image->guard->sets[i];
+
+        if (!(sets & (1u << i)))
+            continue;
+        if (!LoadGuardSet(image, i))
+            return 0;
+        for (j = 0; j < set->count; ++j) {
+            const struct DataRun *run = &set->runs[j];
+
+            if (at < (run->lcn + run->clusters) * cluster && run->lcn * cluster < at + bytes)
+                return 0;
+        }
+    }
+    return 1;
+}
+
 static int AllocationRange(const struct NTFSLogImage *image, const struct DataStream *bitmap,
                             uint64_t lcn, uint64_t count)
 {
@@ -4558,7 +4733,18 @@ static int AllocationRange(const struct NTFSLogImage *image, const struct DataSt
         lcn % (cluster * 8) + count <= cluster * 8 &&
         NTFSLogImageRange(image, lcn * cluster, count * cluster) &&
         !OverlapsStream(image, &image->mft, lcn * cluster, count * cluster) &&
-        !OverlapsStream(image, bitmap, lcn * cluster, count * cluster);
+        !OverlapsStream(image, bitmap, lcn * cluster, count * cluster) &&
+        MetadataClear(image, GUARD_STABLE, lcn * cluster, count * cluster);
+}
+
+/* For clusters chosen for a new allocation or written as file data. */
+static int LiveAllocationRange(const struct NTFSLogImage *image, const struct DataStream *bitmap,
+                               uint64_t lcn, uint64_t count)
+{
+    const uint64_t cluster = image->geometry.cluster_bytes;
+
+    return AllocationRange(image, bitmap, lcn, count) &&
+        MetadataClear(image, GUARD_LIVE, lcn * cluster, count * cluster);
 }
 
 static int CheckNativeMapping(const struct NTFSLogImage *image, const struct DataStream *bitmap,
@@ -4903,7 +5089,7 @@ static int ValidateOverwriteRange(const struct NTFSLogImage *image, const struct
 
         if (count > end - lcn)
             count = end - lcn;
-        if (!AllocationRange(image, bitmap, lcn, count) || AllocationBits(image, bitmap, lcn, count, 1) != 1)
+        if (!LiveAllocationRange(image, bitmap, lcn, count) || AllocationBits(image, bitmap, lcn, count, 1) != 1)
             return 0;
         lcn += count;
     }
@@ -5045,14 +5231,14 @@ static int ChooseAllocation(const struct NTFSLogImage *image, const struct DataS
         for (j = 0; j <= limit; ++j) {
             if (j < limit && !(page[j / 8] & (1u << (j % 8)))) {
                 ++free;
-                if (free >= wanted && AllocationRange(image, bitmap, base + j + 1 - wanted, wanted)) {
+                if (free >= wanted && LiveAllocationRange(image, bitmap, base + j + 1 - wanted, wanted)) {
                     *lcn = base + j + 1 - wanted;
                     *count = wanted;
                     return 1;
                 }
                 continue;
             }
-            if (free > *count && free < wanted && AllocationRange(image, bitmap, base + j - free, free)) {
+            if (free > *count && free < wanted && LiveAllocationRange(image, bitmap, base + j - free, free)) {
                 *lcn = base + j - free;
                 *count = free;
             }
@@ -5086,7 +5272,7 @@ static enum NTFSNativeResize ResizeAllocation(const struct NTFSLogImage *image, 
     while (clusters > plan->clusters) {
         const struct NTFSNativeDataRun *last = plan->count ? &runs[plan->count - 1] : NULL;
         uint64_t add = clusters - plan->clusters, lcn = last ? last->lcn + last->clusters : 0;
-        int adjacent = last && AllocationRange(image, bitmap, lcn, add) &&
+        int adjacent = last && LiveAllocationRange(image, bitmap, lcn, add) &&
             lcn / window == last->lcn / window &&
             !ReservedClusters(reserved, reference, window, lcn, add);
         int available = adjacent ? AllocationBits(image, bitmap, lcn, add, 0) : 0;
@@ -10965,7 +11151,7 @@ static int NativeMFTAdjacent(const struct NTFSLogImage *image, const struct Nati
     *clusters = 0;
     if (wanted > bits - bit)
         wanted = bits - bit;
-    if (!AllocationRange(image, &streams->volume_bitmap, lcn, wanted) ||
+    if (!LiveAllocationRange(image, &streams->volume_bitmap, lcn, wanted) ||
         OverlapsStream(image, &streams->record_bitmap, lcn * cluster, wanted * cluster))
         return 1;
     if (!ReadStream(image, &streams->volume_bitmap, lcn / bits * cluster, page, cluster))
