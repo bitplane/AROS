@@ -804,7 +804,7 @@ static BOOL NativeLogIsClean(struct FSData *volume, BOOL windows_flags)
     if (!JournalRecordRun(volume, FILE_LOGFILE, AT_DATA, "", &data))
         return CheckNativeLogClean(volume, NULL, windows_flags);
     stream.sector = data.sector;
-    source.size = data.size;
+    source.size = NTFSLogBytes(data.size);
     return CheckNativeLogClean(volume, &source, windows_flags);
 }
 

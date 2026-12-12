@@ -343,7 +343,7 @@ struct NTFSLogImage *NTFSOpenLogImage(const struct NTFSImageIO *io)
         !ReadStream(image, &image->mft, LOG_FILE_RECORD * FILE_RECORD_BYTES, record, sizeof(record)) ||
         !LoadSystemData(image, record, LOG_FILE_RECORD, 0, &image->log))
         goto fail;
-    image->source = (struct NTFSLogSource){ image, image->log.size, ReadLog };
+    image->source = (struct NTFSLogSource){ image, NTFSLogBytes(image->log.size), ReadLog };
     return image;
 
 fail:
@@ -10817,11 +10817,11 @@ int NTFSLogImageWriteLog(const struct NTFSLogImage *image, const uint8_t *restar
     int tails_written;
 
     if ((major != 1 && major != 2) || !count || count > NTFS_STAGE_MAX_WRITES + 1 ||
-        !preceding || preceding > NTFS_NATIVE_TX_PAGES || image->log.size < end + preceding * NTFS_WRITE_LOG_PAGE ||
+        !preceding || preceding > NTFS_NATIVE_TX_PAGES || image->source.size < end + preceding * NTFS_WRITE_LOG_PAGE ||
         !NTFSLogImageNativePlacement(image) ||
-        (reuse && (!ClearLogRange(image, end, image->log.size - NTFS_WRITE_LOG_PAGE) ||
+        (reuse && (!ClearLogRange(image, end, image->source.size - NTFS_WRITE_LOG_PAGE) ||
                    (major == 2 && !ClearLogRange(image, 2 * NTFS_WRITE_LOG_PAGE, home)))) ||
-        !WriteStream(image, &image->log, image->log.size - preceding * NTFS_WRITE_LOG_PAGE,
+        !WriteStream(image, &image->log, image->source.size - preceding * NTFS_WRITE_LOG_PAGE,
                            previous, preceding * NTFS_WRITE_LOG_PAGE))
         return 0;
 
