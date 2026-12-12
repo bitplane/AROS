@@ -80,10 +80,20 @@ struct DataStream {
 enum GuardSet { GUARD_SYSTEM, GUARD_ROOT, GUARD_MFT, GUARD_SETS };
 #define GUARD_STABLE (1u << GUARD_SYSTEM)
 #define GUARD_LIVE ((1u << GUARD_SETS) - 1)
+/* Aged volumes fragment $Secure and the root index heavily, but a set
+ * past this size is more likely a corrupt mapping than a real one, and
+ * refusing allocations is the safe answer to either. */
+#define GUARD_MAX_RUNS 65536u
+
+/* Sorted by LCN, with overlapping and adjacent runs merged. */
+struct GuardRuns {
+    struct DataRun *runs;
+    unsigned count, capacity;
+};
 
 struct MetadataGuard {
     int state[GUARD_SETS]; /* 0 until first use, then 1 or -1 */
-    struct DataStream sets[GUARD_SETS];
+    struct GuardRuns sets[GUARD_SETS];
 };
 
 struct NTFSLogImage {
@@ -384,8 +394,13 @@ struct NTFSLogImage *NTFSOpenNativeLogImage(const struct NTFSNativeIO *io)
 
 void NTFSCloseLogImage(struct NTFSLogImage *image)
 {
-    if (image)
+    unsigned i;
+
+    if (image && image->guard) {
+        for (i = 0; i < GUARD_SETS; ++i)
+            free(image->guard->sets[i].runs);
         free(image->guard);
+    }
     free(image);
 }
 
@@ -4582,7 +4597,7 @@ static int DescribeListedAllocation(const struct NTFSLogImage *image, const uint
  * attribute list places in other records. The $MFT data stream is
  * image->mft, which callers check on its own. */
 static int AppendGuardRuns(const struct NTFSLogImage *image, unsigned id, const uint8_t *attr, unsigned bytes,
-                           struct DataStream *extent, struct DataStream *set)
+                           struct DataStream *extent, struct GuardRuns *set)
 {
     unsigned i;
 
@@ -4595,15 +4610,27 @@ static int AppendGuardRuns(const struct NTFSLogImage *image, unsigned id, const 
     for (i = 0; i < extent->count; ++i) {
         if (!extent->runs[i].lcn && id != BOOT_FILE_RECORD)
             continue;
-        if (set->count == MAX_RUNS)
-            return 0;
+        if (set->count == set->capacity) {
+            unsigned capacity = set->capacity ? 2 * set->capacity : 64;
+            struct DataRun *runs;
+
+            if (set->capacity == GUARD_MAX_RUNS)
+                return 0;
+            if (capacity > GUARD_MAX_RUNS)
+                capacity = GUARD_MAX_RUNS;
+            runs = realloc(set->runs, capacity * sizeof(*runs));
+            if (!runs)
+                return 0;
+            set->runs = runs;
+            set->capacity = capacity;
+        }
         set->runs[set->count++] = extent->runs[i];
     }
     return 1;
 }
 
 static int AppendRecordGuard(const struct NTFSLogImage *image, unsigned id, uint8_t *record,
-                             struct DataStream *extent, struct DataStream *set)
+                             struct DataStream *extent, struct GuardRuns *set)
 {
     uint8_t *other = record + FILE_RECORD_BYTES, *storage = NULL;
     const uint8_t *list = NULL, *value;
@@ -4654,22 +4681,64 @@ done:
     return ok;
 }
 
-static int GuardSetClear(const struct NTFSLogImage *image, const struct DataStream *set,
-                         const struct DataStream *other)
+static int CompareGuardRuns(const void *a, const void *b)
+{
+    const struct DataRun *x = a, *y = b;
+
+    return x->lcn < y->lcn ? -1 : x->lcn > y->lcn;
+}
+
+static void SortGuardRuns(struct GuardRuns *set)
+{
+    unsigned i, used = 0;
+
+    if (!set->count)
+        return;
+    qsort(set->runs, set->count, sizeof(*set->runs), CompareGuardRuns);
+    for (i = 1; i < set->count; ++i) {
+        struct DataRun *last = &set->runs[used];
+        const struct DataRun *run = &set->runs[i];
+
+        if (run->lcn <= last->lcn + last->clusters) {
+            if (run->lcn + run->clusters > last->lcn + last->clusters)
+                last->clusters = run->lcn + run->clusters - last->lcn;
+        } else {
+            set->runs[++used] = *run;
+        }
+    }
+    set->count = used + 1;
+}
+
+static int GuardRunsOverlap(const struct GuardRuns *set, uint64_t cluster, uint64_t at, uint64_t bytes)
+{
+    unsigned low = 0, high = set->count;
+
+    /* Find the first run that starts at or past the end of the range.
+     * The runs are disjoint, so only the one before it can reach back. */
+    while (low < high) {
+        unsigned middle = low + (high - low) / 2;
+
+        if (set->runs[middle].lcn * cluster < at + bytes)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    return low && (set->runs[low - 1].lcn + set->runs[low - 1].clusters) * cluster > at;
+}
+
+static int GuardSetClear(const struct NTFSLogImage *image, const struct GuardRuns *set,
+                         const struct GuardRuns *other)
 {
     const uint64_t cluster = image->geometry.cluster_bytes;
-    unsigned i, j;
+    unsigned i;
 
     for (i = 0; i < set->count; ++i) {
         const struct DataRun *run = &set->runs[i];
 
         if (OverlapsStream(image, &image->mft, run->lcn * cluster, run->clusters * cluster) ||
-            OverlapsStream(image, &image->log, run->lcn * cluster, run->clusters * cluster))
+            OverlapsStream(image, &image->log, run->lcn * cluster, run->clusters * cluster) ||
+            (other && GuardRunsOverlap(other, cluster, run->lcn * cluster, run->clusters * cluster)))
             return 0;
-        for (j = 0; other && j < other->count; ++j)
-            if (run->lcn < other->runs[j].lcn + other->runs[j].clusters &&
-                other->runs[j].lcn < run->lcn + run->clusters)
-                return 0;
     }
     return 1;
 }
@@ -4682,7 +4751,8 @@ static int LoadGuardSet(const struct NTFSLogImage *image, unsigned which)
         SECURE_FILE_RECORD, UPCASE_FILE_RECORD, EXTEND_FILE_RECORD
     };
     struct MetadataGuard *guard = image->guard;
-    struct DataStream *set = &guard->sets[which], *system_set = &guard->sets[GUARD_SYSTEM], *extent;
+    struct GuardRuns *set = &guard->sets[which], *system_set = &guard->sets[GUARD_SYSTEM];
+    struct DataStream *extent;
     uint8_t *record;
     unsigned i;
     int ok;
@@ -4701,6 +4771,8 @@ static int LoadGuardSet(const struct NTFSLogImage *image, unsigned which)
     } else {
         ok = ok && AppendRecordGuard(image, which == GUARD_ROOT ? ROOT_FILE_RECORD : 0, record, extent, set);
     }
+    if (ok)
+        SortGuardRuns(set);
     guard->state[which] = ok && GuardSetClear(image, set, which == GUARD_SYSTEM ? NULL : system_set) ? 1 : -1;
     free(record);
     free(extent);
@@ -4709,22 +4781,14 @@ static int LoadGuardSet(const struct NTFSLogImage *image, unsigned which)
 
 static int MetadataClear(const struct NTFSLogImage *image, unsigned sets, uint64_t at, uint64_t bytes)
 {
-    const uint64_t cluster = image->geometry.cluster_bytes;
-    unsigned i, j;
+    unsigned i;
 
     for (i = 0; i < GUARD_SETS; ++i) {
-        const struct DataStream *set = &image->guard->sets[i];
-
         if (!(sets & (1u << i)))
             continue;
-        if (!LoadGuardSet(image, i))
+        if (!LoadGuardSet(image, i) ||
+            GuardRunsOverlap(&image->guard->sets[i], image->geometry.cluster_bytes, at, bytes))
             return 0;
-        for (j = 0; j < set->count; ++j) {
-            const struct DataRun *run = &set->runs[j];
-
-            if (at < (run->lcn + run->clusters) * cluster && run->lcn * cluster < at + bytes)
-                return 0;
-        }
     }
     return 1;
 }
