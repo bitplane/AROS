@@ -937,7 +937,7 @@ LONG SetNativeFileDate(struct NTFSMFTEntry *mft, UQUAD time, UBYTE *record, BOOL
 
 LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, unsigned instance, UQUAD parent, const UBYTE *name, ULONG units,
                            unsigned *ordinal, BOOL *changed, unsigned *old_pivot, unsigned *new_pivot, struct NTFSNativeIndexPositions **positions,
-                           struct NTFSNativeIndexPositions **target_positions)
+                           struct NTFSNativeIndexPositions **target_positions, struct NTFSNativeIndexPositions **own_positions)
 {
     struct FSData *volume = mft->data;
     struct NativeWrite write;
@@ -951,7 +951,7 @@ LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, unsigned instance, UQUAD p
     if (!CheckWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
     result = NTFSCommitRename(&io, mft->mftrec_no, mft->indexed_sequence, instance, parent, name, units, ordinal, &vcn,
-                              old_pivot, new_pivot, &cluster_delta, positions, target_positions);
+                              old_pivot, new_pivot, &cluster_delta, positions, target_positions, own_positions);
     if ((result == NTFS_NATIVE_RENAME_COMPLETE || result == NTFS_NATIVE_RENAME_UNCHANGED) &&
         CheckWriteMedia(volume)) {
         *changed = result == NTFS_NATIVE_RENAME_COMPLETE;
@@ -965,6 +965,8 @@ LONG RenameNativeFileRecord(struct NTFSMFTEntry *mft, unsigned instance, UQUAD p
     *positions = NULL;
     free(*target_positions);
     *target_positions = NULL;
+    free(*own_positions);
+    *own_positions = NULL;
     if (result == NTFS_NATIVE_RENAME_EXISTS)
         return ERROR_OBJECT_EXISTS;
     if (result == NTFS_NATIVE_RENAME_NO_SPACE)

@@ -5375,7 +5375,7 @@ LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, c
     UQUAD old_parent, parent;
     UWORD parent_sequence = 0;
     unsigned ordinal, old_pivot, new_pivot, instance;
-    struct NTFSNativeIndexPositions *positions = NULL, *target_positions = NULL;
+    struct NTFSNativeIndexPositions *positions = NULL, *target_positions = NULL, *own_positions = NULL;
     BOOL repacked;
     BOOL changed, directory = (lock->gl->attr & ATTR_DIRECTORY) != 0;
     LONG err;
@@ -5408,9 +5408,15 @@ LONG RenameNativeEntry(struct ExtFileLock *lock, struct ExtFileLock *relative, c
     if (err)
         return err;
     err = RenameNativeFileRecord(entry, instance, parent | ((UQUAD)parent_sequence << 48), encoded, units, &ordinal,
-                                 &changed, &old_pivot, &new_pivot, &positions, &target_positions);
+                                 &changed, &old_pivot, &new_pivot, &positions, &target_positions, &own_positions);
     if (err || !changed)
         return err;
+
+    /* A longer directory name can move the directory's own keys. */
+    if (own_positions) {
+        PublishNativeTreeEdit(volume, entry->mftrec_no * volume->mft_size, NULL, UINT32_MAX, own_positions);
+        free(own_positions);
+    }
 
     repacked = positions != NULL || old_pivot != UINT32_MAX;
     if (positions) {

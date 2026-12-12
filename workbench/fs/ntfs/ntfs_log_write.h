@@ -130,9 +130,9 @@ struct NTFSNativeFileEdit {
     struct NTFSResidentWrite changes[NTFS_NATIVE_RECORDS];
     uint8_t before[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
     uint8_t after[NTFS_NATIVE_RECORDS][NTFS_NATIVE_FILE_BYTES];
-    /* A created directory can keep its descriptor in staged clusters.
-     * Recovery names the logged FILE image which holds their runs. */
-    const uint8_t *saved_created;
+    /* A created or renamed directory can move its descriptor to staged
+     * clusters. Recovery names the logged FILE image holding their runs. */
+    const uint8_t *saved_file;
     struct NTFSNativeAllocation security;
     uint8_t security_data[NTFS_NATIVE_SECURITY_BYTES];
 };
@@ -367,12 +367,14 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *, struct
                                              const struct NTFSNativeIndexPreimage *);
 enum NTFSNativeRename NTFSCommitRename(const struct NTFSNativeIO *, uint64_t, uint16_t, unsigned, uint64_t,
                                        const uint8_t *, unsigned, unsigned *, uint64_t *, unsigned *, unsigned *, int64_t *,
-                                       struct NTFSNativeIndexPositions **, struct NTFSNativeIndexPositions **);
+                                       struct NTFSNativeIndexPositions **, struct NTFSNativeIndexPositions **,
+                                       struct NTFSNativeIndexPositions **);
 enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                              uint64_t, const struct NTFSNativeName *, unsigned *, unsigned *,
                                              struct NTFSNativeIndexEdit *, struct NTFSNativeIndexEdit *, struct NTFSNativeBitmaps *,
                                              struct NTFSNativeIndexReplacement **, const uint8_t *,
-                                             struct NTFSNativeIndexReplacement **, const uint8_t *);
+                                             struct NTFSNativeIndexReplacement **, const uint8_t *,
+                                             struct NTFSNativeIndexReplacement **);
 int NTFSLogImageRenameTargetRepacked(const struct NTFSLogImage *, const uint8_t *, const uint8_t *, uint64_t);
 int NTFSLogImageLoadRenameLeaves(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
                                  const struct NTFSNativeName *, struct NTFSNativeIndexEdit **,

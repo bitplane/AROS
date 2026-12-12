@@ -7865,6 +7865,11 @@ static int DeleteIndexPair(uint8_t *parent, uint8_t *index, int allocated,
 }
 
 static int RemoveFileAlias(uint8_t *, const uint8_t *, const uint8_t *, unsigned *);
+static enum NTFSNativeRename MoveRenamedSecurity(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                                 unsigned, unsigned, struct NTFSNativeBitmaps *);
+static enum NTFSNativeRename RepackRenamedIndex(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,
+                                                unsigned, unsigned, struct NTFSNativeBitmaps *,
+                                                struct NTFSNativeIndexReplacement **);
 
 enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                              uint64_t id, unsigned instance, struct NTFSNativeBitmaps *bitmaps, int replay,
@@ -8095,7 +8100,8 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
                                              struct NTFSNativeIndexEdit *target_leaf,
                                              struct NTFSNativeBitmaps *bitmaps, struct NTFSNativeIndexReplacement **rewrite,
                                              const uint8_t *saved_parent,
-                                             struct NTFSNativeIndexReplacement **target_rewrite, const uint8_t *saved_target)
+                                             struct NTFSNativeIndexReplacement **target_rewrite, const uint8_t *saved_target,
+                                             struct NTFSNativeIndexReplacement **own_rewrite)
 {
     uint8_t *file = edit->after[0], *parent = edit->after[1], *destination;
     uint8_t *source_index, *target_index, *old_key, *fname;
@@ -8109,6 +8115,10 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
     struct NTFSLogPatch patch;
     enum NTFSNativeRename result = NTFS_NATIVE_RENAME_UNSUPPORTED;
 
+    /* Each planner attempt rebuilds its bitmap edits. */
+    memset(&edit->security, 0, sizeof(edit->security));
+    if (bitmaps)
+        bitmaps->count = 0;
     if (!ValidRenameName(name->text, name->units) ||
         !(old = NamespaceFileName(edit->before[0], edit->source_instance, &bytes, &name_at, &alias)))
         return result;
@@ -8195,6 +8205,12 @@ enum NTFSNativeRename NTFSLogImagePlanRename(const struct NTFSLogImage *image, s
      * The new name uses the same namespace as an ordinary native rename. */
     if (alias && !RemoveFileAlias(file, edit->before[0], alias, &name_at))
         goto done;
+    result = MoveRenamedSecurity(image, edit, name_at, entry_bytes, bitmaps);
+    if (result == NTFS_NATIVE_RENAME_COMPLETE)
+        result = RepackRenamedIndex(image, edit, reference, name_at, entry_bytes, bitmaps, own_rewrite);
+    if (result != NTFS_NATIVE_RENAME_COMPLETE)
+        goto done;
+    result = NTFS_NATIVE_RENAME_UNSUPPORTED;
     value = NTFSGet16(file + name_at + 20);
     patch = (struct NTFSLogPatch){
         .operation = NTFS_LOG_UPDATE_RESIDENT, .record_offset = name_at,
@@ -8394,10 +8410,10 @@ static int CheckStagedSecurity(const struct NTFSLogImage *image, const struct NT
     return ok;
 }
 
-/* An inherited descriptor beside a long directory name can leave no
+/* A resident descriptor beside a long directory name can leave no
  * room to promote the index. Such a directory keeps its descriptor in
  * new clusters, staged before the transaction like a new index block. */
-static enum NTFSNativeCreate PlaceCreatedSecurity(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+static enum NTFSNativeCreate PlaceSecurity(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                                   unsigned bytes, struct NTFSNativeBitmaps *bitmaps)
 {
     const unsigned cluster = image->geometry.cluster_bytes;
@@ -8409,8 +8425,8 @@ static enum NTFSNativeCreate PlaceCreatedSecurity(const struct NTFSLogImage *ima
 
     if (!bitmap || !LoadVolumeBitmap(image, bitmap, &reference))
         goto done;
-    if (edit->saved_created) {
-        const uint8_t *saved = edit->saved_created, *attr = NULL;
+    if (edit->saved_file) {
+        const uint8_t *saved = edit->saved_file, *attr = NULL;
         unsigned first, used, pos, size;
 
         if (!FileBounds(saved, &first, &used))
@@ -8439,12 +8455,87 @@ static enum NTFSNativeCreate PlaceCreatedSecurity(const struct NTFSLogImage *ima
         if (ReservedClusters(bitmaps, reference, cluster * 8, plan->runs[i].lcn, plan->runs[i].clusters))
             goto done;
     if (!ChangeAllocationTail(image, bitmap, reference, plan, 0, 1, bitmaps) ||
-        (edit->saved_created && !CheckStagedSecurity(image, plan, edit->security_data, bytes)))
+        (edit->saved_file && !CheckStagedSecurity(image, plan, edit->security_data, bytes)))
         goto done;
     result = NTFS_NATIVE_CREATE_COMPLETE;
 done:
     free(bitmap);
     return result;
+}
+
+/* Describe the staged clusters as mkntfs does, with no name and the
+ * mapping pairs at offset 64. */
+static unsigned BuildStoredSecurity(const struct NTFSLogImage *image, const struct NTFSNativeAllocation *plan,
+                                    unsigned bytes, unsigned instance, uint8_t *attr, unsigned capacity)
+{
+    unsigned run_bytes;
+
+    if (capacity < 64u)
+        return 0;
+    memset(attr, 0, capacity);
+    run_bytes = EncodeAllocationRuns(attr + 64, capacity - 64u, plan, 0, plan->clusters);
+    if (!run_bytes || 64u + run_bytes + 7u > capacity)
+        return 0;
+    NTFSPut32(attr, 0x50);
+    NTFSPut32(attr + 4, (64u + run_bytes + 7u) & ~7u);
+    attr[8] = 1;
+    NTFSPut16(attr + 10, 64);
+    NTFSPut16(attr + 14, instance);
+    NTFSPut64(attr + 24, plan->clusters - 1);
+    NTFSPut16(attr + 32, 64);
+    NTFSPut64(attr + 40, plan->clusters * image->geometry.cluster_bytes);
+    NTFSPut64(attr + 48, bytes);
+    NTFSPut64(attr + 56, bytes);
+    return NTFSGet32(attr + 4);
+}
+
+/* A rename can lengthen a directory's name past the room it needs to
+ * promote its index. Move a resident descriptor out, as create does. */
+static enum NTFSNativeRename MoveRenamedSecurity(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                                 unsigned name_at, unsigned name_bytes,
+                                                 struct NTFSNativeBitmaps *bitmaps)
+{
+    uint8_t *file = edit->after[0];
+    uint8_t attr[64 + 17 * NTFS_NATIVE_DATA_RUNS + 8];
+    const uint8_t *value = NULL;
+    unsigned first, used, pos, size, kept, at = 0, bytes = 0, stored;
+    struct NTFSLogPatch patch = { .operation = NTFS_LOG_DELETE_ATTRIBUTE };
+    enum NTFSNativeCreate placed;
+
+    if (!(NTFSGet16(file + 22) & NTFS_RECORD_DIRECTORY))
+        return NTFS_NATIVE_RENAME_COMPLETE;
+    if (!FileBounds(file, &first, &used))
+        return NTFS_NATIVE_RENAME_UNSUPPORTED;
+    kept = used - NTFSGet32(file + name_at + 4) + ((NTFSGet16(file + name_at + 20) + name_bytes + 7u) & ~7u);
+    for (pos = first; (size = AttributeSize(file + pos, used - pos)) != 0; pos += size) {
+        const uint8_t *attribute = file + pos;
+        unsigned type = NTFSGet32(attribute);
+
+        if ((type == ATTRIBUTE_INDEX_ROOT || type == ATTRIBUTE_INDEX_ALLOCATION || type == ATTRIBUTE_BITMAP) &&
+            HasFilenameIndexName(attribute, size))
+            kept -= size;
+        else if (type == 0x50 && !attribute[8] && !attribute[9] && !NTFSGet16(attribute + 12)) {
+            at = pos;
+            value = ResidentValue(attribute, size, &bytes);
+        }
+    }
+    if (kept + PROMOTED_INDEX_BYTES <= FILE_RECORD_BYTES || !value || !bytes || bytes > NTFS_NATIVE_SECURITY_BYTES)
+        return NTFS_NATIVE_RENAME_COMPLETE;
+    if (!bitmaps)
+        return NTFS_NATIVE_RENAME_UNSUPPORTED;
+    memcpy(edit->security_data, value, bytes);
+    placed = PlaceSecurity(image, edit, bytes, bitmaps);
+    if (placed != NTFS_NATIVE_CREATE_COMPLETE)
+        return placed == NTFS_NATIVE_CREATE_NO_SPACE ? NTFS_NATIVE_RENAME_NO_SPACE : NTFS_NATIVE_RENAME_UNSUPPORTED;
+    stored = BuildStoredSecurity(image, &edit->security, bytes, NTFSGet16(file + at + 14), attr, sizeof(attr));
+    patch.record_offset = at;
+    if (!stored || !NTFSLogPatchFile(file, FILE_RECORD_BYTES, &patch))
+        return NTFS_NATIVE_RENAME_UNSUPPORTED;
+    patch = (struct NTFSLogPatch){
+        .operation = NTFS_LOG_CREATE_ATTRIBUTE, .record_offset = at, .data = attr, .bytes = stored
+    };
+    return NTFSLogPatchFile(file, FILE_RECORD_BYTES, &patch) ?
+        NTFS_NATIVE_RENAME_COMPLETE : NTFS_NATIVE_RENAME_UNSUPPORTED;
 }
 
 /* The staged descriptor and the record bitmap home must be independent. */
@@ -8470,8 +8561,8 @@ static uint8_t *BuildCreatedRecord(const struct NTFSLogImage *image, struct NTFS
                                    enum NTFSNativeCreate *result)
 {
     uint8_t *security = edit->security_data, *record = edit->after[0], *next = record + 56;
-    uint8_t runs[17 * NTFS_NATIVE_DATA_RUNS + 1];
-    unsigned size, named, stored, run_bytes = 0;
+    uint8_t stored_security[64 + 17 * NTFS_NATIVE_DATA_RUNS + 8];
+    unsigned size, named, stored;
     uint8_t *info, *key, *root;
     unsigned i;
 
@@ -8484,16 +8575,15 @@ static uint8_t *BuildCreatedRecord(const struct NTFSLogImage *image, struct NTFS
     named = 56u + 72u + ((24u + key_bytes + 7u) & ~7u) + 8u;
     stored = (24u + size + 7u) & ~7u;
     if (file->directory && named + stored + PROMOTED_INDEX_BYTES > FILE_RECORD_BYTES) {
-        enum NTFSNativeCreate placed = PlaceCreatedSecurity(image, edit, size, bitmaps);
+        enum NTFSNativeCreate placed = PlaceSecurity(image, edit, size, bitmaps);
 
         if (placed != NTFS_NATIVE_CREATE_COMPLETE) {
             *result = placed;
             return NULL;
         }
-        run_bytes = EncodeAllocationRuns(runs, sizeof(runs), &edit->security, 0, edit->security.clusters);
-        if (!run_bytes)
+        stored = BuildStoredSecurity(image, &edit->security, size, 2, stored_security, sizeof(stored_security));
+        if (!stored)
             return NULL;
-        stored = (64u + run_bytes + 7u) & ~7u;
     }
     if (named + stored + (file->directory ? 80u : 24u) > FILE_RECORD_BYTES)
         return NULL;
@@ -8513,19 +8603,7 @@ static uint8_t *BuildCreatedRecord(const struct NTFSLogImage *image, struct NTFS
     info = AppendCreateAttribute(&next, 0x10, 0, 48, 0);
     key = AppendCreateAttribute(&next, ATTRIBUTE_NAME, 1, key_bytes, 0);
     if (edit->security.count) {
-        const struct NTFSNativeAllocation *plan = &edit->security;
-
-        NTFSPut32(next, 0x50);
-        NTFSPut32(next + 4, stored);
-        next[8] = 1;
-        NTFSPut16(next + 10, 64);
-        NTFSPut16(next + 14, 2);
-        NTFSPut64(next + 24, plan->clusters - 1);
-        NTFSPut16(next + 32, 64);
-        NTFSPut64(next + 40, plan->clusters * image->geometry.cluster_bytes);
-        NTFSPut64(next + 48, size);
-        NTFSPut64(next + 56, size);
-        memcpy(next + 64, runs, run_bytes);
+        memcpy(next, stored_security, stored);
         next += stored;
     } else {
         memcpy(AppendCreateAttribute(&next, 0x50, 2, size, 0), security, size);
@@ -9674,6 +9752,35 @@ static enum NTFSNativeRename RepackRenameDestination(const struct NTFSLogImage *
         default:
             return NTFS_NATIVE_RENAME_UNSUPPORTED;
     }
+}
+
+/* A root's keys may leave no room for a directory's longer name. Move
+ * them to new blocks, leaving the root a pointer to the top block. */
+static enum NTFSNativeRename RepackRenamedIndex(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                                uint64_t reference, unsigned name_at, unsigned name_bytes,
+                                                struct NTFSNativeBitmaps *bitmaps,
+                                                struct NTFSNativeIndexReplacement **replacement)
+{
+    uint8_t *file = edit->after[0];
+    unsigned grown = (NTFSGet16(file + name_at + 20) + name_bytes + 7u) & ~7u;
+    struct NativeTree *tree;
+    enum NTFSNativeCreate result = NTFS_NATIVE_CREATE_UNSUPPORTED;
+
+    /* The tree packer needs index blocks of one cluster each. */
+    if (!(NTFSGet16(file + 22) & NTFS_RECORD_DIRECTORY) ||
+        NTFSGet32(file + 24) - NTFSGet32(file + name_at + 4) + grown <= FILE_RECORD_BYTES ||
+        image->geometry.cluster_bytes != NTFS_NATIVE_INDEX_BYTES)
+        return NTFS_NATIVE_RENAME_COMPLETE;
+    if (!replacement || !bitmaps || !(tree = calloc(1, sizeof(*tree))))
+        return NTFS_NATIVE_RENAME_UNSUPPORTED;
+    tree->image = image;
+    tree->reference = reference;
+    if (LoadNativeTree(tree, file, 0, 1))
+        result = StageNativeTree(tree, file, bitmaps, replacement, edit->saved_file, NATIVE_TREE_INSERT);
+    FreeNativeTree(tree);
+    if (result == NTFS_NATIVE_CREATE_NO_SPACE)
+        return NTFS_NATIVE_RENAME_NO_SPACE;
+    return result == NTFS_NATIVE_CREATE_COMPLETE ? NTFS_NATIVE_RENAME_COMPLETE : NTFS_NATIVE_RENAME_UNSUPPORTED;
 }
 
 static enum NTFSNativeCreate PlanNativeTreeCreate(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
