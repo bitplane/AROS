@@ -1540,8 +1540,9 @@ done:
     return ok;
 }
 
+/* Each bitmap write holds a single cluster of its bitmap. */
 static int DisjointIndexEdit(const struct NTFSNativeIndexEdit *index, const uint64_t *files, unsigned file_count,
-                              const struct BitmapWrite *writes, unsigned count)
+                              const struct BitmapWrite *writes, unsigned count, uint64_t cluster)
 {
     unsigned i;
 
@@ -1551,7 +1552,7 @@ static int DisjointIndexEdit(const struct NTFSNativeIndexEdit *index, const uint
             return 0;
     for (i = 0; i < count; ++i)
         if (writes[i].at < index->physical + NTFS_NATIVE_INDEX_BYTES &&
-            index->physical < writes[i].at + sizeof(writes[i].data))
+            index->physical < writes[i].at + cluster)
             return 0;
     return 1;
 }
@@ -1602,7 +1603,8 @@ static int DisjointIndexHomes(const struct NTFSLogImage *image, struct NTFSNativ
     for (i = 0; i < index_count; ++i) {
         const struct NTFSNativeIndexEdit *index = indexes[i];
 
-        if (!DisjointIndexEdit(index, files, file_count, writes, count) || !IndexOutsideChangedClusters(image, index, maps))
+        if (!DisjointIndexEdit(index, files, file_count, writes, count, NTFSLogImageGeometry(image)->cluster_bytes) ||
+            !IndexOutsideChangedClusters(image, index, maps))
             return 0;
         for (j = 0; j < i; ++j)
             if (index->physical == indexes[j]->physical)
