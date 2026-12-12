@@ -7760,7 +7760,7 @@ static int ReadIndexAllocation(const struct NTFSLogImage *, const uint8_t *, uin
 
 static enum NTFSNativeRename DeleteNativeSeparator(const struct NTFSLogImage *, uint8_t *, const uint8_t *,
                                                       unsigned, uint64_t, struct NTFSNativeIndexReplacement **,
-                                                      const struct NTFSNativeIndexPreimage *, int);
+                                                      const struct NTFSNativeIndexPreimage *, int, int);
 
 int NTFSLogImageLoadDeleteParent(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit, unsigned instance)
 {
@@ -7879,6 +7879,26 @@ done:
     free(map);
     free(plan.extended_runs);
     return ok;
+}
+
+static int CountLeafKey(void *context, const uint8_t *key, unsigned bytes, const uint8_t *child)
+{
+    (void)key;
+    if (child)
+        return 0;
+    if (bytes)
+        ++*(unsigned *)context;
+    return 1;
+}
+
+/* Windows frees an index block with its last entry, and chkdsk rejects
+ * an empty leaf. Removing a key in place must leave another behind;
+ * otherwise the caller rewrites the tree, which drops the block. */
+static int LeafKeepsEntry(uint8_t *leaf)
+{
+    unsigned keys = 0;
+
+    return NTFSLogVisitIndexKeys(leaf, NTFS_NATIVE_INDEX_BYTES, 0, CountLeafKey, &keys) && keys > 1;
 }
 
 struct NativeDeletePair {
@@ -8015,6 +8035,10 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
                 return NTFS_NATIVE_DELETE_UNSUPPORTED;
         }
     } else if (key) {
+        /* Replay rebuilds what the log recorded, so only a new commit
+         * is steered to the tree rewrite. */
+        if (leaf && !replay && !LeafKeepsEntry(index))
+            return NTFS_NATIVE_DELETE_REPACK;
         if (!PatchDirectoryEntry(parent, index, leaf != NULL, key - 16, NULL, 0))
             return NTFS_NATIVE_DELETE_UNSUPPORTED;
     } else {
@@ -8052,7 +8076,8 @@ enum NTFSNativeDelete NTFSLogImagePlanDelete(const struct NTFSLogImage *image, s
                 *rewrite = NULL;
                 bitmaps->count = bitmap_count;
                 memcpy(parent, edit->before[1], FILE_RECORD_BYTES);
-                status = DeleteNativeSeparator(image, parent, name, bytes, reference, rewrite, retained, unlink);
+                status = DeleteNativeSeparator(image, parent, name, bytes, reference, rewrite, retained, unlink,
+                                               replay);
             }
         }
         if (status != NTFS_NATIVE_RENAME_COMPLETE)
@@ -10150,7 +10175,8 @@ static int DescribeSeparatorDeletion(struct NativeTree *tree, struct NTFSNativeI
 static enum NTFSNativeRename DeleteNativeSeparator(const struct NTFSLogImage *image, uint8_t *parent, const uint8_t *name,
                                                       unsigned bytes, uint64_t reference,
                                                       struct NTFSNativeIndexReplacement **replacement,
-                                                      const struct NTFSNativeIndexPreimage *retained, int unlink)
+                                                      const struct NTFSNativeIndexPreimage *retained, int unlink,
+                                                      int replay)
 {
     struct NativeTree *tree = calloc(1, sizeof(*tree));
     struct NTFSNativeIndexEdit *branch = malloc(sizeof(*branch)), *leaf = malloc(sizeof(*leaf));
@@ -10201,7 +10227,8 @@ static enum NTFSNativeRename DeleteNativeSeparator(const struct NTFSLogImage *im
         location = &tree->locations[choice];
         entry = tree->keys + location->offset;
         if (location->old_ordinal == UINT32_MAX || location->old_block == block ||
-            !OpenDeleteIndex(tree, location->old_block, leaf) || leaf->after[INDEX_NODE_FLAGS])
+            !OpenDeleteIndex(tree, location->old_block, leaf) || leaf->after[INDEX_NODE_FLAGS] ||
+            (!replay && !LeafKeepsEntry(leaf->after)))
             continue;
         /* Either edited block may precede the other in the log.
          * At least one must fit in an early-page backup. */
@@ -10905,8 +10932,9 @@ unsigned NTFSLogImagePlanListedDelete(const struct NTFSLogImage *image, struct N
             goto fail;
         count = files;
     } else {
+        /* This path has no tree rewrite. Refuse to leave an empty leaf. */
         if (leaf->reference != parent || leaf->bytes > NTFS_NATIVE_FINAL_INDEX_PREFIX ||
-            leaf->after[INDEX_NODE_FLAGS] ||
+            leaf->after[INDEX_NODE_FLAGS] || (!replay && !LeafKeepsEntry(leaf->after)) ||
             !CollectResizeKeys(NULL, leaf, &names, 0, reference, keys) || !keys[0] ||
             !PatchDirectoryEntry(NULL, leaf->after, 1, keys[0] - 16, NULL, 0))
             goto fail;
@@ -11042,7 +11070,10 @@ int NTFSLogImageLoadRenameLeaves(const struct NTFSLogImage *image, struct NTFSNa
         free(*target_leaf);
         *target_leaf = *source_leaf;
     }
-    return 1;
+    /* Moving the last name out of a leaf would leave it empty. Let the
+     * caller rewrite the source tree instead. Replay loads its leaves
+     * through NTFSLogImageRecoverRenameLeaf. */
+    return !*source_leaf || *source_leaf == *target_leaf || LeafKeepsEntry((*source_leaf)->after);
 }
 
 /* For a mixed rename the other parent's FILE preimage is in the log.
