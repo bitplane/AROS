@@ -540,7 +540,7 @@ static int CheckSystemStreams(const struct Image *image)
         return 0;
     if (!ReadRecord(image, 2, record) || !DecodeFile(record, 2) ||
         !FindAttr(record, AT_DATA, "", &a) || !a.nonresident ||
-        !WalkRuns(image, &a, 0, NULL, &run) || run.size != 2 * 1024 * 1024 ||
+        !WalkRuns(image, &a, 0, NULL, &run) || run.size < 2 * NTFS_LOG_SYSTEM_PAGE ||
         run.initialized != run.size)
         return 0;
     if (!CheckLog(image, &run))
