@@ -2054,19 +2054,18 @@ int NTFSLogImageOwnsReparseIndexBlock(const struct NTFSLogImage *image, uint64_t
     return OwnsIndexBlock(image, reference, at, physical, bytes, 1, NULL);
 }
 
-/* Resolve the original allocation bitmap independently of the verified
- * post-replay mapping. Report how many real bits lie in this block,
- * excluding the padding in the final byte or cluster. */
-unsigned NTFSLogImageBitmapBits(const struct NTFSLogImage *image, uint64_t reference, uint32_t type,
-                                 uint64_t at, uint64_t physical, unsigned bytes)
+/* Resolve a bitmap block in one view. Report the number of real bits
+ * in the whole bitmap, excluding the padding in its final byte. */
+static int BitmapHome(const struct NTFSLogImage *image, uint64_t reference, uint32_t type,
+                      uint64_t at, uint64_t physical, unsigned bytes, uint64_t *limit)
 {
-    uint64_t id = reference & NTFS_REFERENCE_RECORD, limit, bitmap_bytes;
+    uint64_t id = reference & NTFS_REFERENCE_RECORD, bitmap_bytes;
     uint8_t record[FILE_RECORD_BYTES];
     unsigned first, used, pos, size, bitmap_size = 0, index_size = 0;
     const uint8_t *bitmap = NULL, *index = NULL;
     int directory = id != 0 && id != BITMAP_FILE_RECORD;
     struct DataStream *stream;
-    unsigned bits = 0;
+    int placed = 0;
 
     if (bytes != image->geometry.cluster_bytes || at % bytes ||
         type != (id == BITMAP_FILE_RECORD ? ATTRIBUTE_DATA : ATTRIBUTE_BITMAP) ||
@@ -2099,25 +2098,37 @@ unsigned NTFSLogImageBitmapBits(const struct NTFSLogImage *image, uint64_t refer
             NTFSGet64(index + 48) != NTFSGet64(index + 56) ||
             NTFSGet64(index + 48) % image->geometry.index_bytes)
             return 0;
-        limit = NTFSGet64(index + 48) / image->geometry.index_bytes;
+        *limit = NTFSGet64(index + 48) / image->geometry.index_bytes;
     } else {
-        limit = id == BITMAP_FILE_RECORD ? image->geometry.clusters : image->mft.size / FILE_RECORD_BYTES;
+        *limit = id == BITMAP_FILE_RECORD ? image->geometry.clusters : image->mft.size / FILE_RECORD_BYTES;
     }
-    if (at >= (limit + 7) / 8)
-        return 0;
     bitmap_bytes = NTFSGet64(bitmap + 48);
-    if (bitmap_bytes < (limit + 7) / 8)
+    if (bitmap_bytes < (*limit + 7) / 8)
         return 0;
     stream = malloc(sizeof(*stream));
-    if (stream && (!directory || (DecodeStream(index, index_size, image, stream) &&
+    placed = stream && (!directory || (DecodeStream(index, index_size, image, stream) &&
         !OverlapsStream(image, stream, physical, bytes))) &&
-        DecodeStream(bitmap, bitmap_size, image, stream) && StreamPlacement(image, stream, at, physical, bytes)) {
-        uint64_t remaining = limit - at * 8;
-
-        bits = remaining < 8u * bytes ? (unsigned)remaining : 8u * bytes;
-    }
+        DecodeStream(bitmap, bitmap_size, image, stream) && StreamPlacement(image, stream, at, physical, bytes);
     free(stream);
-    return bits;
+    return placed;
+}
+
+/* Resolve the original allocation bitmap independently of the verified
+ * post-replay mapping. Windows redo can grow $MFT or an index first and
+ * then set the bits for the new records or blocks, so count the real
+ * bits in this block from the recovered sizes, excluding the padding in
+ * the final byte or cluster. */
+unsigned NTFSLogImageBitmapBits(const struct NTFSLogImage *image, const struct NTFSLogImage *updated,
+                                uint64_t reference, uint32_t type, uint64_t at, uint64_t physical, unsigned bytes)
+{
+    uint64_t before, after, remaining;
+
+    if (!BitmapHome(image, reference, type, at, physical, bytes, &before) ||
+        !BitmapHome(updated, reference, type, at, physical, bytes, &after) ||
+        at >= (after + 7) / 8)
+        return 0;
+    remaining = after - at * 8;
+    return remaining < 8u * bytes ? (unsigned)remaining : 8u * bytes;
 }
 
 struct DirectoryIndexBitmap {
@@ -5044,14 +5055,15 @@ static int LoadVolumeBitmap(const struct NTFSLogImage *image, struct DataStream 
     return 1;
 }
 
-static int VolumeBitmapRange(const struct NTFSLogImage *image, const struct DataStream *bitmap, uint64_t ref,
-                              uint64_t lcn, uint64_t count, int allocate, struct NTFSNativeBitmap *change)
+/* Locate the bits of a range within one volume bitmap cluster. */
+static int BitmapRangeChange(const struct NTFSLogImage *image, const struct DataStream *bitmap, uint64_t ref,
+                             uint64_t lcn, uint64_t count, int allocate, struct NTFSNativeBitmap *change)
 {
     const uint64_t cluster = image->geometry.cluster_bytes, vcn = lcn / (cluster * 8);
     uint64_t run_offset = vcn;
     unsigned i;
 
-    if (!AllocationRange(image, bitmap, lcn, count))
+    if (!count || lcn % (cluster * 8) + count > cluster * 8)
         return 0;
     for (i = 0; i < bitmap->count; ++i) {
         const struct DataRun *run = &bitmap->runs[i];
@@ -5072,6 +5084,13 @@ static int VolumeBitmapRange(const struct NTFSLogImage *image, const struct Data
         run_offset -= run->clusters;
     }
     return 0;
+}
+
+static int VolumeBitmapRange(const struct NTFSLogImage *image, const struct DataStream *bitmap, uint64_t ref,
+                              uint64_t lcn, uint64_t count, int allocate, struct NTFSNativeBitmap *change)
+{
+    return AllocationRange(image, bitmap, lcn, count) &&
+        BitmapRangeChange(image, bitmap, ref, lcn, count, allocate, change);
 }
 
 static int AllocationBits(const struct NTFSLogImage *image, const struct DataStream *bitmap,
@@ -5507,13 +5526,37 @@ static int CheckAllocationPrefix(const struct NTFSLogImage *image, const struct 
     return 1;
 }
 
+/* The unnamed $DATA of $MFT, mapped entirely by record zero. */
+static const uint8_t *MftData(const uint8_t *record, unsigned *bytes)
+{
+    const uint8_t *data = NULL;
+    unsigned first, used, pos, len;
+
+    if (!FileBounds(record, &first, &used) || !(NTFSGet16(record + 22) & NTFS_RECORD_IN_USE) ||
+        NTFSGet64(record + 32))
+        return NULL;
+    for (pos = first; (len = AttributeSize(record + pos, used - pos)) != 0; pos += len) {
+        const uint8_t *attr = record + pos;
+
+        if (NTFSGet32(attr) == ATTRIBUTE_LIST)
+            return NULL;
+        if (NTFSGet32(attr) != ATTRIBUTE_DATA || attr[9])
+            continue;
+        if (data || NTFSGet16(attr + 12))
+            return NULL;
+        data = attr;
+        *bytes = len;
+    }
+    return used - pos >= 4 && NTFSGet32(record + pos) == UINT32_MAX ? data : NULL;
+}
+
 /* Windows can extend EOF without initializing the new bytes. The
  * allocation proof still needs a complete plain, non-sparse run list. */
-static int RecoveryAllocation(const struct NTFSLogImage *image, const uint8_t *record,
+static int RecoveryAllocation(const struct NTFSLogImage *image, const uint8_t *record, int mft,
                               struct DataStream *runs, struct NTFSNativeAllocation *plan)
 {
     unsigned length, i;
-    const uint8_t *attr = AllocationData(NULL, record, &length);
+    const uint8_t *attr = mft ? MftData(record, &length) : AllocationData(NULL, record, &length);
     uint64_t allocated, size;
 
     if (!attr || !attr[8] || attr[34] || NTFSGet64(attr + 16) || !DecodeRuns(attr, length, image, runs))
@@ -5536,6 +5579,7 @@ struct ReplayBitmap {
     uint64_t reference;
     NTFSLogBitmapProof logged;
     const void *context;
+    int mft; /* CheckMftGrowth has checked the ranges */
 };
 
 static int CheckReplayAllocationTail(const struct ReplayBitmap *bitmap,
@@ -5554,11 +5598,43 @@ static int CheckReplayAllocationTail(const struct ReplayBitmap *bitmap,
         }
         lcn = run->lcn + keep;
         clusters = run->clusters - keep;
-        if (!VolumeBitmapRange(bitmap->image, bitmap->stream, bitmap->reference, lcn, clusters, allocated, &change) ||
+        if (!(bitmap->mft ? BitmapRangeChange : VolumeBitmapRange)(bitmap->image, bitmap->stream, bitmap->reference,
+                                                                   lcn, clusters, allocated, &change) ||
             !bitmap->logged(bitmap->context, change.at, change.bit, change.count) ||
             AllocationBits(bitmap->image, bitmap->stream, lcn, clusters, allocated) != 1)
             return 0;
         keep = 0;
+    }
+    return 1;
+}
+
+/* $MFT only grows. Its runs cannot overlap one another, and the
+ * clusters Windows added must lie clear of the boot area, $LogFile and
+ * the other system streams. The log must allocate them. */
+static int CheckMftGrowth(const struct NTFSLogImage *updated, const struct DataStream *bitmap,
+                          const struct NTFSNativeAllocation *old, const struct NTFSNativeAllocation *next)
+{
+    const uint64_t cluster = updated->geometry.cluster_bytes;
+    const struct NTFSNativeDataRun *runs = NTFSNativeRunList(next);
+    uint64_t vcn = 0;
+    unsigned i, j;
+
+    if (next->clusters < old->clusters)
+        return 0;
+    for (i = 0; i < next->count; ++i) {
+        const struct NTFSNativeDataRun *run = &runs[i];
+
+        if (!run->lcn || run->lcn < bitmap->boot_clusters || run->lcn >= updated->geometry.clusters ||
+            run->clusters > updated->geometry.clusters - run->lcn)
+            return 0;
+        for (j = 0; j < i; ++j)
+            if (run->lcn < runs[j].lcn + runs[j].clusters && runs[j].lcn < run->lcn + run->clusters)
+                return 0;
+        if (vcn + run->clusters > old->clusters &&
+            (OverlapsStream(updated, &updated->log, run->lcn * cluster, run->clusters * cluster) ||
+             !MetadataClear(updated, GUARD_STABLE, run->lcn * cluster, run->clusters * cluster)))
+            return 0;
+        vcn += run->clusters;
     }
     return 1;
 }
@@ -5573,16 +5649,18 @@ int NTFSLogImageCheckAllocationReplay(const struct NTFSLogImage *updated, uint64
     struct ReplayBitmap bitmap = { .image = updated, .stream = stream, .logged = logged, .context = context };
     uint8_t after[FILE_RECORD_BYTES];
     uint64_t keep;
-    int ok = 0;
+    int mft = !vbo, ok = 0;
 
     if (!stream)
         return 0;
+    bitmap.mft = mft;
     if (ReadStream(updated, &updated->mft, vbo, after, sizeof(after)) &&
         NTFSDecodeRecord(after, sizeof(after), "FILE") == NTFS_RECORD_OK &&
-        RecoveryAllocation(updated, before, stream, &old) &&
-        RecoveryAllocation(updated, after, stream, &next) &&
+        RecoveryAllocation(updated, before, mft, stream, &old) &&
+        RecoveryAllocation(updated, after, mft, stream, &next) &&
         LoadVolumeBitmap(updated, stream, &bitmap.reference) &&
-        CheckAllocationRuns(updated, stream, &old) && CheckAllocationRuns(updated, stream, &next)) {
+        (mft ? CheckMftGrowth(updated, stream, &old, &next) :
+         CheckAllocationRuns(updated, stream, &old) && CheckAllocationRuns(updated, stream, &next))) {
         keep = old.clusters < next.clusters ? old.clusters : next.clusters;
         ok = CheckAllocationPrefix(updated, stream, &old, &next) &&
             CheckReplayAllocationTail(&bitmap, &old, keep, 0) &&
