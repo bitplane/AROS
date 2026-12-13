@@ -1753,11 +1753,12 @@ static BOOL LoadDataRuns(struct FSData *volume, const struct MFTAttr *attr, stru
     UQUAD valid = AROS_LE2QUAD(attr->data.non_resident.valid_size), allocated = 0;
     BOOL sparse = SparseData(attr), previous_hole = FALSE;
 
-    if (!clusters || attr->data.non_resident.lowest_vcn ||
+    /* Windows leaves valid_size below the size of preallocated streams. */
+    if (!clusters || attr->data.non_resident.lowest_vcn || valid > size ||
         AROS_LE2QUAD(attr->data.non_resident.highest_vcn) != clusters - 1 ||
-        ((sparse || compressed) ? (valid > size || AROS_LE2WORD(attr->data.non_resident.mapping_pairs_offset) < 72 ||
+        ((sparse || compressed) && (AROS_LE2WORD(attr->data.non_resident.mapping_pairs_offset) < 72 ||
             (attr->data.non_resident.compression_unit != 4 &&
-             (compressed || attr->data.non_resident.compression_unit != 0))) : valid != size) ||
+             (compressed || attr->data.non_resident.compression_unit != 0)))) ||
         AROS_LE2QUAD(attr->data.non_resident.allocated_size) != clusters * NTFS_JOURNAL_BYTES)
         return FALSE;
     run.mappingpair = (UBYTE *)attr + AROS_LE2WORD(attr->data.non_resident.mapping_pairs_offset);
@@ -2250,7 +2251,9 @@ static LONG WriteFileClusters(struct FSData *volume, const struct DataPlan *plan
             UQUAD original = DataCluster(plan->old, plan->old_count, at);
             ULONG keep = 0;
 
-            if (lcn == original &&
+            /* A kept cluster wholly above the old valid length holds no
+             * data and is written in place, like an extended tail. */
+            if (lcn == original && start < old_size &&
                 (!extend_tail || at != old_size / NTFS_JOURNAL_BYTES))
                 continue;
             if (start < old_size) {
@@ -2288,14 +2291,15 @@ static LONG WriteFileClusters(struct FSData *volume, const struct DataPlan *plan
 static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *data,
                                  UBYTE *attr, ULONG available, UQUAD old_size, UQUAD size,
                                  BOOL resident, BOOL sparse, const UBYTE *source, UQUAD offset, ULONG count,
-                                 struct VolumeBitmap *bitmap, ULONG *new_length, UQUAD *allocated)
+                                 struct VolumeBitmap *bitmap, ULONG *new_length, UQUAD *allocated,
+                                 UQUAD *valid)
 {
     struct DataPlan plan = {0};
     UBYTE *page = NULL;
     UQUAD clusters = resident ? 0 : ClustersForData(size);
     BOOL was_resident = data->residentflag == ATTR_RESIDENT_FORM;
     BOOL was_sparse = SparseData(data);
-    UQUAD old_valid = was_sparse ? AROS_LE2QUAD(data->data.non_resident.valid_size) : old_size;
+    UQUAD old_valid = was_resident ? old_size : AROS_LE2QUAD(data->data.non_resident.valid_size);
     UQUAD first = source && offset < old_valid ? offset : old_valid;
     UQUAD last = source ? offset + count : old_valid;
     UQUAD write_first = source ? offset / NTFS_JOURNAL_BYTES : 0;
@@ -2313,6 +2317,11 @@ static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *da
         first = last = 0;
     else if (last < size && size > old_size)
         last = size;
+    /* Bytes from the old valid length up to the end of the write read as
+     * zero. Writing them, as Windows does, makes them valid. */
+    *valid = last > old_valid ? last : old_valid;
+    if (*valid > size)
+        *valid = size;
     if (!AllocateDataRuns(&plan, was_resident ? 0 : MappingBytes(data), resident ? 0 : available - header,
                           sparse || was_sparse))
         return ERROR_NO_FREE_STORE;
@@ -2329,11 +2338,14 @@ static LONG UpdateDataAllocation(struct FSData *volume, const struct MFTAttr *da
         goto done;
     }
     /* The tail can stay at its current location when its committed prefix
-     * stays byte-for-byte identical. Flush the new bytes before publishing EOF.
+     * stays byte-for-byte identical. Clusters above the old valid length
+     * hold no committed data and stay too. Flush the new bytes before
+     * publishing EOF.
      */
     err = PlanFileClusters(bitmap, &plan, clusters,
                            extend_tail ? ClustersForData(first) : first / NTFS_JOURNAL_BYTES,
-                           ClustersForData(last), sparse, was_resident && old_valid, write_first, write_last);
+                           ClustersForData(last < old_valid ? last : old_valid), sparse,
+                           was_resident && old_valid, write_first, write_last);
     if (err)
         goto done;
 
@@ -2796,7 +2808,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
     struct VolumeBitmap bitmap = { .volume = volume, .images = images };
     struct DateStamp date;
     struct WriteIndex directory, alias_index = {0};
-    UQUAD when, sector, home, reference, old_size, allocated, old_sectors, new_sectors;
+    UQUAD when, sector, home, reference, old_size, allocated, old_sectors, new_sectors, valid = 0;
     ULONG bytes, used, attr_at, available, new_length, tail, protection_offset = 0;
     ULONG metadata_offset = 0, metadata_bytes = 0, attributes, set_flags, clear_flags;
     ULONG mask = 1u << JOURNAL_MFT;
@@ -2947,7 +2959,7 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         else
             err = UpdateDataAllocation(volume, data, attr, available, old_size, size,
                                        resident, sparse, source, lock->pos, count, &bitmap,
-                                       &new_length, &allocated);
+                                       &new_length, &allocated, &valid);
         if (err)
             goto done;
         err = ERROR_UNKNOWN;
@@ -2966,18 +2978,19 @@ LONG UpdateJournalFile(struct ExtFileLock *lock, const UBYTE *source, ULONG coun
         NTFSPut16(attr + 32, sparse || compressed ? 72 : 64);
         NTFSPut64(attr + 40, clusters * NTFS_JOURNAL_BYTES);
         NTFSPut64(attr + 48, size);
+        if (compressed) {
+            valid = was_resident ? old_size : AROS_LE2QUAD(data->data.non_resident.valid_size);
+            if (source && lock->pos + count > valid)
+                valid = lock->pos + count;
+            if (valid > size)
+                valid = size;
+        }
+        NTFSPut64(attr + 56, valid);
         if (sparse || compressed) {
-            UQUAD initialized = was_resident ? old_size : AROS_LE2QUAD(data->data.non_resident.valid_size);
-
-            if (source && lock->pos + count > initialized)
-                initialized = lock->pos + count;
-            NTFSPut64(attr + 56, initialized < size ? initialized : size);
             NTFSPut64(attr + 64, allocated);
             NTFSPut16(attr + 12, compressed ? FLAG_COMPRESSED : FLAG_SPARSE);
             if (compressed)
                 attr[34] = 4;
-        } else {
-            NTFSPut64(attr + 56, size);
         }
     }
     if (tail) {
@@ -3493,7 +3506,9 @@ static LONG PrepareDirectoryGrowth(struct FSData *volume, ULONG directory, ULONG
                           (volume->mft_size << SECTORSIZE_SHIFT) - 72, FALSE))
         return ERROR_NO_FREE_STORE;
     if (!growth->new_allocation) {
-        if (!LoadDataRuns(volume, allocation, &growth->runs, directory == MFT_REC_ROOT))
+        if (AROS_LE2QUAD(allocation->data.non_resident.valid_size) !=
+                AROS_LE2QUAD(allocation->data.non_resident.data_size) ||
+            !LoadDataRuns(volume, allocation, &growth->runs, directory == MFT_REC_ROOT))
             return ERROR_NOT_IMPLEMENTED;
         bitmap_bytes = AROS_LE2LONG(bitmap->data.resident.value_length);
         if (bitmap_bytes < (growth->runs.old_clusters + 7) / 8)
@@ -5239,7 +5254,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
     if (data && data->residentflag == ATTR_NONRESIDENT_FORM) {
         UBYTE *attribute = record + ((const UBYTE *)data - entry->buf);
         ULONG ignored_length;
-        UQUAD ignored_size;
+        UQUAD ignored_size, ignored_valid;
 
         old_sectors = DataAllocationBytes(data) >> SECTORSIZE_SHIFT;
         /* Use the same allocation checks as a normal truncate. */
@@ -5248,7 +5263,7 @@ LONG DeleteJournalEntry(struct ExtFileLock *lock)
                 0, NULL, 0, 0, &ignored_length, &ignored_size);
         else
             err = UpdateDataAllocation(volume, data, attribute, AROS_LE2LONG(data->length), entry->size,
-                0, TRUE, FALSE, NULL, 0, 0, &bitmap, &ignored_length, &ignored_size);
+                0, TRUE, FALSE, NULL, 0, 0, &bitmap, &ignored_length, &ignored_size, &ignored_valid);
         if (err)
             goto done;
         memcpy(record, entry->buf, bytes);
