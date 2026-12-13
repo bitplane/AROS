@@ -1321,7 +1321,7 @@ static int FlushMountReplay(void *context)
     return reads->io->flush(reads->io->volume.context);
 }
 
-struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
+struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io, unsigned block_limit,
                                                   enum NTFSMountReplayStatus *status)
 {
     /* Bound reads and peak scratch memory separately from the overlay.
@@ -1346,7 +1346,7 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io,
     /* The handler separately verifies an explicitly writable mount when
      * no native replay is available or applicable. */
     *status = NTFS_MOUNT_REPLAY_NONE;
-    replay = PrepareLogRecovery(&bounded, 1024, &limits, NULL, status, 0);
+    replay = PrepareLogRecovery(&bounded, block_limit, &limits, NULL, status, 0);
     if (reads.limited) {
         NTFSFreeLogRecovery(replay);
         *status = NTFS_MOUNT_REPLAY_SKIPPED;

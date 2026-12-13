@@ -1159,6 +1159,21 @@ LONG DeleteNativeFileRecord(struct NTFSMFTEntry *mft, unsigned instance, unsigne
     return NativeWriteError(&write);
 }
 
+/* Mount replay holds every changed block in memory with a copy of each
+ * home sector to publish, about 10 KiB for a 4 KiB index block. Let it
+ * use up to an eighth of the free memory, but never fewer blocks than
+ * the fixed floor. A log needing more is left to the read-only overlay
+ * or to offline recovery. */
+static unsigned MountReplayBlocks(void)
+{
+    const IPTR block_bytes = 10 * 1024;
+    IPTR blocks = AvailMem(MEMF_ANY) / 8 / block_bytes;
+
+    if (blocks < NTFS_MOUNT_REPLAY_BLOCKS)
+        return NTFS_MOUNT_REPLAY_BLOCKS;
+    return blocks > 65536 ? 65536 : blocks;
+}
+
 LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULONG initial_change)
 {
     enum NTFSMountReplayStatus status;
@@ -1198,7 +1213,7 @@ LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULON
     }
 
     /* Recovery writes only home updates that can be safely repeated. */
-    volume->native_replay = NTFSPrepareMountLogRecovery(replay_io, &status);
+    volume->native_replay = NTFSPrepareMountLogRecovery(replay_io, MountReplayBlocks(), &status);
     if (!SameWriteMedia(volume))
         return ERROR_DEVICE_NOT_MOUNTED;
     if (status != NTFS_MOUNT_REPLAY_NONE)
