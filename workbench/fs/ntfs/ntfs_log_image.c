@@ -6981,15 +6981,13 @@ int NTFSLogImagePlanSparseGrowth(const struct NTFSLogImage *image, struct NTFSNa
     if (unit && unit != 4)
         return 0;
     clusters = NTFSGet64(attr + 40) / cluster;
-    total = (size + cluster - 1) / cluster;
-    total = (total + (1u << unit) - 1) & ~((uint64_t)(1u << unit) - 1);
-    if (total > image->geometry.clusters || clusters % (1u << unit))
+    /* ntfs-3g allocates by cluster even with compression unit 4. */
+    total = SparseClusters(size, clusters, unit, cluster);
+    if (total > image->geometry.clusters)
         return 0;
     map = malloc(sizeof(*map));
     if (!map)
         return 0;
-    if (total < clusters)
-        total = clusters;
     allocated = NTFSGet64(attr + 64);
     offset = attr - record;
     memcpy(file, record, FILE_RECORD_BYTES);
