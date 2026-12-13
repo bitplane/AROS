@@ -364,6 +364,13 @@ enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *, st
                                                 uint64_t, uint64_t, unsigned, const uint8_t *,
                                                 struct NTFSNativeAllocation *, struct NTFSNativeAllocation *,
                                                 struct NTFSNativeBitmaps *, struct NTFSNativeResizeIndexes *);
+enum NTFSNativeResize NTFSCommitNativeSparseShrink(const struct NTFSNativeIO *, uint64_t, uint16_t, uint64_t,
+                                                   uint8_t *, int64_t *);
+int NTFSLogImageSparseShrinkEdit(const uint8_t *, const uint8_t *);
+enum NTFSNativeResize NTFSLogImagePlanSparseShrink(const struct NTFSLogImage *, struct NTFSNativeFileEdit *,
+                                                  uint64_t, uint64_t, const uint8_t *,
+                                                  struct NTFSNativeAllocation *, struct NTFSNativeBitmaps *,
+                                                  struct NTFSNativeResizeIndexes *);
 int NTFSLogImageAllocationEdit(const struct NTFSLogImage *, const uint8_t *, const uint8_t *);
 int NTFSLogImageDateEdit(const uint8_t *, const uint8_t *, uint64_t *);
 int NTFSLogImagePlanDate(const struct NTFSLogImage *, struct NTFSNativeFileEdit *, uint64_t,

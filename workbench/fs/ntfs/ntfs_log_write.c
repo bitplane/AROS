@@ -2262,6 +2262,50 @@ done:
     return result;
 }
 
+/* Truncate a sparse stream, releasing the clusters past its new
+ * allocation with the FILE record. */
+enum NTFSNativeResize NTFSCommitNativeSparseShrink(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+                                                   uint64_t size, uint8_t *committed, int64_t *cluster_delta)
+{
+    struct NTFSLogImage *image = NULL;
+    struct NativeResizeWork *work = NULL;
+    struct NTFSNativeAllocation freed = {0};
+    struct NTFSNativeBitmaps bitmaps = {0};
+    uint8_t *home = NULL;
+    unsigned files;
+    enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
+
+    if (cluster_delta)
+        *cluster_delta = 0;
+    if (!io->image.write || !io->image.flush || !sequence ||
+        !(image = NTFSOpenNativeLogImage(io)) || !NTFSLogImageCanRecover(image))
+        goto done;
+    work = calloc(1, sizeof(*work));
+    freed.extended_runs = malloc(NTFS_NATIVE_FILE_RUNS * sizeof(*freed.extended_runs));
+    if (!work || !freed.extended_runs ||
+        !(files = NTFSLogImageLoadResizeIndexes(image, &work->edit, id, sequence, &work->indexes)) ||
+        NTFSLogImagePlanSparseShrink(image, &work->edit, id, size, NULL, &freed, &bitmaps, &work->indexes) !=
+        NTFS_NATIVE_RESIZE_COMPLETE)
+        goto done;
+    home = malloc(files * NTFS_NATIVE_FILE_BYTES);
+    if (!home || !CommitRecordBatch(io, image, work->indexes.changes, files, home, &bitmaps, NULL,
+                                    work->indexes.leaves, work->indexes.leaf_count))
+        goto done;
+    memcpy(committed, home, NTFS_NATIVE_FILE_BYTES);
+    if (cluster_delta)
+        *cluster_delta = -(int64_t)freed.clusters;
+    result = NTFS_NATIVE_RESIZE_COMPLETE;
+done:
+    free(freed.extended_runs);
+    free(bitmaps.extra);
+    if (work)
+        FreeResizeIndexes(&work->indexes);
+    free(home);
+    free(work);
+    NTFSCloseLogImage(image);
+    return result;
+}
+
 enum NTFSNativeResize NTFSCommitNativeSparseFill(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
                                                  uint64_t offset, const uint8_t *data, unsigned bytes,
                                                  uint8_t *committed, int64_t *cluster_delta)
@@ -3371,6 +3415,18 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
 
         if (NTFSLogImagePlanSparseFill(image, edit, id, 0, 0, work->scratch, &plan, NULL, &work->bitmaps,
                                        indexes) != NTFS_NATIVE_RESIZE_COMPLETE)
+            goto done;
+    } else if (!indexes->data_extent_count && !indexes->name_extent &&
+               NTFSLogImageSparseShrinkEdit(edit->before[0], work->scratch)) {
+        struct NTFSNativeAllocation freed = {0};
+        enum NTFSNativeResize planned;
+
+        freed.extended_runs = malloc(NTFS_NATIVE_FILE_RUNS * sizeof(*freed.extended_runs));
+        planned = freed.extended_runs ?
+            NTFSLogImagePlanSparseShrink(image, edit, id, 0, work->scratch, &freed, &work->bitmaps, indexes) :
+            NTFS_NATIVE_RESIZE_UNSUPPORTED;
+        free(freed.extended_runs);
+        if (planned != NTFS_NATIVE_RESIZE_COMPLETE)
             goto done;
     } else if (indexes->data_extent_count || NTFSLogImageAllocationEdit(image, edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan;

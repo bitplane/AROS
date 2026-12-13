@@ -786,16 +786,22 @@ static LONG UpdateNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
         return ERROR_DEVICE_NOT_MOUNTED;
     size = offset + bytes;
     resize = resize || size > mft->size;
-    if (resize && !data && size > mft->size && NTFSLogImageCanFillSparse(mft->buf)) {
-        ok = NTFSCommitNativeSparseGrowth(&io, mft->mftrec_no, mft->indexed_sequence, size, committed) ==
-            NTFS_NATIVE_RESIZE_COMPLETE;
-    } else if (data && NTFSLogImageCanFillSparse(mft->buf)) {
-        /* A write fills the holes it covers, clears allocated clusters
-         * above the valid length up to it, and moves the end, all in one
-         * transaction. */
-        enum NTFSNativeResize result = NTFSCommitNativeSparseFill(&io, mft->mftrec_no, mft->indexed_sequence,
-                                                                   offset, data, bytes, committed, &cluster_delta);
+    if (NTFSLogImageCanFillSparse(mft->buf)) {
+        enum NTFSNativeResize result;
 
+        /* A sparse stream keeps its holes. A new size moves the end, and
+         * a write fills the holes it covers and the gap up to it in one
+         * transaction. */
+        if (!data && size == mft->size)
+            return 0;
+        if (!data && size > mft->size)
+            result = NTFSCommitNativeSparseGrowth(&io, mft->mftrec_no, mft->indexed_sequence, size, committed);
+        else if (!data)
+            result = NTFSCommitNativeSparseShrink(&io, mft->mftrec_no, mft->indexed_sequence, size, committed,
+                                                  &cluster_delta);
+        else
+            result = NTFSCommitNativeSparseFill(&io, mft->mftrec_no, mft->indexed_sequence,
+                                                offset, data, bytes, committed, &cluster_delta);
         if (result == NTFS_NATIVE_RESIZE_NO_SPACE)
             return ERROR_DISK_FULL;
         ok = result == NTFS_NATIVE_RESIZE_COMPLETE;

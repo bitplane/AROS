@@ -7009,6 +7009,101 @@ int NTFSLogImagePlanSparseGrowth(const struct NTFSLogImage *image, struct NTFSNa
     return ok;
 }
 
+/* Only the size shrinks, and the valid length with it if it was larger. */
+int NTFSLogImageSparseShrinkEdit(const uint8_t *before, const uint8_t *after)
+{
+    unsigned bytes;
+    struct DataList old_source = {0}, new_source = {0};
+    const uint8_t *old = FindSparseResizeData(before, &bytes, &old_source);
+    const uint8_t *next = FindSparseResizeData(after, &bytes, &new_source);
+    uint64_t size = next ? NTFSGet64(next + 48) : 0, valid = old ? NTFSGet64(old + 56) : 0;
+
+    return old && next && !old_source.attr && !new_source.attr && size < NTFSGet64(old + 48) &&
+        NTFSGet64(next + 56) == (valid < size ? valid : size) &&
+        NTFSGet64(next + 40) <= NTFSGet64(old + 40) && NTFSGet64(next + 64) <= NTFSGet64(old + 64);
+}
+
+/* Truncate a sparse stream. Windows keeps the allocation rounded up to the
+ * compression unit, and a stream of size zero nonresident without runs.
+ * Clusters past the new allocation are released; bytes past the new size
+ * in the clusters that stay need no zeroing, as the valid length ends
+ * there at most. */
+enum NTFSNativeResize NTFSLogImagePlanSparseShrink(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                                  uint64_t id, uint64_t size, const uint8_t *replayed,
+                                                  struct NTFSNativeAllocation *freed, struct NTFSNativeBitmaps *changes,
+                                                  struct NTFSNativeResizeIndexes *indexes)
+{
+    const unsigned cluster = image->geometry.cluster_bytes;
+    const uint8_t *record = edit->before[0], *attr;
+    uint8_t *file = edit->after[0];
+    struct NativeSizeNames names = {0};
+    struct DataList source = {0};
+    struct DataStream *maps, *before, *kept, *bitmap;
+    uint64_t clusters, keep, allocated, valid, bitmap_ref, vcn = 0;
+    unsigned attr_at, bytes, unit, i;
+    enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
+
+    attr = FindSparseResizeData(record, &bytes, &source);
+    if (!attr || source.attr || indexes->name_extent || indexes->data_extent_count ||
+        (replayed && !NTFSLogImageSparseShrinkEdit(record, replayed)) ||
+        !ReadNativeSizeNames(image, record, &names, NULL, 0) ||
+        !NativeFileRecord(image, record, id, NULL, names.count) ||
+        !PrepareResizeDirectories(image, &names, id, indexes, 1))
+        return result;
+    if (replayed) {
+        struct DataList saved = {0};
+        unsigned next_bytes;
+
+        size = NTFSGet64(FindSparseResizeData(replayed, &next_bytes, &saved) + 48);
+    }
+    unit = NTFSGet16(attr + 34);
+    if ((unit && unit != 4) || size >= NTFSGet64(attr + 48))
+        return result;
+    clusters = NTFSGet64(attr + 40) / cluster;
+    keep = SparseClusters(size, 0, unit, cluster);
+    if (keep > clusters)
+        keep = clusters;
+    maps = calloc(3, sizeof(*maps));
+    if (!maps)
+        return result;
+    before = maps;
+    kept = maps + 1;
+    bitmap = maps + 2;
+    if (!DecodeSparseData(attr, bytes, image, before) || !LoadVolumeBitmap(image, bitmap, &bitmap_ref) ||
+        !CheckMappedStream(image, bitmap, before))
+        goto done;
+    for (i = 0; i < before->count; ++i) {
+        const struct DataRun *run = &before->runs[i];
+        uint64_t stay = vcn < keep ? (keep - vcn < run->clusters ? keep - vcn : run->clusters) : 0;
+
+        if (!AppendDataRun(kept, run->lcn, stay) ||
+            (run->lcn && stay < run->clusters &&
+             !AppendAllocationRun(freed, run->lcn + stay, run->clusters - stay, cluster * 8)))
+            goto done;
+        vcn += run->clusters;
+    }
+    if (freed->clusters && !ChangeAllocationTail(image, bitmap, bitmap_ref, freed, 0, 0, changes))
+        goto done;
+    allocated = NTFSGet64(attr + 64) - freed->clusters * cluster;
+    valid = NTFSGet64(attr + 56) < size ? NTFSGet64(attr + 56) : size;
+    attr_at = attr - record;
+    memcpy(file, record, FILE_RECORD_BYTES);
+    if (!StoreSparseFill(file, attr_at, bytes, kept, allocated) ||
+        !DescribeLogFileRecord(image, &indexes->changes[0], record, id) ||
+        !UpdateNativeNameSizes(edit, indexes, &names, id | (uint64_t)NTFSGet16(record + 16) << 48,
+                               attr_at, allocated, size))
+        goto done;
+    NTFSPut64(file + attr_at + 24, keep - 1);
+    NTFSPut64(file + attr_at + 40, keep * cluster);
+    NTFSPut64(file + attr_at + 48, size);
+    NTFSPut64(file + attr_at + 56, valid);
+    indexes->changes[0].after_record = file;
+    result = NTFS_NATIVE_RESIZE_COMPLETE;
+done:
+    free(maps);
+    return result;
+}
+
 struct NativeCompressedStream {
     const uint8_t *attribute;
     unsigned bytes;
