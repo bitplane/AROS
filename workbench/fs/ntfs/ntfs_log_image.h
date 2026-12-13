@@ -60,6 +60,7 @@ int NTFSLogImageOverwriteRanges(const struct NTFSLogImage *, uint64_t reference,
                                uint64_t offset, uint32_t bytes, int (*write)(void *, uint64_t, uint32_t), void *);
 int NTFSLogImageRange(const struct NTFSLogImage *, uint64_t, unsigned);
 int NTFSLogImageSameStream(const struct NTFSLogImage *, const struct NTFSLogImage *);
+int NTFSAROSJournalIdle(const struct NTFSLogSource *, uint64_t volume_sectors);
 int NTFSLogImageCanRecover(const struct NTFSLogImage *);
 int NTFSLogImageApplyTailRepair(const struct NTFSLogImage *, const struct NTFSLogTailRepair *);
 int NTFSLogImageDiscardTail(struct NTFSLogImage *, struct NTFSLogWalk *);

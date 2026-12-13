@@ -11,6 +11,7 @@
 #include "ntfs_log_patch.h"
 #include "ntfs_log_walk.h"
 #include "ntfs_record.h"
+#include "ntfs_journal_disk.h"
 
 #include "ntfs_log_write.h"
 
@@ -1544,6 +1545,57 @@ static int CheckRecoveredRecords(const struct NTFSLogImage *image, uint8_t *buff
     return version && (!scan || scan->index_continuations == scan->listed_continuations);
 }
 
+/* An AROS-formatted partition keeps its journal after the volume. It
+ * publishes a transaction with a nonzero token and clears the token
+ * once every home is durable. Windows log replay stays within the
+ * volume and runs only while that journal has nothing to publish. */
+int NTFSAROSJournalIdle(const struct NTFSLogSource *partition, uint64_t volume_sectors)
+{
+    static const struct {
+        unsigned units, tail;
+        const char *magic;
+    } layouts[] = {
+        { NTFS_JOURNAL_UNITS, NTFS_JOURNAL_TAIL_UNITS, NTFS_JOURNAL_OWNER },
+        { NTFS_JOURNAL_V4_UNITS, NTFS_JOURNAL_V4_UNITS, NTFS_JOURNAL_V4_OWNER },
+        { NTFS_JOURNAL_V3_UNITS, NTFS_JOURNAL_V3_UNITS, NTFS_JOURNAL_V3_OWNER }
+    };
+    const unsigned unit_bytes = NTFS_JOURNAL_SECTORS * BOOT_SECTOR_BYTES;
+    uint64_t sectors = partition->size / BOOT_SECTOR_BYTES;
+    uint8_t *unit;
+    unsigned i, at;
+    int idle = 1;
+
+    if (sectors <= volume_sectors || partition->size % BOOT_SECTOR_BYTES)
+        return 0;
+    if (sectors == volume_sectors + 1)
+        return 1;
+    if (!(unit = malloc(unit_bytes)))
+        return 0;
+    for (i = 0; idle && i < sizeof(layouts) / sizeof(layouts[0]); ++i) {
+        uint64_t tail = (uint64_t)layouts[i].tail * NTFS_JOURNAL_SECTORS;
+        uint64_t owner = (sectors - tail) * BOOT_SECTOR_BYTES;
+
+        if (sectors <= tail || sectors - tail <= volume_sectors)
+            continue;
+        if (!ReadAt(partition, owner, unit, unit_bytes)) {
+            idle = 0;
+            break;
+        }
+        if (memcmp(unit, layouts[i].magic, 8))
+            continue;
+        /* Even a journal owned by another volume blocks a mount while its token is set. */
+        if (!ReadAt(partition, owner + (uint64_t)(layouts[i].units - 1) * unit_bytes, unit, unit_bytes)) {
+            idle = 0;
+            break;
+        }
+        for (at = 0; at < unit_bytes; ++at)
+            if (unit[at])
+                idle = 0;
+    }
+    free(unit);
+    return idle;
+}
+
 int NTFSLogImageCanRecover(const struct NTFSLogImage *image)
 {
     uint64_t sectors;
@@ -1553,8 +1605,8 @@ int NTFSLogImageCanRecover(const struct NTFSLogImage *image)
         image->geometry.index_bytes != 4096 || !ReadAt(&image->io.volume, 0, boot, sizeof(boot)))
         return 0;
     sectors = NTFSGet64(boot + 40);
-    /* A native volume image ends with its backup boot sector and has no
-     * AROS journal tail. Recovery never clears the AROS journal. */
+    /* A native volume image ends with its backup boot sector. Callers
+     * bound a partition with an idle AROS journal tail to the volume. */
     return image->io.volume.size / BOOT_SECTOR_BYTES == sectors + 1 &&
         !(image->io.volume.size % BOOT_SECTOR_BYTES) && ReadAt(&image->io.volume, sectors * BOOT_SECTOR_BYTES, backup, sizeof(backup)) &&
         !memcmp(boot, backup, sizeof(boot));

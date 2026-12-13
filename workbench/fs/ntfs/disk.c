@@ -1179,12 +1179,16 @@ LONG MountNativeLogRecovery(struct FSData *volume, UQUAD partition_sectors, ULON
     enum NTFSMountReplayStatus status;
     struct NativeWrite write;
     struct NTFSNativeIO writable;
-    struct NTFSImageIO io = { .volume = {
+    const struct NTFSLogSource partition = {
         volume, partition_sectors << SECTORSIZE_SHIFT, ReadNativeVolume
+    };
+    struct NTFSImageIO io = { .volume = {
+        volume, (volume->total_sectors + 1) << SECTORSIZE_SHIFT, ReadNativeVolume
     } };
     const struct NTFSImageIO *replay_io = &io;
 
-    if (partition_sectors != volume->total_sectors + 1)
+    /* Replay never reaches an AROS journal after the backup boot sector. */
+    if (!NTFSAROSJournalIdle(&partition, volume->total_sectors))
         return 0;
     if (volume->native_logging && volume->media_change != initial_change)
         volume->overwrite = FALSE;
