@@ -47,6 +47,7 @@ struct Block {
     int undone; /* undo changed a NEW_IMAGE block */
     int undo_applied;
     int unrepeatable_undo;
+    int publishing; /* an interrupted recovery left the home part way to its logged image */
     unsigned raw_ops; /* RAW block: 1 bitmap edits, 2 stream data overwrites */
     int reparse_index_image;
     enum NTFSLogPatchShape replay_shape;
@@ -917,6 +918,46 @@ void NTFSOverlayLogRecovery(const struct NTFSLogReplay *replay, uint64_t at, voi
     }
 }
 
+/* Before its new first sector lands, a home being published from its
+ * logged image mixes old and new sectors. Checks of the state before
+ * this recovery read the image there, as the interrupted run did. */
+static int ReadPublished(void *context, uint64_t at, void *data, uint32_t bytes)
+{
+    const struct RecoveryView *view = context;
+    const struct NTFSLogReplay *replay = view->replay;
+    uint64_t end = at + bytes;
+    unsigned i;
+
+    if (!view->source->read(view->source->context, at, data, bytes))
+        return 0;
+    for (i = 0; i < replay->blocks_count; ++i) {
+        const struct Block *block = replay->blocks[i];
+        uint64_t first = at > block->at ? at : block->at, stop = block->at + block->bytes;
+
+        if (block->publishing && block->at < end && stop > at)
+            memcpy((uint8_t *)data + first - at, block->data + first - block->at, (stop < end ? stop : end) - first);
+    }
+    return 1;
+}
+
+static int MarkPublishing(const struct NTFSLogSource *source, struct NTFSLogReplay *replay)
+{
+    uint8_t sector[NTFS_LOG_SECTOR_BYTES];
+    unsigned i;
+    int any = 0;
+
+    for (i = 0; i < replay->blocks_count; ++i) {
+        struct Block *block = replay->blocks[i];
+
+        if (block->changed && block->kind != RAW && block->bytes >= sizeof(sector) &&
+            block->image_sectors == (1u << block->bytes / NTFS_LOG_SECTOR_BYTES) - 1 &&
+            source->read(source->context, block->at, sector, sizeof(sector)) &&
+            NTFSGet64(sector + 8) == block->image_lsn - 1)
+            any = block->publishing = 1;
+    }
+    return any;
+}
+
 static int ReadOverlay(void *context, uint64_t at, void *data, uint32_t bytes)
 {
     const struct RecoveryView *view = context;
@@ -1244,7 +1285,8 @@ static int StageImageHome(const struct NTFSLogImage *image, const struct NTFSLog
     return 1;
 }
 
-static int PrepareRecoveryHomes(const struct NTFSLogImage *image, struct NTFSLogReplay *replay,
+static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct NTFSLogImage *view,
+                                 struct NTFSLogReplay *replay,
                                  const struct NTFSImageIO *overlay, struct NTFSLogImage **updated,
                                  struct NTFSLogNameCollation **collation, struct NTFSLogNameCollation **routed_names,
                                  struct NTFSLogHomeSector **homes, unsigned *count, struct StagedImages *staged)
@@ -1275,7 +1317,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, struct NTFSLog
             continue;
         if (block->bytes > sizeof(disk) ||
             !NTFSLogImageRead(image, block->at, disk, block->bytes) ||
-            (leaf_edit && !CheckIndexHome(image, block, overlay, updated, routed_names)))
+            (leaf_edit && !CheckIndexHome(view, block, overlay, updated, routed_names)))
             return 0;
         if (new_image) {
             if (!block->undone && !memcmp(disk, block->data, block->bytes))
@@ -1286,7 +1328,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, struct NTFSLog
             if (!memcmp(disk, block->data, block->bytes))
                 continue;
             if (!file_image ||
-                !NTFSLogImageTarget(image, block->target.file, block->target.attribute,
+                !NTFSLogImageTarget(view, block->target.file, block->target.attribute,
                                     block->vbo, block->at, block->bytes))
                 return 0;
         } else if (block->kind != RAW) {
@@ -1307,7 +1349,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, struct NTFSLog
             }
             if (structural && !block->structure->file_name) {
                 if (!*collation)
-                    *collation = NTFSLogImageOpenCollation(image);
+                    *collation = NTFSLogImageOpenCollation(view);
                 if (!*collation || !IndexEditOrder(block, disk, *collation))
                     return 0;
             }
@@ -1330,12 +1372,12 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, struct NTFSLog
             return 0;
         if (!block->replay_shape && !first_sector)
             goto stage;
-        if (block->kind == INDEX_RECORD && !leaf_edit && !CheckIndexHome(image, block, overlay, updated, routed_names) &&
-            !((first_sector || new_image) && ViewIndexHome(image, block, overlay, updated)))
+        if (block->kind == INDEX_RECORD && !leaf_edit && !CheckIndexHome(view, block, overlay, updated, routed_names) &&
+            !((first_sector || new_image) && ViewIndexHome(view, block, overlay, updated)))
             return 0;
         if (block->kind == RAW) {
             if (block->raw_ops == 2 ? !StreamChangeFits(block, overlay, updated) :
-                !BitmapChangesFit(image, block, disk, overlay, updated))
+                !BitmapChangesFit(view, block, disk, overlay, updated))
                 return 0;
         } else if (!index_image && !file_image && !new_image) {
             /* Keeping the original LSN preserves the redo decisions.
@@ -1368,8 +1410,8 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, struct NTFSLog
 stage:
         /* The index must hold the block in both views, as for an edit
          * that a single sector publishes. */
-        if (block->kind == INDEX_RECORD && !leaf_edit && !CheckIndexHome(image, block, overlay, updated, routed_names) &&
-            !ViewIndexHome(image, block, overlay, updated))
+        if (block->kind == INDEX_RECORD && !leaf_edit && !CheckIndexHome(view, block, overlay, updated, routed_names) &&
+            !ViewIndexHome(view, block, overlay, updated))
             return 0;
         if (!StageImageHome(image, replay, block, staged))
             return 0;
@@ -1574,15 +1616,20 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io, 
     if (replay && replay->newest_bytes && replay->try_in_place) {
         struct RecoveryView view = { &bounded.volume, replay };
         const struct NTFSImageIO overlay = { .volume = { &view, bounded.volume.size, ReadOverlay } };
-        struct NTFSLogImage *image = NTFSOpenLogImage(&bounded), *updated = NULL;
+        struct RecoveryView published = { &bounded.volume, replay };
+        const struct NTFSImageIO before = { .volume = { &published, bounded.volume.size, ReadPublished } };
+        struct NTFSLogImage *image = NTFSOpenLogImage(&bounded), *updated = NULL, *original = NULL;
         struct NTFSLogHomeSector *homes = NULL;
         struct NTFSLogNameCollation *collation = NULL, *routed_names = NULL;
         struct StagedImages staged = {0};
         unsigned count = 0;
-        int closed = 0;
+        int closed = 0, publishing = image && MarkPublishing(&bounded.volume, replay);
 
-        if (image && PrepareRecoveryHomes(image, replay, &overlay, &updated, &collation, &routed_names, &homes, &count,
-                                          &staged)) {
+        if (publishing)
+            original = NTFSOpenLogImage(&before);
+        if (image && (original || !publishing) &&
+            PrepareRecoveryHomes(image, original ? original : image, replay, &overlay, &updated, &collation,
+                                 &routed_names, &homes, &count, &staged)) {
             const struct NTFSLogAppend *append = replay->append;
 
             if (append && !NTFSFinishLogAppend(replay->append))
@@ -1606,6 +1653,7 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io, 
         free(collation);
         free(routed_names);
         NTFSCloseLogImage(updated);
+        NTFSCloseLogImage(original);
         NTFSCloseLogImage(image);
         if (closed > 0) {
             NTFSFreeLogRecovery(replay);
