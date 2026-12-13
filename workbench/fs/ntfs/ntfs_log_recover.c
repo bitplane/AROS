@@ -43,6 +43,7 @@ struct Block {
     int valid;
     int changed;
     int restored_create; /* data holds the protected inactive slot, or zeroes */
+    int released_blank; /* a deallocation found no FILE record here */
     int reparse_index_image;
     enum NTFSLogPatchShape replay_shape;
     unsigned highest_attribute_offset;
@@ -642,6 +643,15 @@ static int Apply(void *context, const struct NTFSLogTarget *target,
         if (page_lsn > replay->newest)
             goto fail;
         skipped = !undo && page_lsn >= record->lsn;
+    } else if (kind == FILE_RECORD && patch.operation == NTFS_LOG_DEALLOCATE_FILE) {
+        /* Windows reserves a slot in new $MFT space before writing it
+         * and releases it the same way if the create is rolled back.
+         * Its redo then edits the raw page and leaves no FILE record.
+         * The slot ends up free either way, so leave the home as it is.
+         * Verification requires its bitmap bit to be clear. */
+        block->released_blank = 1;
+        ++replay->applied[undo];
+        return 1;
     }
     if ((block->replay_shape == NTFS_LOG_PATCH_INDEX_IMAGE ||
          block->replay_shape == NTFS_LOG_PATCH_FILE_IMAGE) && block->observed_lsn != record->lsn)
@@ -761,6 +771,9 @@ static int VerifyTargets(struct NTFSLogReplay *replay, const struct NTFSLogImage
     for (i = 0; i < replay->blocks_count; ++i) {
         struct Block *block = replay->blocks[i];
 
+        if (block->released_blank && !block->valid &&
+            !NTFSLogImageRecordBitmapClear(updated, block->vbo / RECOVERY_FILE_BYTES, block->at))
+            return 0;
         if (!block->changed)
             continue;
         if (block->restored_create) {
