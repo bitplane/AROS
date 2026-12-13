@@ -5129,7 +5129,17 @@ static int DecodeSparseData(const uint8_t *data, unsigned bytes, const struct NT
     if (bytes < 72)
         return 0;
     stream->size = NTFSGet64(data + 48);
-    if (NTFSGet64(data + 16) || !stream->size || NTFSGet64(data + 56) > stream->size ||
+    if (!stream->size) {
+        unsigned pairs = NTFSGet16(data + 32);
+
+        /* Windows keeps a sparse stream truncated to zero nonresident,
+         * without clusters or runs. */
+        stream->count = 0;
+        return !NTFSGet64(data + 16) && NTFSGet64(data + 24) == UINT64_MAX && !NTFSGet64(data + 40) &&
+            !NTFSGet64(data + 56) && !NTFSGet64(data + 64) && NTFSGet16(data + 12) == ATTRIBUTE_SPARSE_DATA &&
+            pairs >= 72 && pairs < bytes && !data[pairs];
+    }
+    if (NTFSGet64(data + 16) || NTFSGet64(data + 56) > stream->size ||
         !DecodeRunsWithFlags(data, bytes, image, stream, ATTRIBUTE_SPARSE_DATA, 1) ||
         NTFSGet64(data + 40) != (NTFSGet64(data + 24) + 1) * image->geometry.cluster_bytes ||
         stream->size > NTFSGet64(data + 40))
@@ -6537,8 +6547,8 @@ int NTFSLogImageCanFillSparse(const uint8_t *record)
     return FindSparseResizeData(record, &bytes, &source) != NULL;
 }
 
-/* Only an allocation increase without a change to either logical
- * size has the shape of a hole fill. Replay also proves the run delta. */
+/* A sparse write fills holes, grows the stream or moves its valid
+ * length, and never shrinks anything. Pure growth is a separate edit. */
 int NTFSLogImageSparseFillEdit(const uint8_t *before, const uint8_t *after)
 {
     unsigned bytes;
@@ -6546,52 +6556,82 @@ int NTFSLogImageSparseFillEdit(const uint8_t *before, const uint8_t *after)
     const uint8_t *old = FindSparseResizeData(before, &bytes, &old_source);
     const uint8_t *next = FindSparseResizeData(after, &bytes, &new_source);
 
-    return old && next && !memcmp(old + 40, next + 40, 16) &&
+    return old && next && !old_source.attr == !new_source.attr &&
+        NTFSGet64(next + 40) >= NTFSGet64(old + 40) && NTFSGet64(next + 48) >= NTFSGet64(old + 48) &&
         NTFSGet64(next + 56) >= NTFSGet64(old + 56) && NTFSGet64(next + 56) <= NTFSGet64(next + 48) &&
-        NTFSGet64(next + 64) > NTFSGet64(old + 64);
+        NTFSGet64(next + 64) >= NTFSGet64(old + 64) &&
+        (NTFSGet64(next + 64) != NTFSGet64(old + 64) || NTFSGet64(next + 56) != NTFSGet64(old + 56));
 }
 
+static uint64_t HoleClusters(const struct DataStream *map, uint64_t first, uint64_t end)
+{
+    uint64_t at = 0, holes = 0;
+    unsigned i;
+
+    for (i = 0; i < map->count && at < end; ++i) {
+        uint64_t next = at + map->runs[i].clusters;
+        uint64_t lo = at > first ? at : first, hi = next < end ? next : end;
+
+        if (!map->runs[i].lcn && lo < hi)
+            holes += hi - lo;
+        at = next;
+    }
+    return holes;
+}
+
+/* Give the hole clusters in [first, end) the added clusters, in order. */
 static int FillSparseMap(const struct DataStream *before, struct DataStream *after,
-                         uint64_t first, const struct NTFSNativeAllocation *added)
+                         uint64_t first, uint64_t end, const struct NTFSNativeAllocation *added)
 {
     const struct NTFSNativeDataRun *runs = NTFSNativeRunList(added);
-    uint64_t at = 0, end = first + added->clusters;
-    unsigned i, j;
-    int inserted = 0;
+    uint64_t at = 0, used = 0;
+    unsigned i, j = 0;
 
+    after->count = 0;
+    after->size = before->size;
     for (i = 0; i < before->count; ++i) {
         const struct DataRun *run = &before->runs[i];
         uint64_t next = at + run->clusters;
+        uint64_t lo = at > first ? at : first, hi = next < end ? next : end, left;
 
-        if (next <= first || at >= end) {
+        if (run->lcn || lo >= hi) {
             if (!AppendDataRun(after, run->lcn, run->clusters))
                 return 0;
-        } else {
-            if (run->lcn || (at < first && !AppendDataRun(after, 0, first - at)))
-                return 0;
-            if (!inserted) {
-                for (j = 0; j < added->count; ++j)
-                    if (!AppendDataRun(after, runs[j].lcn, runs[j].clusters))
-                        return 0;
-                inserted = 1;
-            }
-            if (next > end && !AppendDataRun(after, 0, next - end))
-                return 0;
+            at = next;
+            continue;
         }
+        if (!AppendDataRun(after, 0, lo - at))
+            return 0;
+        for (left = hi - lo; left;) {
+            uint64_t take;
+
+            if (j == added->count)
+                return 0;
+            take = runs[j].clusters - used < left ? runs[j].clusters - used : left;
+            if (!AppendDataRun(after, runs[j].lcn + used, take))
+                return 0;
+            used += take;
+            left -= take;
+            if (used == runs[j].clusters) {
+                ++j;
+                used = 0;
+            }
+        }
+        if (!AppendDataRun(after, 0, next - hi))
+            return 0;
         at = next;
     }
-    return inserted && at >= end;
+    return j == added->count && at >= end;
 }
 
-/* A fill changes only one contiguous range of hole clusters. Compare
- * both maps at each run boundary so replay can recover the allocation. */
+/* A write only gives hole clusters below the new valid length clusters
+ * of their own. Compare both maps at each run boundary so replay can
+ * recover the allocation. */
 static int ReplaySparseFill(const struct NTFSLogImage *image, const struct DataStream *before,
-                            const struct DataStream *after, uint64_t initialized, struct NTFSNativeAllocation *added,
-                            uint64_t *end)
+                            const struct DataStream *after, uint64_t limit, struct NTFSNativeAllocation *added)
 {
     uint64_t a = 0, b = 0, vcn = 0;
     unsigned i = 0, j = 0;
-    int gap = 0;
 
     while (i < before->count && j < after->count) {
         const struct DataRun *old = &before->runs[i], *next = &after->runs[j];
@@ -6600,13 +6640,11 @@ static int ReplaySparseFill(const struct NTFSLogImage *image, const struct DataS
         if (remaining < count)
             count = remaining;
         if (!old->lcn && next->lcn) {
-            if (gap || vcn + count > initialized || !AppendAllocationRun(added, next->lcn + b, count, image->geometry.cluster_bytes * 8))
+            if (vcn + count > limit ||
+                !AppendAllocationRun(added, next->lcn + b, count, image->geometry.cluster_bytes * 8))
                 return 0;
-            *end = vcn + count;
-        } else {
-            if (!!old->lcn != !!next->lcn || (old->lcn && old->lcn + a != next->lcn + b))
-                return 0;
-            gap = added->count != 0;
+        } else if (!!old->lcn != !!next->lcn || (old->lcn && old->lcn + a != next->lcn + b)) {
+            return 0;
         }
         vcn += count;
         a += count;
@@ -6620,7 +6658,7 @@ static int ReplaySparseFill(const struct NTFSLogImage *image, const struct DataS
             b = 0;
         }
     }
-    return added->count && i == before->count && j == after->count;
+    return i == before->count && j == after->count;
 }
 
 static unsigned EncodeSparseFillRuns(uint8_t *out, unsigned capacity, const struct DataStream *map)
@@ -6713,30 +6751,46 @@ static int DecodeSparseFillExtent(const struct NTFSLogImage *image, const struct
         DecodeRunsWithFlags(attr, bytes, image, map, NTFSGet16(span->record + span->offset + 12), 1);
 }
 
-/* Advancing valid_size must not expose allocated but uninitialized
- * clusters. A gap made entirely of holes already reads as zero. */
-static int SparseGapIsHole(const struct DataStream *map, const struct NTFSNativeAllocation *listed,
-                            uint64_t start, uint64_t end)
+/* Clusters a sparse stream of the given size has, growing from clusters.
+ * Windows allocates a stream with compression unit 4 in whole units. */
+static uint64_t SparseClusters(uint64_t size, uint64_t clusters, unsigned unit, unsigned cluster)
 {
-    const struct NTFSNativeDataRun *runs = NTFSNativeRunList(listed);
-    const unsigned count = listed->count ? listed->count : map->count;
-    uint64_t vcn = 0;
+    uint64_t total = (size + cluster - 1) / cluster;
+
+    total = (total + (1u << unit) - 1) & ~((uint64_t)(1u << unit) - 1);
+    return total > clusters ? total : clusters;
+}
+
+/* Append the runs of map from vcn up to end, holes included. */
+static int AppendSparseRuns(struct NTFSNativeAllocation *plan, const struct NTFSNativeDataRun *runs, unsigned count,
+                            const struct DataStream *map, uint64_t end, unsigned window)
+{
+    uint64_t vcn = plan->clusters;
     unsigned i;
 
-    for (i = 0; i < count && vcn < end; ++i) {
-        uint64_t lcn = listed->count ? runs[i].lcn : map->runs[i].lcn;
-        uint64_t clusters = listed->count ? runs[i].clusters : map->runs[i].clusters;
+    for (i = 0; i < (runs ? count : map->count) && vcn < end; ++i) {
+        uint64_t lcn = runs ? runs[i].lcn : map->runs[i].lcn;
+        uint64_t clusters = runs ? runs[i].clusters : map->runs[i].clusters;
 
-        if (lcn && vcn + clusters > start)
+        if (clusters > end - vcn)
+            clusters = end - vcn;
+        if (!AppendAllocationRun(plan, lcn, clusters, window))
             return 0;
         vcn += clusters;
     }
-    return vcn >= end;
+    return 1;
 }
 
+/* Plan a write to a sparse stream. Holes under the write get clusters of
+ * their own, a write past the end grows the stream like a sparse
+ * extension, and the valid length moves to the end of the write. Clusters
+ * already allocated between the old valid length and the write hold no
+ * data; the writer zeroes them before the FILE record is logged. The map
+ * lists the stream after the write up to its end, holes included. */
 enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
                                                 uint64_t id, uint64_t offset, unsigned bytes, const uint8_t *replayed,
-                                                struct NTFSNativeAllocation *added, struct NTFSNativeBitmaps *changes,
+                                                struct NTFSNativeAllocation *added, struct NTFSNativeAllocation *map,
+                                                struct NTFSNativeBitmaps *changes,
                                                 struct NTFSNativeResizeIndexes *indexes)
 {
     const uint64_t cluster = image->geometry.cluster_bytes;
@@ -6749,14 +6803,17 @@ enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *imag
     struct NTFSNativeAllocation listed = {0};
     struct NTFSNativeResizeExtent *extent = NULL;
     struct DataStream *maps, *before, *after, *bitmap;
-    uint64_t bitmap_ref, allocated, initialized, valid;
-    unsigned attr_bytes, attr_at, next_file = 1 + (indexes->name_extent != NULL), files;
+    uint64_t bitmap_ref, allocated, initialized, valid, old_size, size, clusters, total, holes = 0;
+    unsigned attr_bytes, attr_at, unit, next_file = 1 + (indexes->name_extent != NULL), files;
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
     attr = FindSparseResizeData(record, &attr_bytes, &source);
     if (!attr || indexes->data_extent_count > 1 ||
         !ReadNativeSizeNames(image, record, &names, indexes, 0) ||
         !NativeFileRecord(image, record, id, NULL, names.count) || !PrepareResizeNameExtent(image, indexes))
+        return result;
+    unit = NTFSGet16(attr + 34);
+    if (unit && unit != 4)
         return result;
     maps = calloc(3, sizeof(*maps));
     if (!maps)
@@ -6777,53 +6834,65 @@ enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *imag
         goto done;
     }
     initialized = valid = NTFSGet64(attr + 56);
+    old_size = size = NTFSGet64(attr + 48);
+    clusters = NTFSGet64(attr + 40) / cluster;
     if (replayed) {
         struct DataList saved = {0};
         unsigned bytes_after;
         const uint8_t *next = FindSparseResizeData(replayed, &bytes_after, &saved);
         const uint8_t *saved_extent = indexes->data_extent_count ? indexes->data_extents[0]->after : replayed;
-        uint64_t initialized_clusters, filled_end = 0;
+        uint64_t limit;
 
-        if (!next || memcmp(next + 40, attr + 40, 16))
+        if (!next || !NTFSLogImageSparseFillEdit(record, replayed))
             goto done;
+        size = NTFSGet64(next + 48);
         valid = NTFSGet64(next + 56);
-        if (valid < initialized || valid > NTFSGet64(attr + 48))
+        total = NTFSGet64(next + 40) / cluster;
+        limit = (valid + cluster - 1) / cluster;
+        if ((source.attr && size != old_size) ||
+            total != (size > old_size ? SparseClusters(size, clusters, unit, cluster) : clusters) ||
+            !AppendDataRun(before, 0, total - clusters))
             goto done;
-        initialized_clusters = (valid + cluster - 1) / cluster;
-        if (initialized_clusters < span.first_vcn)
+        if (source.attr && span.reference != reference && !indexes->data_extent_count)
+            *after = *before;
+        else if (!(source.attr ? DecodeSparseFillExtent(image, &span, saved_extent, after) :
+                                 DecodeSparseData(next, bytes_after, image, after)))
             goto done;
-        if (!(source.attr ? DecodeSparseFillExtent(image, &span, saved_extent, after) :
-                              DecodeSparseData(next, bytes_after, image, after)) ||
-            !ReplaySparseFill(image, before, after, initialized_clusters - span.first_vcn, added, &filled_end) ||
-            (valid > initialized && filled_end != initialized_clusters - span.first_vcn))
+        if (!ReplaySparseFill(image, before, after, limit > span.first_vcn ? limit - span.first_vcn : 0, added))
             goto done;
+        holes = added->clusters;
     } else {
-        uint64_t first = offset / cluster, count = (offset % cluster + bytes + cluster - 1) / cluster;
+        uint64_t end = offset + bytes, first = offset / cluster, last = (end + cluster - 1) / cluster;
 
-        uint64_t size = NTFSGet64(attr + 48);
-
-        if (!bytes || offset > size || bytes > size - offset ||
-            (source.attr && count > span.end_vcn - first))
+        if (!bytes || end > image->geometry.clusters * cluster)
             goto done;
-        if (offset + bytes > valid)
-            valid = offset + bytes;
-        if (valid > initialized &&
-            !SparseGapIsHole(before, &listed, initialized / cluster, (valid + cluster - 1) / cluster))
+        if (end > old_size) {
+            if (source.attr)
+                goto done;
+            size = end;
+        }
+        total = size > old_size ? SparseClusters(size, clusters, unit, cluster) : clusters;
+        if (total > image->geometry.clusters || !AppendDataRun(before, 0, total - clusters) ||
+            (source.attr && (first < span.first_vcn || last > span.end_vcn)))
             goto done;
-        result = ResizeAllocation(image, bitmap, added, count, NULL, 0);
-        if (result != NTFS_NATIVE_RESIZE_COMPLETE)
+        holes = HoleClusters(before, first - span.first_vcn, last - span.first_vcn);
+        if (end > valid)
+            valid = end;
+        if (!holes && size == old_size && valid == initialized)
             goto done;
-        result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
-        if (!FillSparseMap(before, after, first - span.first_vcn, added))
+        if (holes) {
+            result = ResizeAllocation(image, bitmap, added, holes, NULL, 0);
+            if (result != NTFS_NATIVE_RESIZE_COMPLETE)
+                goto done;
+            result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
+        }
+        if (!FillSparseMap(before, after, first - span.first_vcn, last - span.first_vcn, added))
             goto done;
-        added->size = offset % cluster + bytes;
     }
-    if ((replayed && valid > initialized &&
-         !SparseGapIsHole(before, &listed, initialized / cluster, (valid + cluster - 1) / cluster)) ||
-        !CheckMappedStream(image, bitmap, after) || !AllocationsDisjoint(added, &listed) ||
-        !ChangeAllocationTail(image, bitmap, bitmap_ref, added, 0, 1, changes))
+    if (!CheckMappedStream(image, bitmap, after) || !AllocationsDisjoint(added, &listed) ||
+        (holes && !ChangeAllocationTail(image, bitmap, bitmap_ref, added, 0, 1, changes)))
         goto done;
-    allocated = NTFSGet64(attr + 64) + added->clusters * cluster;
+    allocated = NTFSGet64(attr + 64) + holes * cluster;
     attr_at = attr - record;
     memcpy(file, record, FILE_RECORD_BYTES);
 
@@ -6843,106 +6912,33 @@ enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *imag
         (!extent && !StoreSparseFill(file, attr_at, attr_bytes, after, allocated)) ||
         !DescribeLogFileRecord(image, &indexes->changes[0], record, id) ||
         !UpdateNativeNameSizes(edit, indexes, &names, reference,
-                               indexes->name_extent ? FILE_RECORD_BYTES : attr_at, allocated, NTFSGet64(attr + 48)))
+                               indexes->name_extent ? FILE_RECORD_BYTES : attr_at, allocated, size))
         goto done;
+    if (total != clusters) {
+        NTFSPut64(file + attr_at + 24, total - 1);
+        NTFSPut64(file + attr_at + 40, total * cluster);
+    }
+    NTFSPut64(file + attr_at + 48, size);
     NTFSPut64(file + attr_at + 56, valid);
+    if (map) {
+        const uint64_t end = (offset + bytes + cluster - 1) / cluster;
+        const unsigned window = cluster * 8;
+
+        map->count = 0;
+        map->clusters = 0;
+        if ((source.attr && !AppendSparseRuns(map, NTFSNativeRunList(&listed), listed.count, NULL,
+                                              span.first_vcn, window)) ||
+            !AppendSparseRuns(map, NULL, 0, after, end, window) || map->clusters != end)
+            goto done;
+        map->old_size = old_size;
+        map->size = size;
+        map->old_valid = initialized;
+        map->valid = valid;
+    }
     indexes->changes[0].after_record = file;
     result = NTFS_NATIVE_RESIZE_COMPLETE;
 done:
     free(listed.extended_runs);
-    free(maps);
-    return result;
-}
-
-/* Only valid_size grows, inside the stream and outside an attribute list. */
-int NTFSLogImageSparseValidEdit(const uint8_t *before, const uint8_t *after)
-{
-    unsigned bytes, next_bytes;
-    struct DataList old_source = {0}, new_source = {0};
-    const uint8_t *old = FindSparseResizeData(before, &bytes, &old_source);
-    const uint8_t *next = FindSparseResizeData(after, &next_bytes, &new_source);
-
-    return old && next && !old_source.attr && !new_source.attr && bytes == next_bytes &&
-        !memcmp(old, next, 56) && !memcmp(old + 64, next + 64, bytes - 64) &&
-        NTFSGet64(next + 56) > NTFSGet64(old + 56) && NTFSGet64(next + 56) <= NTFSGet64(next + 48);
-}
-
-/* Advance the valid length of a sparse stream that has allocated clusters
- * above it. Those clusters hold no data yet: the writer zeroes them, or
- * stores the bytes of a write that ends at the new valid length there,
- * before the FILE record is logged. The plan lists the mapping up to the
- * new valid length, holes included. */
-enum NTFSNativeResize NTFSLogImagePlanSparseValid(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
-                                                 uint64_t id, uint64_t valid, uint64_t offset, unsigned bytes,
-                                                 const uint8_t *replayed, struct NTFSNativeAllocation *plan,
-                                                 struct NTFSNativeResizeIndexes *indexes)
-{
-    const uint64_t cluster = image->geometry.cluster_bytes;
-    const uint8_t *record = edit->before[0], *attr;
-    uint8_t *file = edit->after[0];
-    struct NativeSizeNames names = {0};
-    struct DataList source = {0};
-    struct DataStream *maps, *before, *bitmap;
-    uint64_t bitmap_ref, initialized, size, vcn = 0, end;
-    unsigned attr_bytes, i;
-    enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
-
-    attr = FindSparseResizeData(record, &attr_bytes, &source);
-    if (!attr || source.attr || indexes->name_extent || indexes->data_extent_count ||
-        !ReadNativeSizeNames(image, record, &names, NULL, 0) ||
-        !NativeFileRecord(image, record, id, NULL, names.count) ||
-        !PrepareResizeDirectories(image, &names, id, indexes, 1))
-        return result;
-    if (replayed) {
-        struct DataList saved = {0};
-        unsigned next_bytes;
-
-        if (!NTFSLogImageSparseValidEdit(record, replayed))
-            return result;
-        valid = NTFSGet64(FindSparseResizeData(replayed, &next_bytes, &saved) + 56);
-    }
-    initialized = NTFSGet64(attr + 56);
-    size = NTFSGet64(attr + 48);
-    if (valid <= initialized || valid > size || (bytes && (offset + bytes != valid || offset > valid)))
-        return result;
-    maps = calloc(2, sizeof(*maps));
-    if (!maps)
-        return result;
-    before = maps;
-    bitmap = maps + 1;
-    if (!DecodeSparseData(attr, attr_bytes, image, before) || !LoadVolumeBitmap(image, bitmap, &bitmap_ref) ||
-        !CheckMappedStream(image, bitmap, before))
-        goto done;
-    end = (valid + cluster - 1) / cluster;
-    for (i = 0; i < before->count && vcn < end; ++i) {
-        const struct DataRun *run = &before->runs[i];
-        uint64_t count = run->clusters < end - vcn ? run->clusters : end - vcn;
-
-        /* The written bytes need clusters of their own. */
-        if (!run->lcn && bytes && vcn + count > offset / cluster)
-            goto done;
-        if (plan && !AppendAllocationRun(plan, run->lcn, count, cluster * 8))
-            goto done;
-        vcn += count;
-    }
-    if (vcn < end)
-        goto done;
-    if (plan) {
-        plan->old_size = plan->size = size;
-        plan->old_valid = initialized;
-        plan->valid = valid;
-    }
-    memcpy(file, record, FILE_RECORD_BYTES);
-    /* The directory entries keep their sizes, but go through the same
-     * transaction layout as any other sized edit. */
-    if (!DescribeLogFileRecord(image, &indexes->changes[0], record, id) ||
-        !UpdateNativeNameSizes(edit, indexes, &names, id | (uint64_t)NTFSGet16(record + 16) << 48,
-                               attr - record, NTFSGet64(attr + 64), size))
-        goto done;
-    NTFSPut64(file + (attr - record) + 56, valid);
-    indexes->changes[0].after_record = file;
-    result = NTFS_NATIVE_RESIZE_COMPLETE;
-done:
     free(maps);
     return result;
 }

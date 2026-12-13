@@ -789,6 +789,16 @@ static LONG UpdateNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
     if (resize && !data && size > mft->size && NTFSLogImageCanFillSparse(mft->buf)) {
         ok = NTFSCommitNativeSparseGrowth(&io, mft->mftrec_no, mft->indexed_sequence, size, committed) ==
             NTFS_NATIVE_RESIZE_COMPLETE;
+    } else if (data && NTFSLogImageCanFillSparse(mft->buf)) {
+        /* A write fills the holes it covers, clears allocated clusters
+         * above the valid length up to it, and moves the end, all in one
+         * transaction. */
+        enum NTFSNativeResize result = NTFSCommitNativeSparseFill(&io, mft->mftrec_no, mft->indexed_sequence,
+                                                                   offset, data, bytes, committed, &cluster_delta);
+
+        if (result == NTFS_NATIVE_RESIZE_NO_SPACE)
+            return ERROR_DISK_FULL;
+        ok = result == NTFS_NATIVE_RESIZE_COMPLETE;
     } else if (resize) {
         enum NTFSNativeResize result = NTFSCommitNativeResize(&io, mft->mftrec_no, mft->indexed_sequence,
                                                                size, offset, data, committed, &cluster_delta);
@@ -807,31 +817,7 @@ static LONG UpdateNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
     } else {
         ok = size <= NTFS_NATIVE_FILE_BYTES &&
             NTFSCommitResidentWrite(&io, mft->mftrec_no, mft->indexed_sequence, offset, data, bytes, committed);
-        if (!ok && !write.attempted && NTFSLogImageCanFillSparse(mft->buf)) {
-            enum NTFSNativeResize result = NTFSCommitNativeSparseFill(&io, mft->mftrec_no, mft->indexed_sequence,
-                                                                       offset, data, bytes, committed, &cluster_delta);
-
-            /* Allocated clusters above the valid length either take the
-             * data, or are zeroed in a transaction of their own before the
-             * hole at offset is filled. */
-            if (result == NTFS_NATIVE_RESIZE_UNSUPPORTED && !write.attempted && data)
-                result = NTFSCommitNativeSparseValid(&io, mft->mftrec_no, mft->indexed_sequence,
-                                                     size, offset, data, bytes, committed);
-            if (result == NTFS_NATIVE_RESIZE_UNSUPPORTED && !write.attempted && data &&
-                NTFSCommitNativeSparseValid(&io, mft->mftrec_no, mft->indexed_sequence,
-                                            offset, 0, NULL, 0, committed) == NTFS_NATIVE_RESIZE_COMPLETE) {
-                if (!CheckWriteMedia(volume) ||
-                    NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
-                    return NativeWriteError(&write);
-                memcpy(mft->buf, committed, NTFS_NATIVE_FILE_BYTES);
-                NativeWriteIO(volume, &write);
-                result = NTFSCommitNativeSparseFill(&io, mft->mftrec_no, mft->indexed_sequence,
-                                                    offset, data, bytes, committed, &cluster_delta);
-            }
-            if (result == NTFS_NATIVE_RESIZE_NO_SPACE)
-                return ERROR_DISK_FULL;
-            ok = result == NTFS_NATIVE_RESIZE_COMPLETE;
-        } else if (!ok && !write.attempted && data) {
+        if (!ok && !write.attempted && data) {
             /* The write ends above the valid length of a plain stream. */
             ok = NTFSCommitNativeValidWrite(&io, mft->mftrec_no, mft->indexed_sequence, mft->size,
                                             offset, data, bytes, committed) == NTFS_NATIVE_RESIZE_COMPLETE;
