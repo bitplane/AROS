@@ -6776,6 +6776,99 @@ done:
     return result;
 }
 
+/* Only valid_size grows, inside the stream and outside an attribute list. */
+int NTFSLogImageSparseValidEdit(const uint8_t *before, const uint8_t *after)
+{
+    unsigned bytes, next_bytes;
+    struct DataList old_source = {0}, new_source = {0};
+    const uint8_t *old = FindSparseResizeData(before, &bytes, &old_source);
+    const uint8_t *next = FindSparseResizeData(after, &next_bytes, &new_source);
+
+    return old && next && !old_source.attr && !new_source.attr && bytes == next_bytes &&
+        !memcmp(old, next, 56) && !memcmp(old + 64, next + 64, bytes - 64) &&
+        NTFSGet64(next + 56) > NTFSGet64(old + 56) && NTFSGet64(next + 56) <= NTFSGet64(next + 48);
+}
+
+/* Advance the valid length of a sparse stream that has allocated clusters
+ * above it. Those clusters hold no data yet: the writer zeroes them, or
+ * stores the bytes of a write that ends at the new valid length there,
+ * before the FILE record is logged. The plan lists the mapping up to the
+ * new valid length, holes included. */
+enum NTFSNativeResize NTFSLogImagePlanSparseValid(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
+                                                 uint64_t id, uint64_t valid, uint64_t offset, unsigned bytes,
+                                                 const uint8_t *replayed, struct NTFSNativeAllocation *plan,
+                                                 struct NTFSNativeResizeIndexes *indexes)
+{
+    const uint64_t cluster = image->geometry.cluster_bytes;
+    const uint8_t *record = edit->before[0], *attr;
+    uint8_t *file = edit->after[0];
+    struct NativeSizeNames names = {0};
+    struct DataList source = {0};
+    struct DataStream *maps, *before, *bitmap;
+    uint64_t bitmap_ref, initialized, size, vcn = 0, end;
+    unsigned attr_bytes, i;
+    enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
+
+    attr = FindSparseResizeData(record, &attr_bytes, &source);
+    if (!attr || source.attr || indexes->name_extent || indexes->data_extent_count ||
+        !ReadNativeSizeNames(image, record, &names, NULL, 0) ||
+        !NativeFileRecord(image, record, id, NULL, names.count) ||
+        !PrepareResizeDirectories(image, &names, id, indexes, 1))
+        return result;
+    if (replayed) {
+        struct DataList saved = {0};
+        unsigned next_bytes;
+
+        if (!NTFSLogImageSparseValidEdit(record, replayed))
+            return result;
+        valid = NTFSGet64(FindSparseResizeData(replayed, &next_bytes, &saved) + 56);
+    }
+    initialized = NTFSGet64(attr + 56);
+    size = NTFSGet64(attr + 48);
+    if (valid <= initialized || valid > size || (bytes && (offset + bytes != valid || offset > valid)))
+        return result;
+    maps = calloc(2, sizeof(*maps));
+    if (!maps)
+        return result;
+    before = maps;
+    bitmap = maps + 1;
+    if (!DecodeSparseData(attr, attr_bytes, image, before) || !LoadVolumeBitmap(image, bitmap, &bitmap_ref) ||
+        !CheckMappedStream(image, bitmap, before))
+        goto done;
+    end = (valid + cluster - 1) / cluster;
+    for (i = 0; i < before->count && vcn < end; ++i) {
+        const struct DataRun *run = &before->runs[i];
+        uint64_t count = run->clusters < end - vcn ? run->clusters : end - vcn;
+
+        /* The written bytes need clusters of their own. */
+        if (!run->lcn && bytes && vcn + count > offset / cluster)
+            goto done;
+        if (plan && !AppendAllocationRun(plan, run->lcn, count, cluster * 8))
+            goto done;
+        vcn += count;
+    }
+    if (vcn < end)
+        goto done;
+    if (plan) {
+        plan->old_size = plan->size = size;
+        plan->old_valid = initialized;
+        plan->valid = valid;
+    }
+    memcpy(file, record, FILE_RECORD_BYTES);
+    /* The directory entries keep their sizes, but go through the same
+     * transaction layout as any other sized edit. */
+    if (!DescribeLogFileRecord(image, &indexes->changes[0], record, id) ||
+        !UpdateNativeNameSizes(edit, indexes, &names, id | (uint64_t)NTFSGet16(record + 16) << 48,
+                               attr - record, NTFSGet64(attr + 64), size))
+        goto done;
+    NTFSPut64(file + (attr - record) + 56, valid);
+    indexes->changes[0].after_record = file;
+    result = NTFS_NATIVE_RESIZE_COMPLETE;
+done:
+    free(maps);
+    return result;
+}
+
 int NTFSLogImageSparseGrowth(const uint8_t *before, const uint8_t *after, uint64_t *size)
 {
     struct DataList old_source = {0}, new_source = {0};

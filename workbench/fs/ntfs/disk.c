@@ -811,6 +811,23 @@ static LONG UpdateNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
             enum NTFSNativeResize result = NTFSCommitNativeSparseFill(&io, mft->mftrec_no, mft->indexed_sequence,
                                                                        offset, data, bytes, committed, &cluster_delta);
 
+            /* Allocated clusters above the valid length either take the
+             * data, or are zeroed in a transaction of their own before the
+             * hole at offset is filled. */
+            if (result == NTFS_NATIVE_RESIZE_UNSUPPORTED && !write.attempted && data)
+                result = NTFSCommitNativeSparseValid(&io, mft->mftrec_no, mft->indexed_sequence,
+                                                     size, offset, data, bytes, committed);
+            if (result == NTFS_NATIVE_RESIZE_UNSUPPORTED && !write.attempted && data &&
+                NTFSCommitNativeSparseValid(&io, mft->mftrec_no, mft->indexed_sequence,
+                                            offset, 0, NULL, 0, committed) == NTFS_NATIVE_RESIZE_COMPLETE) {
+                if (!CheckWriteMedia(volume) ||
+                    NTFSDecodeRecord(committed, NTFS_NATIVE_FILE_BYTES, "FILE") != NTFS_RECORD_OK)
+                    return NativeWriteError(&write);
+                memcpy(mft->buf, committed, NTFS_NATIVE_FILE_BYTES);
+                NativeWriteIO(volume, &write);
+                result = NTFSCommitNativeSparseFill(&io, mft->mftrec_no, mft->indexed_sequence,
+                                                    offset, data, bytes, committed, &cluster_delta);
+            }
             if (result == NTFS_NATIVE_RESIZE_NO_SPACE)
                 return ERROR_DISK_FULL;
             ok = result == NTFS_NATIVE_RESIZE_COMPLETE;
