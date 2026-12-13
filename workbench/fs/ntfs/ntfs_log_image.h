@@ -83,10 +83,21 @@ struct NTFSLogHomeSector {
     const uint8_t *data; /* Sector in an overlay block, held through publication. */
 };
 
+/* A home rewritten from a whole image in the log. Its old first sector
+ * is stamped with an LSN just below the image before anything else. */
+struct NTFSLogImageHome {
+    uint64_t at;
+    unsigned bytes;
+    const uint8_t *data; /* The new home, on the old update sequence. */
+    uint8_t first[NTFS_LOG_SECTOR_BYTES];
+    unsigned sectors; /* Bit per trailing sector that differs from the home. */
+};
+
 /* Returns 1 after publishing, 0 when the format cannot be safely closed
  * in place, or -1 after a write or flush error. */
 int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *, uint64_t, uint32_t,
-                                  const struct NTFSLogHomeSector *, unsigned, const struct NTFSLogTailRepair *,
+                                  const struct NTFSLogHomeSector *, unsigned,
+                                  const struct NTFSLogImageHome *, unsigned, const struct NTFSLogTailRepair *,
                                   const struct NTFSLogAppend *, int);
 
 /* Returns -1 for hibernation, 0 for invalid metadata, 1 for supported data. */

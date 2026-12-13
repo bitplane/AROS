@@ -2775,6 +2775,7 @@ static int PublishLogAppend(const struct NTFSLogImage *image, const struct NTFSL
 
 int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t newest, uint32_t newest_bytes,
                                   const struct NTFSLogHomeSector *homes, unsigned count,
+                                  const struct NTFSLogImageHome *staged, unsigned staged_count,
                                   const struct NTFSLogTailRepair *repair, const struct NTFSLogAppend *append,
                                   int newest_compensation)
 {
@@ -2795,6 +2796,9 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
     for (i = 0; i < count; ++i)
         if (homes[i].at % NTFS_LOG_SECTOR_BYTES || !NTFSLogImageRange(image, homes[i].at, NTFS_LOG_SECTOR_BYTES))
             return 0;
+    for (i = 0; i < staged_count; ++i)
+        if (staged[i].at % NTFS_LOG_SECTOR_BYTES || !NTFSLogImageRange(image, staged[i].at, staged[i].bytes))
+            return 0;
 
     /* Leave the Windows journal pending through all home writes. A
      * FILE sector and its bitmap sector can reach disk in either order.
@@ -2807,10 +2811,34 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
      * with an older restart. Advance it before publishing homes. */
     if (advance && (!WriteStream(image, &image->log, peer, pending, sizeof(pending)) || !NTFSLogImageFlush(image)))
         return -1;
+    /* With the images durable in the log, first make both replays skip
+     * the older records for each staged home. */
+    for (i = 0; i < staged_count; ++i)
+        if (!NTFSLogImageWrite(image, staged[i].at, staged[i].first, NTFS_LOG_SECTOR_BYTES))
+            return -1;
+    if (staged_count && !NTFSLogImageFlush(image))
+        return -1;
     for (i = 0; i < count; ++i)
         if (!NTFSLogImageWrite(image, homes[i].at, homes[i].data, NTFS_LOG_SECTOR_BYTES))
             return -1;
-    if ((count && !NTFSLogImageFlush(image)) || !RecoveryMirror(image, 1))
+    for (i = 0; i < staged_count; ++i) {
+        unsigned at;
+
+        for (at = 1; at < staged[i].bytes / NTFS_LOG_SECTOR_BYTES; ++at)
+            if ((staged[i].sectors & (1u << at)) &&
+                !NTFSLogImageWrite(image, staged[i].at + at * NTFS_LOG_SECTOR_BYTES,
+                                   staged[i].data + at * NTFS_LOG_SECTOR_BYTES, NTFS_LOG_SECTOR_BYTES))
+                return -1;
+    }
+    if ((count || staged_count) && !NTFSLogImageFlush(image))
+        return -1;
+    /* Each new first sector replaces the stamped one only after the rest
+     * of its home is durable, so a home is never left on the new LSN
+     * with old trailing sectors. */
+    for (i = 0; i < staged_count; ++i)
+        if (!NTFSLogImageWrite(image, staged[i].at, staged[i].data, NTFS_LOG_SECTOR_BYTES))
+            return -1;
+    if ((staged_count && !NTFSLogImageFlush(image)) || !RecoveryMirror(image, 1))
         return -1;
     if (repair && !PublishLogTailRepair(image, repair))
         return -1;
