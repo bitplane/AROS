@@ -953,7 +953,8 @@ static int CheckIndexHome(const struct NTFSLogImage *image, const struct Block *
 }
 
 /* A view index such as $Secure:$SII has no directory leaf to check.
- * A first-sector edit only needs the block to stay in the index. */
+ * An edit only needs the block to stay in the index. A new block can
+ * belong to an allocation the original view lacks. */
 static int ViewIndexHome(const struct NTFSLogImage *image, const struct Block *block,
                          const struct NTFSImageIO *overlay, struct NTFSLogImage **updated)
 {
@@ -962,7 +963,8 @@ static int ViewIndexHome(const struct NTFSLogImage *image, const struct Block *b
     if (!*updated)
         *updated = NTFSOpenLogImage(overlay);
     return *updated &&
-        NTFSLogImageTarget(image, block->target.file, block->target.attribute, block->vbo, block->at, block->bytes) &&
+        (block->replay_shape == NTFS_LOG_PATCH_NEW_IMAGE ||
+         NTFSLogImageTarget(image, block->target.file, block->target.attribute, block->vbo, block->at, block->bytes)) &&
         NTFSLogImageTarget(*updated, block->target.file, block->target.attribute, block->vbo, block->at, block->bytes);
 }
 
@@ -1133,7 +1135,7 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
             continue;
         if ((!block->replay_shape && !first_sector) || block->bytes % NTFS_LOG_SECTOR_BYTES ||
             (block->kind == INDEX_RECORD && !leaf_edit && !CheckIndexHome(image, block, overlay, updated, routed_names) &&
-             !(first_sector && ViewIndexHome(image, block, overlay, updated))))
+             !((first_sector || new_image) && ViewIndexHome(image, block, overlay, updated))))
             return 0;
         if (block->kind == RAW) {
             if (block->raw_ops == 2 ? !StreamChangeFits(block, overlay, updated) :
