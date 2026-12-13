@@ -2773,6 +2773,56 @@ static int PublishLogAppend(const struct NTFSLogImage *image, const struct NTFSL
     return 1;
 }
 
+/* The physical sector at a stream offset, or zero. */
+static uint64_t StreamSector(const struct NTFSLogImage *image, const struct DataStream *stream, uint64_t at)
+{
+    unsigned i;
+
+    for (i = 0; i < stream->count; ++i) {
+        uint64_t extent = stream->runs[i].clusters * image->geometry.cluster_bytes;
+
+        if (at < extent)
+            return stream->runs[i].lcn * image->geometry.cluster_bytes + at;
+        at -= extent;
+    }
+    return 0;
+}
+
+/* Windows rewrites the mirror when its replay changes one of the first
+ * four FILE records. A record whose home is already final is skipped,
+ * so give the mirror the final records before any home is written. */
+static int PublishFinalMirror(const struct NTFSLogImage *image, const struct NTFSLogHomeSector *homes,
+                              unsigned count, const struct NTFSLogImageHome *staged, unsigned staged_count)
+{
+    const unsigned mirrored = 4 * FILE_RECORD_BYTES;
+    uint64_t mirror = image->mirror * image->geometry.cluster_bytes;
+    uint8_t *pages = malloc(2 * mirrored);
+    unsigned at, i;
+    int ok = pages && ReadStream(image, &image->mft, 0, pages, mirrored) &&
+        NTFSLogImageRead(image, mirror, pages + mirrored, mirrored);
+
+    for (at = 0; ok && at < mirrored; at += NTFS_LOG_SECTOR_BYTES) {
+        uint64_t physical = StreamSector(image, &image->mft, at);
+
+        for (i = 0; physical && i < count; ++i)
+            if (homes[i].at == physical)
+                memcpy(pages + at, homes[i].data, NTFS_LOG_SECTOR_BYTES);
+        for (i = 0; physical && i < staged_count; ++i)
+            if (physical >= staged[i].at && physical - staged[i].at < staged[i].bytes)
+                memcpy(pages + at, staged[i].data + (physical - staged[i].at), NTFS_LOG_SECTOR_BYTES);
+    }
+    if (ok && memcmp(pages, pages + mirrored, mirrored)) {
+        /* Never replace the mirror with a record that is not whole. */
+        for (i = 0; ok && i < 4; ++i) {
+            memcpy(pages + mirrored, pages + i * FILE_RECORD_BYTES, FILE_RECORD_BYTES);
+            ok = NTFSDecodeRecord(pages + mirrored, FILE_RECORD_BYTES, "FILE") == NTFS_RECORD_OK;
+        }
+        ok = ok && NTFSLogImageWrite(image, mirror, pages, mirrored) && NTFSLogImageFlush(image);
+    }
+    free(pages);
+    return ok;
+}
+
 int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t newest, uint32_t newest_bytes,
                                   const struct NTFSLogHomeSector *homes, unsigned count,
                                   const struct NTFSLogImageHome *staged, unsigned staged_count,
@@ -2810,6 +2860,8 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
     /* On retry a durable compensation page may already be present
      * with an older restart. Advance it before publishing homes. */
     if (advance && (!WriteStream(image, &image->log, peer, pending, sizeof(pending)) || !NTFSLogImageFlush(image)))
+        return -1;
+    if (!PublishFinalMirror(image, homes, count, staged, staged_count))
         return -1;
     /* With the images durable in the log, first make both replays skip
      * the older records for each staged home. */
