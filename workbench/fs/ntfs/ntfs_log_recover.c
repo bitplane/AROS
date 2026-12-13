@@ -966,9 +966,10 @@ static int ViewIndexHome(const struct NTFSLogImage *image, const struct Block *b
         NTFSLogImageTarget(*updated, block->target.file, block->target.attribute, block->vbo, block->at, block->bytes);
 }
 
-/* The home holds no record, and no mix of its sectors with the new
- * image can be read as one: the old trailers all differ from the new
- * tag, so a retry still sees the home as unwritten and rebuilds it. */
+/* The home holds no record, or a cut left part of the new image there.
+ * Each sector with the new tag must already be final. The other old
+ * trailers differ from that tag, so no mix can be read as a record and
+ * a retry rebuilds the home. */
 static int UnwrittenHome(const struct Block *block, const uint8_t *disk)
 {
     uint8_t copy[4096];
@@ -979,7 +980,9 @@ static int UnwrittenHome(const struct Block *block, const uint8_t *disk)
     if (NTFSDecodeRecord(copy, block->bytes, BlockMagic(block->kind)) == NTFS_RECORD_OK)
         return 0;
     for (end = NTFS_LOG_SECTOR_BYTES; end <= block->bytes; end += NTFS_LOG_SECTOR_BYTES)
-        if (NTFSGet16(disk + end - 2) == tag)
+        if (NTFSGet16(disk + end - 2) == tag &&
+            memcmp(disk + end - NTFS_LOG_SECTOR_BYTES, block->data + end - NTFS_LOG_SECTOR_BYTES,
+                   NTFS_LOG_SECTOR_BYTES))
             return 0;
     return 1;
 }
@@ -1080,6 +1083,8 @@ static int PrepareRecoveryHomes(const struct NTFSLogImage *image, const struct N
             (leaf_edit && !CheckIndexHome(image, block, overlay, updated, routed_names)))
             return 0;
         if (new_image) {
+            if (!block->undone && !memcmp(disk, block->data, block->bytes))
+                continue;
             if (block->undone || !UnwrittenHome(block, disk))
                 return 0;
         } else if (file_image || block->restored_create) {
