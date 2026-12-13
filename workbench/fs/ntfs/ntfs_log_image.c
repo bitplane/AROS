@@ -188,7 +188,7 @@ static int DecodeRuns(const uint8_t *attribute, uint32_t bytes, const struct NTF
 
 struct StreamExtentLayout {
     uint64_t bytes, clusters, next_vcn, initialized;
-    int ends_in_hole;
+    int ends_in_hole, partial;
 };
 
 static int DecodeStreamExtentFlags(const struct NTFSLogImage *image, const uint8_t *attr, unsigned bytes,
@@ -216,7 +216,7 @@ static int DecodeStreamExtentFlags(const struct NTFSLogImage *image, const uint8
         layout->bytes = NTFSGet64(attr + 48);
         layout->initialized = NTFSGet64(attr + 56);
         if (allocated % cluster || layout->bytes > allocated || layout->initialized > layout->bytes ||
-            (!data_flags && layout->initialized != layout->bytes) ||
+            (!data_flags && !layout->partial && layout->initialized != layout->bytes) ||
             (data_flags == ATTRIBUTE_COMPRESSED_DATA &&
              allocated % (cluster * NTFS_NATIVE_COMPRESSION_CLUSTERS)))
             return 0;
@@ -249,16 +249,24 @@ static int DecodeStreamExtent(const struct NTFSLogImage *image, const uint8_t *a
     return DecodeStreamExtentFlags(image, attr, bytes, runs, layout, 0);
 }
 
-/* Decode a stream whose entire run list is in one attribute. */
-static int DecodeStream(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
-                        struct DataStream *stream)
+/* Decode a file data stream whose entire run list is in one attribute.
+ * Windows can leave the valid length below the size. */
+static int DecodeFileData(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
+                          struct DataStream *stream)
 {
     uint64_t allocated = NTFSGet64(attribute + 40);
 
     stream->size = NTFSGet64(attribute + 48);
     return !NTFSGet64(attribute + 16) && stream->size && stream->size <= allocated &&
-        NTFSGet64(attribute + 56) == stream->size && DecodeRuns(attribute, bytes, image, stream) &&
+        NTFSGet64(attribute + 56) <= stream->size && DecodeRuns(attribute, bytes, image, stream) &&
         allocated == (NTFSGet64(attribute + 24) + 1) * image->geometry.cluster_bytes;
+}
+
+/* Decode a stream whose entire run list is in one attribute. */
+static int DecodeStream(const uint8_t *attribute, uint32_t bytes, const struct NTFSLogImage *image,
+                        struct DataStream *stream)
+{
+    return DecodeFileData(attribute, bytes, image, stream) && NTFSGet64(attribute + 56) == stream->size;
 }
 
 static int FileBounds(const uint8_t *record, unsigned *first, unsigned *used)
@@ -689,6 +697,7 @@ static int LoadListedDataWithTail(const struct NTFSLogImage *image, const struct
     list = ReadAttributeList(image, source->attr, source->attr_bytes, extent, &storage, &list_bytes);
     if (!list)
         goto done;
+    layout.partial = source->ordinary_file;
     stream->count = 0;
     stream->size = 0;
     for (pos = 0; pos < list_bytes; pos += size) {
@@ -4539,9 +4548,11 @@ static int DescribeAllocatedStream(const struct NTFSLogImage *image, const uint8
 
     if (!runs)
         return 0;
-    ok = DecodeStream(attr, bytes, image, runs);
+    ok = NTFSGet32(attr) == ATTRIBUTE_DATA ? DecodeFileData(attr, bytes, image, runs) :
+        DecodeStream(attr, bytes, image, runs);
     if (ok) {
         plan->size = runs->size;
+        plan->valid = NTFSGet64(attr + 56);
         for (i = 0; i < runs->count && ok; ++i)
             ok = AppendAllocationRun(plan, runs->runs[i].lcn, runs->runs[i].clusters,
                                      image->geometry.cluster_bytes * 8);
@@ -4564,7 +4575,7 @@ static int DescribeAllocation(const struct NTFSLogImage *image, const uint8_t *r
     value = ResidentValue(attr, *attr_bytes, &bytes);
     if (!value)
         return 0;
-    plan->size = bytes;
+    plan->size = plan->valid = bytes;
     plan->resident_offset = value - record;
     return 1;
 }
@@ -4599,6 +4610,7 @@ static int DescribeListedAllocation(const struct NTFSLogImage *image, const uint
     if (ok) {
         *attr_at = attr - record;
         plan->size = stream->size;
+        plan->valid = NTFSGet64(attr + 56);
     }
     free(stream);
     return ok;
@@ -5160,7 +5172,7 @@ static int LoadOverwriteData(const struct NTFSLogImage *image, uint64_t referenc
         return allocation->extended_runs && LoadListedDataWithTail(image, &source, stream, NULL, allocation);
     }
     if (source.base_extents != 1 || !data[8] ||
-        !(sparse ? DecodeSparseData(data, data_bytes, image, stream) : DecodeStream(data, data_bytes, image, stream)))
+        !(sparse ? DecodeSparseData(data, data_bytes, image, stream) : DecodeFileData(data, data_bytes, image, stream)))
         return 0;
     *initialized = NTFSGet64(data + 56);
     for (i = 0; i < stream->count; ++i) {
@@ -6239,10 +6251,36 @@ done:
     return result;
 }
 
+/* The valid length is in the base extent of the unnamed data stream. */
+static int StoreDataValid(uint8_t *file, uint64_t valid)
+{
+    unsigned first, used, pos, size;
+
+    if (!FileBounds(file, &first, &used))
+        return 0;
+    for (pos = first; (size = AttributeSize(file + pos, used - pos)) != 0; pos += size) {
+        uint8_t *attr = file + pos;
+
+        if (NTFSGet32(attr) != ATTRIBUTE_DATA || attr[9])
+            continue;
+        if (!attr[8])
+            return 1;
+        if (NTFSGet64(attr + 16) || valid > NTFSGet64(attr + 48))
+            return 0;
+        NTFSPut64(attr + 56, valid);
+        return 1;
+    }
+    return 0;
+}
+
+/* written is the end of the data a write stores, or zero. An extension
+ * writes zeros from the old valid length to the end of its allocation.
+ * A write inside the stream makes the bytes up to its end valid, and a
+ * shrink keeps the old valid length below the new size. */
 enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *image, struct NTFSNativeFileEdit *edit,
-                                                uint64_t id, uint64_t size, const uint8_t *logged_after,
-                                                struct NTFSNativeAllocation *plan, struct NTFSNativeBitmaps *changes,
-                                                struct NTFSNativeResizeIndexes *indexes)
+                                                uint64_t id, uint64_t size, uint64_t written,
+                                                const uint8_t *logged_after, struct NTFSNativeAllocation *plan,
+                                                struct NTFSNativeBitmaps *changes, struct NTFSNativeResizeIndexes *indexes)
 {
     const uint64_t cluster = image->geometry.cluster_bytes;
     const uint8_t *before = edit->before[0];
@@ -6251,7 +6289,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     struct NTFSNativeResizeExtent *extension = indexes->data_extents[0];
     struct ListedDataTail tail = { .record = previous_tail }, saved_tail = { .record = file };
     unsigned attr_at, attr_bytes, files, first, i;
-    uint64_t reference, bitmap_ref, clusters;
+    uint64_t reference, bitmap_ref, clusters, valid;
     struct DataStream *bitmap = NULL;
     struct NTFSNativeAllocation old = {0};
     int retire, create = 0;
@@ -6292,6 +6330,13 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     }
     if (size > INT64_MAX || (old.resident_offset && size <= old.size))
         return result;
+    valid = size > old.size ? size : size < old.valid ? size : old.valid;
+    if (written > valid && size == old.size && written <= size)
+        valid = written;
+    if (logged_after ? plan->valid != valid && !(size == old.size && plan->valid > old.valid &&
+                                                 plan->valid <= size && !old.resident_offset) :
+        written > valid)
+        return result;
     reference = id | (uint64_t)NTFSGet16(before + 16) << 48;
     memcpy(file, before, FILE_RECORD_BYTES);
     clusters = (size + cluster - 1) / cluster;
@@ -6312,6 +6357,9 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     plan->resident_offset = old.resident_offset;
     plan->old_size = old.size;
     plan->old_clusters = old.clusters;
+    plan->old_valid = old.valid;
+    if (!logged_after)
+        plan->valid = valid;
     if (plan->clusters != clusters || !CheckAllocationRuns(image, bitmap, plan) ||
         !CheckAllocationPrefix(image, bitmap, &old, plan))
         goto done;
@@ -6372,7 +6420,8 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     if (result != NTFS_NATIVE_RESIZE_COMPLETE)
         goto done;
     result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
-    if (files + indexes->data_extent_count + indexes->leaf_count > NTFS_NATIVE_RESIZE_PAGES)
+    if (files + indexes->data_extent_count + indexes->leaf_count > NTFS_NATIVE_RESIZE_PAGES ||
+        !StoreDataValid(file, plan->valid))
         goto done;
     memmove(&indexes->changes[first + indexes->data_extent_count], &indexes->changes[first],
             (files - first) * sizeof(indexes->changes[0]));

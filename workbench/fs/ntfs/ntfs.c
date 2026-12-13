@@ -355,8 +355,11 @@ LONG OverwriteMFTData(struct NTFSMFTEntry *mft, UQUAD pos, UBYTE *src, ULONG byt
     size = AROS_LE2QUAD(data->data.non_resident.data_size);
     initialized = AROS_LE2QUAD(data->data.non_resident.valid_size);
     allocated = AROS_LE2QUAD(data->data.non_resident.allocated_size);
-    if (initialized > size || size > allocated || pos > initialized || bytes > initialized - pos)
+    if (initialized > size || size > allocated || pos > size || bytes > size - pos)
         return ERROR_SEEK_ERROR;
+    /* Bytes above the valid length need a log record to become valid. */
+    if (pos > initialized || bytes > initialized - pos)
+        return ERROR_NOT_IMPLEMENTED;
 
     run.mappingpair = (UBYTE *)data + AROS_LE2WORD(data->data.non_resident.mapping_pairs_offset);
     run.mappingend = (UBYTE *)data + AROS_LE2LONG(data->length);

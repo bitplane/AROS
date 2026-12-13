@@ -1505,10 +1505,13 @@ static uint16_t NextLogPageTag(const struct NTFSLogSource *source, uint8_t *sect
     return tag;
 }
 
+/* data starts at offset and ends at end, or at the plan size when end is
+ * zero. keep is the length of the existing stream prefix to preserve. A
+ * write that keeps the size fills up to its new nonzero valid length. */
 struct AllocationWrite {
     const struct NTFSNativeAllocation *plan;
     const uint8_t *before, *data;
-    uint64_t offset;
+    uint64_t offset, end, keep, valid;
     const struct AllocationWrite *next;
     const struct NTFSNativeMFTGrowth *mft_growth;
     int zero_prefix;
@@ -1519,16 +1522,19 @@ static int WriteAllocationData(const struct NTFSLogImage *image, const struct Al
     const struct NTFSNativeAllocation *plan = write->plan;
     const struct NTFSNativeDataRun *runs = NTFSNativeRunList(plan);
     const uint64_t cluster = NTFSLogImageGeometry(image)->cluster_bytes;
-    const uint64_t end = plan->clusters * cluster;
+    const int extend = plan->size > plan->old_size;
+    const uint64_t end = extend ? plan->clusters * cluster :
+        (write->valid + NTFS_LOG_SECTOR_BYTES - 1) & ~(uint64_t)(NTFS_LOG_SECTOR_BYTES - 1);
+    const uint64_t data_end = write->end ? write->end : plan->size;
     const uint64_t batch = 32u * 1024;
-    const uint64_t preserve = write->data ? write->offset : plan->old_size;
+    const uint64_t preserve = write->keep;
     uint64_t pos = plan->resident_offset || write->zero_prefix ? 0 : preserve & ~(uint64_t)(NTFS_LOG_SECTOR_BYTES - 1);
     uint64_t logical = 0;
     unsigned buffer_bytes, run = 0;
     uint8_t *buffer;
     int ok = 0;
 
-    if (plan->size <= plan->old_size)
+    if (!extend && !write->valid)
         return 1;
     while (run < plan->count && pos >= logical + runs[run].clusters * cluster) {
         logical += runs[run].clusters * cluster;
@@ -1546,6 +1552,8 @@ static int WriteAllocationData(const struct NTFSLogImage *image, const struct Al
         uint64_t physical = extent->lcn * cluster + (pos - logical);
         unsigned bytes = remaining < buffer_bytes ? (unsigned)remaining : buffer_bytes;
 
+        if (bytes > end - pos)
+            bytes = (unsigned)(end - pos);
         memset(buffer, 0, bytes);
         if (pos < preserve && !write->zero_prefix) {
             unsigned keep = preserve - pos < bytes ? (unsigned)(preserve - pos) : bytes;
@@ -1561,9 +1569,9 @@ static int WriteAllocationData(const struct NTFSLogImage *image, const struct Al
                 memset(buffer + keep, 0, NTFS_LOG_SECTOR_BYTES - keep);
             }
         }
-        if (write->data && pos + bytes > write->offset && pos < plan->size) {
+        if (write->data && pos + bytes > write->offset && pos < data_end) {
             uint64_t from = pos > write->offset ? pos : write->offset;
-            uint64_t to = pos + bytes < plan->size ? pos + bytes : plan->size;
+            uint64_t to = pos + bytes < data_end ? pos + bytes : data_end;
 
             memcpy(buffer + (from - pos), write->data + (from - write->offset), to - from);
         }
@@ -1996,9 +2004,12 @@ enum NTFSNativeResize NTFSCommitNativeSparseGrowth(const struct NTFSNativeIO *io
     return CommitIndexedMetadata(io, id, sequence, size, INDEXED_SPARSE_GROWTH, committed, &changed);
 }
 
-enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
-                                             uint64_t size, uint64_t offset, const uint8_t *data,
-                                             uint8_t *committed, int64_t *cluster_delta)
+/* Data from offset to its end is written before the FILE records. Either
+ * it ends at the new size, or the size stays and it extends the valid
+ * length of a nonresident stream. */
+static enum NTFSNativeResize CommitNativeAllocation(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+                                                   uint64_t size, uint64_t offset, const uint8_t *data,
+                                                   unsigned bytes, uint8_t *committed, int64_t *cluster_delta)
 {
     struct NTFSLogImage *image = NULL;
     struct NativeResizeWork *work = NULL;
@@ -2006,7 +2017,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
     struct NTFSNativeResizeIndexes *indexes;
     struct NTFSNativeAllocation plan;
     struct NTFSNativeBitmaps bitmaps = {0};
-    struct AllocationWrite allocation = { .plan = &plan, .data = data, .offset = offset };
+    struct AllocationWrite allocation = { .plan = &plan, .data = data, .offset = offset, .end = offset + bytes };
     struct AllocationWrite list = {0};
     uint8_t *home = NULL;
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
@@ -2015,7 +2026,7 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
 
     if (cluster_delta)
         *cluster_delta = 0;
-    if (!io->image.flush || !io->image.write || !sequence || (data && (size < offset || size - offset > UINT32_MAX)) ||
+    if (!io->image.flush || !io->image.write || !sequence || (data && (!bytes || bytes > size || offset > size - bytes)) ||
         !(image = NTFSOpenNativeLogImage(io)) || !NTFSLogImageCanRecover(image))
         goto done;
     work = malloc(sizeof(*work));
@@ -2032,17 +2043,26 @@ enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint
         const struct NTFSResidentWrite *file = &indexes->changes[0];
 
         if (data) {
-            if (offset > file->bytes || size <= file->bytes)
+            if (offset > file->bytes || size <= file->bytes || offset + bytes != size)
                 goto done;
-            memcpy(resize->after[0] + file->value_offset + offset, data, size - offset);
+            memcpy(resize->after[0] + file->value_offset + offset, data, bytes);
         }
     } else {
-        result = NTFSLogImagePlanAllocation(image, resize, id, size, NULL, &plan, &bitmaps, indexes);
+        result = NTFSLogImagePlanAllocation(image, resize, id, size, data ? offset + bytes : 0, NULL,
+                                            &plan, &bitmaps, indexes);
         if (result != NTFS_NATIVE_RESIZE_COMPLETE)
             goto done;
         result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
-        if (data && (offset > plan.old_size || size <= plan.old_size))
+        if (data && (offset > plan.old_size ||
+                     (size > plan.old_size ? offset + bytes != size : size != plan.old_size || plan.resident_offset ||
+                      offset + bytes <= plan.old_valid)))
             goto done;
+        /* Bytes above the old valid length are not data. Zero them. */
+        allocation.keep = data ? offset : plan.old_size;
+        if (allocation.keep > plan.old_valid)
+            allocation.keep = plan.old_valid;
+        if (size == plan.old_size && plan.valid > plan.old_valid)
+            allocation.valid = plan.valid;
         allocation.before = resize->before[0];
         if (indexes->replacement_list) {
             /* Stage and flush the new list before publishing its mapping.
@@ -2081,6 +2101,27 @@ done:
     free(work);
     NTFSCloseLogImage(image);
     return result;
+}
+
+enum NTFSNativeResize NTFSCommitNativeResize(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+                                             uint64_t size, uint64_t offset, const uint8_t *data,
+                                             uint8_t *committed, int64_t *cluster_delta)
+{
+    if (data && (size < offset || size - offset > UINT32_MAX))
+        return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+    return CommitNativeAllocation(io, id, sequence, size, offset, data, data ? (unsigned)(size - offset) : 0,
+                                  committed, cluster_delta);
+}
+
+/* Write bytes inside a plain stream of the given size that end above its
+ * valid length. The gap from the valid length up to offset becomes zeros. */
+enum NTFSNativeResize NTFSCommitNativeValidWrite(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
+                                                 uint64_t size, uint64_t offset, const uint8_t *data,
+                                                 unsigned bytes, uint8_t *committed)
+{
+    if (!data)
+        return NTFS_NATIVE_RESIZE_UNSUPPORTED;
+    return CommitNativeAllocation(io, id, sequence, size, offset, data, bytes, committed, NULL);
 }
 
 static enum NTFSNativeResize CommitStreamWrite(const struct NTFSNativeIO *io, uint64_t id, uint16_t sequence,
@@ -3249,7 +3290,7 @@ static unsigned RestoreResizeLog(const struct NTFSLogImage *image, struct Reside
     } else if (indexes->data_extent_count || NTFSLogImageAllocationEdit(image, edit->before[0], work->scratch)) {
         struct NTFSNativeAllocation plan;
 
-        if (NTFSLogImagePlanAllocation(image, edit, id, 0, work->scratch, &plan, &work->bitmaps, indexes) !=
+        if (NTFSLogImagePlanAllocation(image, edit, id, 0, 0, work->scratch, &plan, &work->bitmaps, indexes) !=
             NTFS_NATIVE_RESIZE_COMPLETE)
             goto done;
     } else {

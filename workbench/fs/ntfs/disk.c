@@ -814,6 +814,10 @@ static LONG UpdateNativeData(struct NTFSMFTEntry *mft, UQUAD offset, const UBYTE
             if (result == NTFS_NATIVE_RESIZE_NO_SPACE)
                 return ERROR_DISK_FULL;
             ok = result == NTFS_NATIVE_RESIZE_COMPLETE;
+        } else if (!ok && !write.attempted && data) {
+            /* The write ends above the valid length of a plain stream. */
+            ok = NTFSCommitNativeValidWrite(&io, mft->mftrec_no, mft->indexed_sequence, mft->size,
+                                            offset, data, bytes, committed) == NTFS_NATIVE_RESIZE_COMPLETE;
         }
     }
     if (ok && CheckWriteMedia(volume) &&
