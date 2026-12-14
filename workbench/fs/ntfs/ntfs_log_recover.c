@@ -1239,12 +1239,14 @@ static int StageImageHome(const struct NTFSLogImage *image, const struct NTFSLog
         block->bytes % sector || block->bytes > sizeof(disk) ||
         !NTFSLogImageRead(image, block->at, disk, block->bytes))
         return 0;
+    /* The decode bounds the home's fixup offset. It changes only the copy,
+     * so the raw tag is still in disk. */
     fixup = NTFSGet16(disk + 4);
-    tag = NTFSGet16(disk + fixup);
     memcpy(decoded, disk, block->bytes);
     if (NTFSDecodeRecord(decoded, block->bytes, magic) != NTFS_RECORD_OK ||
         NTFSGet16(block->data + 4) != fixup || NTFSGet16(block->data + 6) != NTFSGet16(disk + 6))
         return 0;
+    tag = NTFSGet16(disk + fixup);
     memcpy(decoded, block->data, block->bytes);
     if (NTFSDecodeRecord(decoded, block->bytes, magic) != NTFS_RECORD_OK)
         return 0;
