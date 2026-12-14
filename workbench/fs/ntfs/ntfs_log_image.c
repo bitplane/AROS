@@ -45,6 +45,7 @@
 #define ATTRIBUTE_SPARSE_DATA 0x8000u
 #define ATTRIBUTE_COMPRESSED_DATA 1u
 #define FILE_ATTRIBUTE_COMPRESSED 0x0800u
+#define FILE_ATTRIBUTE_OFFLINE 0x1000u
 #define FILE_ATTRIBUTE_ENCRYPTED 0x4000u
 #define FILE_ATTRIBUTES_SPECIAL 0x5e55u /* read-only, system, directory, device and special streams */
 #define NTFS_REFERENCE_RECORD 0xffffffffffffULL
@@ -3136,7 +3137,8 @@ int NTFSLogImageDescribeResident(const struct NTFSLogImage *image, struct NTFSRe
             list_bytes = length;
         }
         if (type == 0x10) { /* $STANDARD_INFORMATION */
-            const uint32_t unsupported = 0x7c045u; /* read-only, system, device and special streams */
+            /* read-only, system, device, reparse, offline and special streams */
+            const uint32_t unsupported = 0x7d445u;
 
             value = ResidentValue(attr, length, &value_bytes);
             if (have_info || !value || value_bytes < 36 || NTFSGet32(value + 32) & unsupported)
@@ -4252,13 +4254,12 @@ static int ReparseNameMatches(const uint8_t *name, const uint8_t *key)
         NTFSGet32(name + FILE_NAME_REPARSE_OFFSET) == NTFSGet32(key + FILE_NAME_REPARSE_OFFSET);
 }
 
-static int NativeFileRecord(const struct NTFSLogImage *image, const uint8_t *record, uint64_t id,
-                             const uint8_t *reparse_name, unsigned links)
+static int NativeRecord(const struct NTFSLogImage *image, const uint8_t *record, uint64_t id,
+                        const uint8_t *reparse_name, unsigned links, uint32_t unsupported)
 {
     unsigned first, used, pos, size;
     int info_found = 0, reparse_found = 0, reparse_flag = 0;
     unsigned flags = NTFSGet16(record + 22);
-    uint32_t unsupported = 0x7c044u;
 
     /* The rename planner preserves $DATA and $EFS verbatim. */
     if (reparse_name && !(NTFSGet32(reparse_name + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT))
@@ -4288,6 +4289,20 @@ static int NativeFileRecord(const struct NTFSLogImage *image, const uint8_t *rec
     }
     return info_found && (!reparse_name || (reparse_found == reparse_flag &&
         reparse_found == !!(NTFSGet32(reparse_name + FILE_NAME_FLAGS_OFFSET) & FILE_ATTR_REPARSE_POINT)));
+}
+
+static int NativeFileRecord(const struct NTFSLogImage *image, const uint8_t *record, uint64_t id,
+                            const uint8_t *reparse_name, unsigned links)
+{
+    return NativeRecord(image, record, id, reparse_name, links, 0x7c044u);
+}
+
+/* The in-place path refuses to write an offline file, whose data is
+ * held by remote storage. So do native edits of its stream. Its names
+ * and times can still change. */
+static int NativeDataRecord(const struct NTFSLogImage *image, const uint8_t *record, uint64_t id, unsigned links)
+{
+    return NativeRecord(image, record, id, NULL, links, 0x7c044u | FILE_ATTRIBUTE_OFFLINE);
 }
 
 #define CREATE_SECURITY_BYTES NTFS_NATIVE_SECURITY_BYTES
@@ -6562,7 +6577,7 @@ enum NTFSNativeResize NTFSLogImagePlanAllocation(const struct NTFSLogImage *imag
     enum NTFSNativeResize result = NTFS_NATIVE_RESIZE_UNSUPPORTED;
 
     if (!ReadNativeSizeNames(image, before, &names, indexes, 0) ||
-        !NativeFileRecord(image, before, id, NULL, names.count))
+        !NativeDataRecord(image, before, id, names.count))
         return result;
     indexes->allocation_runs = malloc(2 * NTFS_NATIVE_FILE_RUNS * sizeof(*indexes->allocation_runs));
     if (!indexes->allocation_runs)
@@ -6987,7 +7002,7 @@ enum NTFSNativeResize NTFSLogImagePlanSparseFill(const struct NTFSLogImage *imag
     attr = FindSparseResizeData(record, &attr_bytes, &source);
     if (!attr || indexes->data_extent_count > 1 ||
         !ReadNativeSizeNames(image, record, &names, indexes, 0) ||
-        !NativeFileRecord(image, record, id, NULL, names.count) || !PrepareResizeNameExtent(image, indexes))
+        !NativeDataRecord(image, record, id, names.count) || !PrepareResizeNameExtent(image, indexes))
         return result;
     unit = NTFSGet16(attr + 34);
     if (unit && unit != 4)
@@ -7151,7 +7166,7 @@ int NTFSLogImagePlanSparseGrowth(const struct NTFSLogImage *image, struct NTFSNa
     if (!attr || source.attr || indexes->name_extent || indexes->data_extent_count ||
         size > image->geometry.clusters * cluster || size <= NTFSGet64(attr + 48) ||
         !ReadNativeSizeNames(image, record, &names, NULL, 0) ||
-        !NativeFileRecord(image, record, id, NULL, names.count) ||
+        !NativeDataRecord(image, record, id, names.count) ||
         !PrepareResizeDirectories(image, &names, id, indexes, 1))
         return 0;
     unit = NTFSGet16(attr + 34);
@@ -7224,7 +7239,7 @@ enum NTFSNativeResize NTFSLogImagePlanSparseShrink(const struct NTFSLogImage *im
     if (!attr || source.attr || indexes->name_extent || indexes->data_extent_count ||
         (replayed && !NTFSLogImageSparseShrinkEdit(record, replayed)) ||
         !ReadNativeSizeNames(image, record, &names, NULL, 0) ||
-        !NativeFileRecord(image, record, id, NULL, names.count) ||
+        !NativeDataRecord(image, record, id, names.count) ||
         !PrepareResizeDirectories(image, &names, id, indexes, 1))
         return result;
     if (replayed) {
@@ -7515,7 +7530,7 @@ enum NTFSNativeResize NTFSLogImagePlanCompressedWrite(const struct NTFSLogImage 
     if (cluster != NTFS_WRITE_LOG_PAGE || indexes->data_extent_count || indexes->name_extent ||
         (!logged_after && (!request || request->stored > unit_clusters)) ||
         !ReadNativeSizeNames(image, record, &names, NULL, 0) ||
-        !NativeFileRecord(image, record, id, NULL, names.count) || !PrepareResizeDirectories(image, &names, id, indexes, 1))
+        !NativeDataRecord(image, record, id, names.count) || !PrepareResizeDirectories(image, &names, id, indexes, 1))
         return result;
     streams = calloc(3, sizeof(*streams));
     if (!streams)
