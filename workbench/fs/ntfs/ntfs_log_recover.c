@@ -128,8 +128,11 @@ static struct Block *LoadBlock(struct NTFSLogReplay *replay, uint64_t at, uint64
         unsigned capacity = replay->blocks_capacity ? replay->blocks_capacity * 2 : 128;
         struct Block **blocks;
 
-        if (capacity > replay->blocks_limit)
+        /* The last step stops at the limit, which need not be a doubling. */
+        if (replay->blocks_count >= replay->blocks_limit)
             return NULL;
+        if (capacity > replay->blocks_limit)
+            capacity = replay->blocks_limit;
         blocks = realloc(replay->blocks, capacity * sizeof(*blocks));
         if (!blocks)
             return NULL;
