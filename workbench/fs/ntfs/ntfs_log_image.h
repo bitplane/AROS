@@ -99,6 +99,9 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *, uint64_t, uint32
                                   const struct NTFSLogHomeSector *, unsigned,
                                   const struct NTFSLogImageHome *, unsigned, const struct NTFSLogTailRepair *,
                                   const struct NTFSLogAppend *, int);
+/* The volume reads and bytes a successful close makes, for a log with
+ * restart pages of the given size. */
+void NTFSLogImageCloseReads(const struct NTFSLogImage *, uint32_t, uint32_t *, uint32_t *);
 
 /* Returns -1 for hibernation, 0 for invalid metadata, 1 for supported data. */
 int NTFSLogImageCheckRecovery(const struct NTFSLogImage *);

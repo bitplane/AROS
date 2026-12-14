@@ -69,6 +69,7 @@ struct NTFSLogReplay {
     unsigned blocks_count;
     unsigned blocks_capacity;
     unsigned blocks_limit;
+    uint32_t restart_page; /* sizes the reads of the close */
     unsigned structural_count, structural_limit, structural_undone;
     int try_in_place;
     const struct NTFSLogGeometry *geometry;
@@ -1485,6 +1486,7 @@ static struct NTFSLogReplay *PrepareLogRecovery(const struct NTFSImageIO *io, un
     replay->image = image;
     replay->geometry = NTFSLogImageGeometry(image);
     replay->blocks_limit = block_limit;
+    replay->restart_page = NTFSGet32(header + 16);
     replay->try_in_place = limits && io->write && io->flush;
     replay->structural_limit = limits ? limits->undo_records : 0;
     walk = NTFSOpenLogWalk(source, limits, repair_tail || limits != NULL);
@@ -1623,7 +1625,9 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io, 
         const struct NTFSImageIO overlay = { .volume = { &view, bounded.volume.size, ReadOverlay } };
         struct RecoveryView published = { &bounded.volume, replay };
         const struct NTFSImageIO before = { .volume = { &published, bounded.volume.size, ReadPublished } };
+        const uint32_t calls_before = reads.calls_left, bytes_before = reads.bytes_left;
         struct NTFSLogImage *image = NTFSOpenLogImage(&bounded), *updated = NULL, *original = NULL;
+        const uint32_t open_calls = calls_before - reads.calls_left, open_bytes = bytes_before - reads.bytes_left;
         struct NTFSLogHomeSector *homes = NULL;
         struct NTFSLogNameCollation *collation = NULL, *routed_names = NULL;
         struct StagedImages staged = {0};
@@ -1636,19 +1640,34 @@ struct NTFSLogReplay *NTFSPrepareMountLogRecovery(const struct NTFSImageIO *io, 
             PrepareRecoveryHomes(image, original ? original : image, replay, &overlay, &updated, &collation,
                                  &routed_names, &homes, &count, &staged)) {
             const struct NTFSLogAppend *append = replay->append;
+            uint32_t close_calls, close_bytes;
 
             if (append && !NTFSFinishLogAppend(replay->append))
                 append = NULL;
+            /* A close that runs out of reads after its first write leaves
+             * the volume read-only, so start one only with all it needs. */
+            NTFSLogImageCloseReads(image, replay->restart_page, &close_calls, &close_bytes);
             if (append) {
-                /* A retry visits the new pages during analysis and redo.
-                 * Each published CLR replaces one undo read in both passes. */
-                unsigned reads_needed = 2 * (append->page_count + 1);
+                /* Once the append is durable, a retry repeats these reads
+                 * and more. It visits the new pages during analysis and
+                 * redo, as each published CLR replaces one undo read in
+                 * both passes. It reads the first sector of each staged
+                 * home to find a publication, and if it finds one, opens
+                 * the volume again to check it. Then it closes. */
+                uint32_t retry_calls = 2 * (append->page_count + 1);
+                uint32_t retry_bytes = retry_calls * NTFS_LOG_APPEND_BYTES;
 
-                if (reads.calls_left < reads_needed || reads.bytes_left < reads_needed * NTFS_LOG_APPEND_BYTES)
+                retry_calls += staged.count + close_calls;
+                retry_bytes += staged.count * NTFS_LOG_SECTOR_BYTES + close_bytes;
+                if (staged.count && !publishing) {
+                    retry_calls += open_calls;
+                    retry_bytes += open_bytes;
+                }
+                if (reads.calls_left < retry_calls || reads.bytes_left < retry_bytes)
                     append = NULL;
             }
             /* Without its appended images a staged home cannot be published. */
-            if (append || !staged.previous)
+            if ((append || !staged.previous) && reads.calls_left >= close_calls && reads.bytes_left >= close_bytes)
                 closed = NTFSLogImageCloseMountRecovery(image, replay->newest, replay->newest_bytes, homes, count,
                                                         staged.homes, staged.count, replay->tail, append,
                                                         replay->newest_compensation);

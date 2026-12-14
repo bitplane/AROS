@@ -2908,6 +2908,51 @@ int NTFSLogImageCloseMountRecovery(const struct NTFSLogImage *image, uint64_t ne
     return 1;
 }
 
+/* ReadStream makes one volume read for each run a range touches. */
+static unsigned StreamReads(const struct NTFSLogImage *image, const struct DataStream *stream,
+                            uint64_t offset, uint32_t bytes)
+{
+    unsigned i, reads = 0;
+
+    for (i = 0; bytes && i < stream->count; ++i) {
+        uint64_t extent = stream->runs[i].clusters * image->geometry.cluster_bytes;
+        uint32_t part;
+
+        if (offset >= extent) {
+            offset -= extent;
+            continue;
+        }
+        part = extent - offset < bytes ? extent - offset : bytes;
+        ++reads;
+        bytes -= part;
+        offset = 0;
+    }
+    return reads;
+}
+
+/* The reads NTFSLogImageCloseMountRecovery makes on its way to success:
+ * - RecoveryMirror(0) reads FILE record 1 from $MFT.
+ * - NTFSBuildLogCloseSectors reads the log header sector, both restart
+ *   pages to select one, the selected page again (either page; count the
+ *   one with more runs), then both pages to check its peer.
+ * - PublishFinalMirror reads the first four FILE records from $MFT and
+ *   from the mirror.
+ * - RecoveryMirror(1) reads record 1, then the first four records from
+ *   $MFT and from the mirror.
+ * The mirror is one physical read. Writes and flushes read nothing. */
+void NTFSLogImageCloseReads(const struct NTFSLogImage *image, uint32_t page_bytes,
+                            uint32_t *calls, uint32_t *bytes)
+{
+    const unsigned mirrored = 4 * FILE_RECORD_BYTES;
+    unsigned first = StreamReads(image, &image->log, 0, page_bytes);
+    unsigned second = StreamReads(image, &image->log, page_bytes, page_bytes);
+
+    *calls = 2 * StreamReads(image, &image->mft, FILE_RECORD_BYTES, FILE_RECORD_BYTES) +
+        StreamReads(image, &image->log, 0, NTFS_LOG_SECTOR_BYTES) + 2 * (first + second) +
+        (first > second ? first : second) + 2 * (StreamReads(image, &image->mft, 0, mirrored) + 1);
+    *bytes = 2 * FILE_RECORD_BYTES + NTFS_LOG_SECTOR_BYTES + 5 * page_bytes + 4 * mirrored;
+}
+
 static int WriteRecoveryLog(void *context, uint64_t at, const uint8_t *data, unsigned bytes)
 {
     const struct NTFSLogImage *image = context;
