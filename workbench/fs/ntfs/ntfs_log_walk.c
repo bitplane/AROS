@@ -357,7 +357,8 @@ int NTFSReadCachedLogRecord(struct NTFSLogWalk *walk, uint64_t lsn, struct NTFSL
 /* A page after the tail can take new records if no reader treats it as
  * part of this log: its header sector is erased, or it holds a record
  * page older than any this restart needs. Its other sectors keep that
- * page's update sequence until the header is written. */
+ * page's update sequence until the header is written, so that tag must
+ * lie in the header sector read here. */
 static int ReusableLogPage(struct NTFSLogWalk *walk, uint64_t home, uint64_t oldest_page_lsn, uint16_t *tag)
 {
     const struct NTFSLogRestart *r = &walk->restart;
@@ -375,7 +376,7 @@ static int ReusableLogPage(struct NTFSLogWalk *walk, uint64_t home, uint64_t old
     fixups = NTFSGet16(sector + 4);
     if (memcmp(sector, "RCRD", 4) || NTFSGet64(sector + 8) >= oldest_page_lsn ||
         NTFSGet16(sector + 6) != r->record_page / NTFS_LOG_SECTOR_BYTES + 1 ||
-        fixups < 40 || fixups + 2u * NTFSGet16(sector + 6) > r->page_data)
+        fixups < 40 || fixups + 2u * NTFSGet16(sector + 6) > r->page_data || fixups + 2u > sizeof(sector))
         return 0;
     *tag = NTFSGet16(sector + fixups);
     return 1;
